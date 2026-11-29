@@ -1,7 +1,11 @@
 import type {
+  BlurMaskConfig,
+  BlurRegion,
+  ClipBlurOverride,
   ClipCropOverride,
   ContentFilterConfig,
   CropConfig,
+  DetectBlurTargetsResponse,
   NavigationConfig,
   PlatformStatus,
   ProjectManifest,
@@ -12,6 +16,8 @@ import type {
   ScanResult,
   SubtitleRepairItem,
   SubtitleRepairResponse,
+  TrackBlurResponse,
+  WechatCollectionsResponse,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -115,6 +121,7 @@ export const api = {
       start_utt?: number;
       end_utt?: number;
       crop_override?: ClipCropOverride | null;
+      blur_override?: ClipBlurOverride | null;
     }
   ) =>
     req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/clips/${clipId}`, {
@@ -126,6 +133,39 @@ export const api = {
     req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/crop`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+
+  patchBlurMask: (projectId: string, patch: Partial<BlurMaskConfig>) =>
+    req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/blur-mask`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  trackBlurRegion: (
+    projectId: string,
+    payload: {
+      region: BlurRegion;
+      anchor_t: number;
+      scope?: "project" | "clip";
+      clip_id?: string | null;
+      sample_fps?: number;
+    }
+  ) =>
+    req<TrackBlurResponse>(`/api/projects/${projectId}/blur-mask/track`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  detectBlurTargets: (
+    projectId: string,
+    payload: {
+      t: number;
+      mode: "face" | "person";
+    }
+  ) =>
+    req<DetectBlurTargetsResponse>(`/api/projects/${projectId}/blur-mask/detect-frame`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   batchClips: (projectId: string, action: "enable_all" | "disable_all" | "top_n", n = 5) =>
@@ -258,6 +298,11 @@ export const api = {
 
   getPublishStatus: () =>
     req<{ platforms: Record<string, PlatformStatus> }>("/api/publish/status"),
+
+  getWechatCollections: (refresh = false) =>
+    req<WechatCollectionsResponse>(
+      `/api/publish/wechat/collections?refresh=${refresh ? "1" : "0"}`
+    ),
 
   launchPublishLogin: (platform: string) =>
     req<{ started: boolean; platform: string; pid: number; message: string }>(`/api/publish/login/${platform}`, {

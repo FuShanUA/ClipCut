@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,11 +18,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..adapters.ingest import ingest_source, resolve_work_dir, scan_input_path
+from ..blur_mask import resolve_effective_blur_regions, sanitize_blur_region
+from ..blur_tracker import detect_blur_targets_at_time, track_blur_region
 from ..cancel import JobCancelToken, JobCancelledError, use_cancel_token
 from ..config import PROJECT_ROOT, load_editorial_config, load_editorial_raw, save_editorial_config, save_editorial_raw
 from ..crop import is_full_frame, resolve_effective_crop, sanitize_crop_rect
 from ..llm import MODEL_CATALOG, parse_provider_model
 from ..models import (
+    BlurRegion,
+    ClipBlurOverride,
     ClipCropOverride,
     CutSegment,
     ProjectManifest,
@@ -74,6 +78,7 @@ from ..pipeline.verify_and_plan import (
 )
 from ..publish import (
     get_platforms_status,
+    get_wechat_collections,
     launch_platform_login,
     publish_batch_targets,
     publish_to_platforms,
@@ -420,6 +425,7 @@ class PatchClipRequest(BaseModel):
     start_utt: int | None = None
     end_utt: int | None = None
     crop_override: ClipCropOverride | None = None
+    blur_override: ClipBlurOverride | None = None
 
 
 class PatchCropRequest(BaseModel):
@@ -428,6 +434,24 @@ class PatchCropRequest(BaseModel):
     y: float | None = None
     w: float | None = None
     h: float | None = None
+
+
+class PatchBlurMaskRequest(BaseModel):
+    enabled: bool | None = None
+    regions: list[BlurRegion] | None = None
+
+
+class TrackBlurRegionRequest(BaseModel):
+    region: BlurRegion
+    anchor_t: float
+    scope: Literal["project", "clip"] = "project"
+    clip_id: str | None = None
+    sample_fps: float | None = None
+
+
+class DetectBlurTargetsRequest(BaseModel):
+    t: float = 0.0
+    mode: Literal["face", "person"] = "face"
 
 
 class PatchRemixItem(BaseModel):
@@ -728,7 +752,11 @@ def get_project(project_id: str):
     )
     if not bool(job.get("running")) and manifest.clean_cut.enabled:
         cfg = load_editorial_config()
-        if not get_active_cut_segments(manifest, cfg) and resolve_effective_crop(manifest) is None:
+        if (
+            not get_active_cut_segments(manifest, cfg)
+            and resolve_effective_crop(manifest) is None
+            and not resolve_effective_blur_regions(manifest)
+        ):
             manifest.clean_cut.enabled = False
             sync_all_render_hashes(manifest, cfg=cfg)
             store.save(manifest)
@@ -1075,6 +1103,7 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         "start_s": target.start_s,
         "end_s": target.end_s,
         "crop_override": target.crop_override.model_dump() if target.crop_override else None,
+        "blur_override": target.blur_override.model_dump() if target.blur_override else None,
     }
     store.save_undo_snapshot(manifest, f"修改切片 {clip_id}")
 
@@ -1107,6 +1136,18 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
                 target.crop_override = ClipCropOverride(mode="none")
             else:
                 target.crop_override = ClipCropOverride(mode="custom", x=sx, y=sy, w=sw, h=sh)
+    if req.blur_override is not None:
+        bov = req.blur_override
+        if bov.mode == "inherit":
+            target.blur_override = None
+        elif bov.mode == "none":
+            target.blur_override = ClipBlurOverride(mode="none")
+        else:
+            sanitized = [sanitize_blur_region(r, i) for i, r in enumerate(bov.regions)]
+            if not any(r.enabled for r in sanitized):
+                target.blur_override = ClipBlurOverride(mode="none")
+            else:
+                target.blur_override = ClipBlurOverride(mode="custom", regions=sanitized)
 
     bounds_changed = False
     if req.start_utt is not None:
@@ -1144,6 +1185,7 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         manifest.source.subtitle_sha256,
         mask_payload=clip_masks,
         crop_rect=resolve_effective_crop(manifest, target),
+        blur_regions=resolve_effective_blur_regions(manifest, target),
     )
     enabled_changed = req.enabled is not None and target.enabled != before["enabled"]
     _sync_derived_hashes_after_clip_change(manifest, mark_remix_stale=(enabled_changed or bounds_changed))
@@ -1162,6 +1204,7 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         "start_s": target.start_s,
         "end_s": target.end_s,
         "crop_override": target.crop_override.model_dump() if target.crop_override else None,
+        "blur_override": target.blur_override.model_dump() if target.blur_override else None,
     }
     store.append_receipt(
         run_id=f"human_{uuid.uuid4().hex[:6]}",
@@ -1627,9 +1670,10 @@ def patch_project_crop(project_id: str, req: PatchCropRequest):
 
     has_active_cuts = bool(get_active_cut_segments(manifest, cfg))
     has_crop = resolve_effective_crop(manifest) is not None
+    has_blur = bool(resolve_effective_blur_regions(manifest))
     if has_crop and not manifest.clips:
         manifest.clean_cut.enabled = True
-    elif not has_active_cuts and not has_crop:
+    elif not has_active_cuts and not has_crop and not has_blur:
         manifest.clean_cut.enabled = False
 
     sync_all_render_hashes(manifest, cfg=cfg)
@@ -1645,6 +1689,105 @@ def patch_project_crop(project_id: str, req: PatchCropRequest):
         ),
     )
     return {"manifest": manifest.model_dump()}
+
+
+@app.patch("/api/projects/{project_id}/blur-mask")
+def patch_project_blur_mask(project_id: str, req: PatchBlurMaskRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    cfg = load_editorial_config()
+    store.save_undo_snapshot(manifest, "调整全局画面遮蔽")
+
+    if req.regions is not None:
+        manifest.blur_mask.regions = [sanitize_blur_region(r, i) for i, r in enumerate(req.regions)]
+    next_enabled = manifest.blur_mask.enabled if req.enabled is None else bool(req.enabled)
+    if not any(r.enabled for r in manifest.blur_mask.regions):
+        next_enabled = False
+    manifest.blur_mask.enabled = next_enabled
+
+    has_active_cuts = bool(get_active_cut_segments(manifest, cfg))
+    has_crop = resolve_effective_crop(manifest) is not None
+    has_blur = bool(resolve_effective_blur_regions(manifest))
+    if has_blur and not manifest.clips:
+        manifest.clean_cut.enabled = True
+    elif not has_active_cuts and not has_crop and not has_blur:
+        manifest.clean_cut.enabled = False
+
+    sync_all_render_hashes(manifest, cfg=cfg)
+    store.save(manifest)
+    active_cnt = sum(1 for r in manifest.blur_mask.regions if r.enabled)
+    store.append_receipt(
+        run_id=f"human_{uuid.uuid4().hex[:6]}",
+        stage="human_edit",
+        actor="human",
+        action="edit_project_blur_mask",
+        summary=(
+            f"全局画面遮蔽{'已启用' if manifest.blur_mask.enabled else '已关闭'}"
+            + (f"（{active_cnt} 个区域）" if manifest.blur_mask.enabled else "")
+        ),
+    )
+    return {"manifest": manifest.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/blur-mask/track")
+def track_project_blur_region(project_id: str, req: TrackBlurRegionRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    src_video = Path(manifest.source.render_video)
+    if not src_video.is_file():
+        src_video = Path(manifest.source.analysis_video)
+    if not src_video.is_file():
+        raise HTTPException(status_code=404, detail=f"未找到源视频文件: {manifest.source.render_video}")
+
+    start_s = 0.0
+    end_s = float(manifest.source.duration_s or 0.0) or None
+    if req.scope == "clip":
+        if not req.clip_id:
+            raise HTTPException(status_code=400, detail="切片级追踪需要提供 clip_id")
+        target_clip = next((c for c in manifest.clips if c.clip_id == req.clip_id), None)
+        if not target_clip:
+            raise HTTPException(status_code=404, detail=f"未找到切片: {req.clip_id}")
+        start_s = max(0.0, float(target_clip.start_s))
+        end_s = max(start_s + 0.4, float(target_clip.end_s))
+
+    region = sanitize_blur_region(req.region)
+    if region.track_mode == "static":
+        raise HTTPException(status_code=400, detail="当前区域追踪模式为固定，请先选择追踪对象类型")
+
+    t0 = time.monotonic()
+    try:
+        tracked_region, meta = track_blur_region(
+            src_video,
+            region,
+            anchor_t=req.anchor_t,
+            start_s=start_s,
+            end_s=end_s,
+            sample_fps=req.sample_fps,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+    return {
+        "region": tracked_region.model_dump(),
+        "elapsed_ms": elapsed_ms,
+        **meta,
+    }
+
+
+@app.post("/api/projects/{project_id}/blur-mask/detect-frame")
+def detect_project_blur_targets(project_id: str, req: DetectBlurTargetsRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    src_video = Path(manifest.source.render_video)
+    if not src_video.is_file():
+        src_video = Path(manifest.source.analysis_video)
+    if not src_video.is_file():
+        raise HTTPException(status_code=404, detail=f"未找到源视频文件: {manifest.source.render_video}")
+    try:
+        return detect_blur_targets_at_time(src_video, mode=req.mode, t=req.t)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.patch("/api/projects/{project_id}/clean-cut")
@@ -1817,7 +1960,11 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
         cc.cut_ads = False
     if not has_pol:
         cc.cut_political_sensitive = False
-    if not get_active_cut_segments(manifest, cfg) and resolve_effective_crop(manifest) is None:
+    if (
+        not get_active_cut_segments(manifest, cfg)
+        and resolve_effective_crop(manifest) is None
+        and not resolve_effective_blur_regions(manifest)
+    ):
         cc.enabled = False
 
     sync_all_render_hashes(manifest, cfg=cfg)
@@ -1860,12 +2007,16 @@ def render_clean_cut_endpoint(project_id: str, force: bool = False):
     store = _get_store(project_id)
     cfg = load_editorial_config()
     manifest_chk = store.load()
-    if not get_active_cut_segments(manifest_chk, cfg) and resolve_effective_crop(manifest_chk) is None:
+    if (
+        not get_active_cut_segments(manifest_chk, cfg)
+        and resolve_effective_crop(manifest_chk) is None
+        and not resolve_effective_blur_regions(manifest_chk)
+    ):
         if manifest_chk.clean_cut.enabled:
             manifest_chk.clean_cut.enabled = False
             sync_all_render_hashes(manifest_chk, cfg=cfg)
             store.save(manifest_chk)
-        raise HTTPException(status_code=400, detail="当前没有任何需要剪切、脱敏或画面裁剪的内容，无需输出全片净版")
+        raise HTTPException(status_code=400, detail="当前没有任何需要剪切、脱敏、画面裁剪或遮蔽的内容，无需输出全片净版")
     return _launch_target_render_job(
         project_id,
         store,
@@ -1911,6 +2062,11 @@ def api_refresh_cover(project_id: str, req: RefreshCoverRequest):
 @app.get("/api/publish/status")
 def api_publish_status():
     return {"platforms": get_platforms_status()}
+
+
+@app.get("/api/publish/wechat/collections")
+def api_publish_wechat_collections(refresh: bool = False):
+    return get_wechat_collections(refresh=refresh)
 
 
 @app.post("/api/publish/login/{platform}")

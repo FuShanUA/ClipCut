@@ -520,6 +520,8 @@ button.danger:hover:not(:disabled) {
 }
 
 .video-el {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   max-height: 100%;
@@ -536,6 +538,7 @@ button.danger:hover:not(:disabled) {
 
 .crop-stage-box {
   position: relative;
+  isolation: isolate;
   overflow: hidden;
   background: #000;
   border-radius: 4px;
@@ -551,26 +554,55 @@ button.danger:hover:not(:disabled) {
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
 }
 
-.crop-overlay {
+.crop-preview-inner {
+  position: absolute;
+  isolation: isolate;
+}
+
+.crop-overlay,
+.visual-edit-overlay {
   position: absolute;
   inset: 0;
+  z-index: 2;
   cursor: crosshair;
   touch-action: none;
 }
 
 .crop-mask-strip {
   position: absolute;
+  z-index: 2;
   background: rgba(3, 6, 12, 0.62);
   pointer-events: none;
 }
 
 .crop-selection {
   position: absolute;
+  z-index: 3;
   border: 2px solid #22d3ee;
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.65), inset 0 0 0 1px rgba(255, 255, 255, 0.25);
   cursor: move;
   box-sizing: border-box;
 }
+
+.crop-selection-passive {
+  pointer-events: none;
+  border-color: rgba(34, 211, 238, 0.85);
+}
+
+.crop-selection-passive .crop-handle,
+.crop-selection-passive .crop-edge-hit {
+  pointer-events: auto;
+}
+
+.crop-edge-hit {
+  position: absolute;
+  z-index: 2;
+}
+
+.crop-edge-hit-n { left: 8px; right: 8px; top: -4px; height: 8px; cursor: ns-resize; }
+.crop-edge-hit-s { left: 8px; right: 8px; bottom: -4px; height: 8px; cursor: ns-resize; }
+.crop-edge-hit-e { top: 8px; bottom: 8px; right: -4px; width: 8px; cursor: ew-resize; }
+.crop-edge-hit-w { top: 8px; bottom: 8px; left: -4px; width: 8px; cursor: ew-resize; }
 
 .crop-grid-h {
   position: absolute;
@@ -627,6 +659,7 @@ button.danger:hover:not(:disabled) {
 .crop-outline-readonly {
   position: absolute;
   inset: 0;
+  z-index: 2;
   pointer-events: none;
 }
 
@@ -675,6 +708,213 @@ button.danger:hover:not(:disabled) {
   background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(34, 211, 238, 0.35);
   font-size: 12px;
+}
+
+.blur-readonly-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.blur-region-preview {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+.blur-region-fill {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.blur-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.blur-region-box {
+  position: absolute;
+  z-index: 4;
+  border: 1.5px dashed rgba(251, 191, 36, 0.85);
+  box-sizing: border-box;
+  cursor: move;
+}
+
+.blur-region-selected {
+  z-index: 5;
+  border: 2px solid #f59e0b;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.7);
+}
+
+.blur-region-shaped,
+.blur-region-shaped.blur-region-selected {
+  border: none;
+  box-shadow: none;
+}
+
+.blur-subtitle-guide {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 1.5px dashed rgba(56, 189, 248, 0.85);
+  z-index: 6;
+  pointer-events: none;
+}
+
+.blur-subtitle-guide-label {
+  position: absolute;
+  right: 6px;
+  top: -18px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: #bae6fd;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.blur-polygon-outline {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.blur-lasso-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.blur-candidate-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.blur-candidate-box {
+  position: absolute;
+  border: 2px solid #22c55e;
+  background: rgba(34, 197, 94, 0.12);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.65);
+  border-radius: 6px;
+  cursor: pointer;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition: background 0.12s ease, transform 0.12s ease;
+}
+
+.blur-candidate-box:hover {
+  background: rgba(34, 197, 94, 0.28);
+  border-color: #86efac;
+}
+
+.blur-candidate-badge {
+  position: absolute;
+  top: -22px;
+  left: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(20, 83, 45, 0.94);
+  border: 1px solid #4ade80;
+  color: #dcfce7;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.blur-region-label {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(245, 158, 11, 0.6);
+  color: #fde68a;
+  font-size: 11px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.blur-handle {
+  background: #f59e0b;
+  border-color: #451a03;
+}
+
+.blur-overlay-cropped .crop-handle-nw { left: -2px; top: -2px; }
+.blur-overlay-cropped .crop-handle-n { top: -2px; }
+.blur-overlay-cropped .crop-handle-ne { right: -2px; top: -2px; }
+.blur-overlay-cropped .crop-handle-e { right: -2px; }
+.blur-overlay-cropped .crop-handle-se { right: -2px; bottom: -2px; }
+.blur-overlay-cropped .crop-handle-s { bottom: -2px; }
+.blur-overlay-cropped .crop-handle-sw { left: -2px; bottom: -2px; }
+.blur-overlay-cropped .crop-handle-w { left: -2px; }
+
+.blur-toolbar,
+.visual-edit-panel {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  font-size: 12px;
+}
+
+.blur-toolbar-row,
+.visual-edit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.visual-edit-row-sub {
+  padding-top: 5px;
+  border-top: 1px solid rgba(51, 65, 85, 0.55);
+}
+
+.visual-edit-tag {
+  font-weight: 600;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.visual-edit-tag-crop {
+  color: #22d3ee;
+}
+
+.visual-edit-tag-blur {
+  color: #fbbf24;
+}
+
+.blur-effect-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
 }
 
 .player-controls {

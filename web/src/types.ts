@@ -150,6 +150,78 @@ export interface ClipCropOverride {
   h: number;
 }
 
+export type BlurEffectStyle =
+  | "frosted_light"
+  | "frosted_dark"
+  | "gaussian"
+  | "soft_mosaic"
+  | "mosaic"
+  | "solid_dark";
+
+export type BlurShape = "rect" | "circle" | "ellipse" | "polygon";
+
+export type BlurTrackMode = "static" | "face" | "person" | "object" | "auto" | "animal";
+
+export interface DetectedTargetBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  label: string;
+}
+
+export interface DetectBlurTargetsResponse {
+  t: number;
+  mode: "face" | "person";
+  boxes: DetectedTargetBox[];
+}
+
+export interface BlurTrackKeyframe {
+  t: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  visible: boolean;
+}
+
+export interface BlurRegion {
+  region_id: string;
+  enabled: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  effect: BlurEffectStyle;
+  strength: number;
+  shape?: BlurShape;
+  points?: number[][];
+  track_mode?: BlurTrackMode;
+  track_anchor_t?: number | null;
+  track_keyframes?: BlurTrackKeyframe[];
+  avoid_subtitle_y?: number | null;
+}
+
+export interface TrackBlurResponse {
+  region: BlurRegion;
+  mode: BlurTrackMode;
+  detected_initial: boolean;
+  frames_processed: number;
+  keyframe_count: number;
+  sample_fps: number;
+  elapsed_ms: number;
+}
+
+export interface BlurMaskConfig {
+  enabled: boolean;
+  regions: BlurRegion[];
+}
+
+export interface ClipBlurOverride {
+  mode: "inherit" | "custom" | "none";
+  regions: BlurRegion[];
+}
+
 export interface ClipItem {
   clip_id: string;
   index: number;
@@ -182,6 +254,7 @@ export interface ClipItem {
   cover_hash?: string;
   rendered_filter_tag?: string;
   crop_override?: ClipCropOverride | null;
+  blur_override?: ClipBlurOverride | null;
   publish_records?: PublishRecord[];
 }
 
@@ -344,6 +417,7 @@ export interface ProjectManifest {
   cut_segments?: CutSegment[];
   clean_cut?: CleanCutConfig;
   crop?: CropConfig;
+  blur_mask?: BlurMaskConfig;
 }
 
 export interface Receipt {
@@ -424,4 +498,13 @@ export interface NavigationConfig {
   color_scheme: string;
   custom_accent: string;
   presets?: NavColorPreset[];
+}
+
+export interface WechatCollectionsResponse {
+  collections: string[];
+  updated_at: string | null;
+  cached: boolean;
+  logged_in: boolean;
+  busy: boolean;
+  error: string | null;
 }

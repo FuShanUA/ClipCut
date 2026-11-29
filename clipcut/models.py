@@ -200,6 +200,56 @@ class ClipCropOverride(BaseModel):
     h: float = 1.0
 
 
+BlurEffectStyle = Literal[
+    "frosted_light",
+    "frosted_dark",
+    "gaussian",
+    "soft_mosaic",
+    "mosaic",
+    "solid_dark",
+]
+
+BlurShape = Literal["rect", "circle", "ellipse", "polygon"]
+
+BlurTrackMode = Literal["static", "object", "face", "person", "auto", "animal"]
+
+
+class BlurTrackKeyframe(BaseModel):
+    t: float
+    x: float
+    y: float
+    w: float
+    h: float
+    visible: bool = True
+
+
+class BlurRegion(BaseModel):
+    region_id: str = ""
+    enabled: bool = True
+    x: float = 0.0
+    y: float = 0.78
+    w: float = 1.0
+    h: float = 0.22
+    effect: BlurEffectStyle = "frosted_light"
+    strength: int = 60
+    shape: BlurShape = "rect"
+    points: list[list[float]] = Field(default_factory=list)
+    track_mode: BlurTrackMode = "static"
+    track_anchor_t: float | None = None
+    track_keyframes: list[BlurTrackKeyframe] = Field(default_factory=list)
+    avoid_subtitle_y: float | None = None
+
+
+class BlurMaskConfig(BaseModel):
+    enabled: bool = False
+    regions: list[BlurRegion] = Field(default_factory=list)
+
+
+class ClipBlurOverride(BaseModel):
+    mode: Literal["inherit", "custom", "none"] = "inherit"
+    regions: list[BlurRegion] = Field(default_factory=list)
+
+
 class ClipItem(BaseModel):
     clip_id: str
     index: int
@@ -232,6 +282,7 @@ class ClipItem(BaseModel):
     cover_hash: str = ""
     rendered_filter_tag: str = ""
     crop_override: ClipCropOverride | None = None
+    blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
 
 
@@ -282,6 +333,7 @@ class RemixConfig(BaseModel):
     cover_hash: str = ""
     rendered_filter_tag: str = ""
     crop_override: ClipCropOverride | None = None
+    blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
 
 
@@ -300,6 +352,7 @@ class CompilationConfig(BaseModel):
     cover_hash: str = ""
     rendered_filter_tag: str = ""
     crop_override: ClipCropOverride | None = None
+    blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
 
 
@@ -354,6 +407,7 @@ class CleanCutConfig(BaseModel):
     cover_hash: str = ""
     rendered_filter_tag: str = ""
     crop_override: ClipCropOverride | None = None
+    blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
 
 
@@ -396,6 +450,7 @@ class ProjectManifest(BaseModel):
     cut_segments: list[CutSegment] = Field(default_factory=list)
     clean_cut: CleanCutConfig = Field(default_factory=CleanCutConfig)
     crop: CropConfig = Field(default_factory=CropConfig)
+    blur_mask: BlurMaskConfig = Field(default_factory=BlurMaskConfig)
 
 
 class Receipt(BaseModel):

@@ -9,6 +9,7 @@ from typing import Literal
 import srt
 
 from .adapters.ingest import parse_subtitle_file, sha256_file
+from .blur_mask import build_static_blur_filter_chain, resolve_effective_blur_regions
 from .crop import crop_vf_expr, resolve_effective_crop
 from .models import CropRect, ProjectManifest, SubtitleRepairItem
 from .pipeline.content_filter import get_active_cut_spans
@@ -140,19 +141,25 @@ def _render_clip_with_subtitles(
     tmp_path = output_path.with_name(f".{output_path.stem}.repair.tmp.mp4")
     duration = max(0.5, clip_end_s - clip_start_s)
     use_vt = _has_videotoolbox()
+    matched_clip = next(
+        (
+            c
+            for c in manifest.clips
+            if abs(c.start_s - clip_start_s) < 0.01 and abs(c.end_s - clip_end_s) < 0.01
+        ),
+        None,
+    )
     if crop_rect is None:
-        matched_clip = next(
-            (
-                c
-                for c in manifest.clips
-                if abs(c.start_s - clip_start_s) < 0.01 and abs(c.end_s - clip_end_s) < 0.01
-            ),
-            None,
-        )
         crop_rect = resolve_effective_crop(manifest, matched_clip)
+    blur_regions = resolve_effective_blur_regions(manifest, matched_clip)
     src_w, src_h = _probe_video_wh(str(source), manifest.source.width or 1920, manifest.source.height or 1080)
     crop_vf = crop_vf_expr(crop_rect, src_w, src_h)
     vf_parts = ([crop_vf] if crop_vf else []) + [_subtitles_filter(ass_path), "setpts=PTS-STARTPTS"]
+    sb_chain = (
+        build_static_blur_filter_chain("[0:v]", "[vsb]", blur_regions, src_w, src_h)
+        if blur_regions
+        else ""
+    )
     base = [
         "ffmpeg",
         "-y",
@@ -165,8 +172,13 @@ def _render_clip_with_subtitles(
         str(source),
         "-t",
         f"{duration:.3f}",
-        "-vf",
-        ",".join(vf_parts),
+    ]
+    if sb_chain:
+        fc = f"{sb_chain};[vsb]{','.join(vf_parts)},format=yuv420p[vout]"
+        base.extend(["-filter_complex", fc, "-map", "[vout]", "-map", "0:a:0?"])
+    else:
+        base.extend(["-vf", ",".join(vf_parts)])
+    base.extend([
         "-af",
         "asetpts=PTS-STARTPTS",
         "-c:a",
@@ -175,7 +187,7 @@ def _render_clip_with_subtitles(
         "192k",
         "-movflags",
         "+faststart",
-    ]
+    ])
     cmd_vt = base + ["-c:v", "h264_videotoolbox", "-b:v", "2M", str(tmp_path)]
     cmd_x264 = base + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", str(tmp_path)]
     ok, _, err = _run_ffmpeg_encode(cmd_vt, cmd_x264, use_vt)
@@ -275,6 +287,7 @@ def apply_subtitle_repairs(
             active_cuts,
             manifest.source.subtitle_sha256,
             crop_rect=resolve_effective_crop(manifest, c),
+            blur_regions=resolve_effective_blur_regions(manifest, c),
         )
         if c.clip_id in affected or render_full_video:
             c.last_rendered_hash = ""

@@ -34,14 +34,18 @@ from clipcut.pipeline.verify_and_plan import (
     compute_remix_render_hash,
 )
 from clipcut.receipts import ProjectStore
-from clipcut.render.frame_selector import FaceBox
+from clipcut.render.frame_selector import FaceBox, SelectedFrame
 from clipcut.render.renderer import (
     _crop_pil_image_and_faces,
+    _generate_clean_cut_cover,
     _probe_video_wh,
     _render_clean_cut,
     _render_compilation,
     _render_remix,
     _render_single_clip,
+    _resolve_cover_canvas_size,
+    compute_cover_hash,
+    render_natural_cover_image,
 )
 
 client = TestClient(app)
@@ -412,3 +416,113 @@ def test_subtitle_less_open_crop_and_render(tmp_path: Path, monkeypatch):
         run_signals_stage(updated_manifest, store, "t_sig")
     with pytest.raises(ValueError, match="未找到字幕文件"):
         run_analyze_stage(updated_manifest, store, {}, "t_ana")
+
+
+def test_cropped_cover_sizing_hash_and_title_safety(tmp_path: Path):
+    import numpy as np
+
+    assert _resolve_cover_canvas_size(1920, 1080, None) == (1920, 1080)
+    assert _resolve_cover_canvas_size(1920, 1080, CropRect(x=0.228, y=0.0, w=0.772, h=0.8946)) == (1482, 966)
+    uw, uh = _resolve_cover_canvas_size(640, 360, CropRect(x=0.0, y=0.0, w=0.5, h=0.8))
+    assert uw % 2 == 0 and uh % 2 == 0
+    assert min(uw, uh) >= 720
+    assert abs((uw / uh) - (320 / 288)) < 0.02
+
+    m = _make_manifest(tmp_path)
+    legacy_hash = compute_cover_hash(
+        key="clean_cut",
+        title="测试标题",
+        categories=["clean_cut"],
+        start_s=0.0,
+        end_s=2.5,
+        manifest=m,
+        cfg={},
+        published_date="2026-11-28",
+        theme="crimson",
+        crop_rect=None,
+    )
+    assert compute_cover_hash(
+        key="clean_cut",
+        title="测试标题",
+        categories=["clean_cut"],
+        start_s=0.0,
+        end_s=2.5,
+        manifest=m,
+        cfg={},
+        published_date="2026-11-28",
+        theme="crimson",
+    ) == legacy_hash
+    cropped_hash = compute_cover_hash(
+        key="clean_cut",
+        title="测试标题",
+        categories=["clean_cut"],
+        start_s=0.0,
+        end_s=2.5,
+        manifest=m,
+        cfg={},
+        published_date="2026-11-28",
+        theme="crimson",
+        crop_rect=CropRect(x=0.228, y=0.0, w=0.772, h=0.8946),
+    )
+    assert cropped_hash != legacy_hash
+
+    cases = [
+        (1482, 966, [FaceBox(x=0.11, y=0.32, w=0.41, h=0.63, quality=0.5, is_guest=True)], "crimson"),
+        (720, 1280, [FaceBox(x=0.2, y=0.35, w=0.5, h=0.58, quality=0.8, is_guest=True)], "tiffany"),
+        (960, 960, [FaceBox(x=0.25, y=0.30, w=0.45, h=0.62, quality=0.8, is_guest=True)], "tiffany"),
+        (1920, 600, [FaceBox(x=0.30, y=0.20, w=0.25, h=0.72, quality=0.8, is_guest=True)], "crimson"),
+    ]
+    long_title = "独家专访黄仁勋儿子黄胜斌：我爸教给我最重要的一件事就是永保好奇心"
+    for cw, ch, faces, theme in cases:
+        src = Image.new("RGB", (cw, ch), (20, 35, 55))
+        rendered = render_natural_cover_image(
+            frame_img=src,
+            faces=faces,
+            width=cw,
+            height=ch,
+            badge_text="CLEAN CUT  ·  净版全片",
+            dur_text="08:04",
+            title=long_title,
+            meta_parts=["黄胜斌", "东森新闻", "2026-11-28"],
+            theme=theme,
+            preserve_framing=True,
+        )
+        assert rendered.size == (cw, ch)
+        arr = np.asarray(rendered.convert("RGB"))
+        # Crisp white card outline pixels should appear comfortably above bottom edge and span inside bounds
+        white_mask = (arr[:, :, 0] > 235) & (arr[:, :, 1] > 235) & (arr[:, :, 2] > 235)
+        ys = np.where(white_mask[int(ch * 0.45):, :].any(axis=1))[0] + int(ch * 0.45)
+        assert len(ys) >= 10
+        assert int(ys.max()) < ch - 8
+
+    # End-to-end _generate_clean_cut_cover respects cropped dimensions
+    raw_frame = tmp_path / "raw_1920x1080.jpg"
+    Image.new("RGB", (1920, 1080), (40, 60, 90)).save(raw_frame)
+    m_hd = _make_manifest(tmp_path)
+    m_hd.source.width = 1920
+    m_hd.source.height = 1080
+    m_hd.crop = CropConfig(enabled=True, x=0.228, y=0.0, w=0.772, h=0.8946)
+    m_hd.clean_cut.enabled = True
+    m_hd.clean_cut.title = long_title
+    store = ProjectStore(tmp_path)
+    store.save(m_hd)
+    cover_out = tmp_path / "out" / "cc_cover.jpg"
+    ok = _generate_clean_cut_cover(
+        manifest=m_hd,
+        store=store,
+        cfg={},
+        hero_pool=[
+            SelectedFrame(
+                image_path=raw_frame,
+                timestamp_s=1.0,
+                faces=[FaceBox(x=0.31, y=0.29, w=0.32, h=0.56, quality=0.5, is_guest=True)],
+                is_two_shot=False,
+                score=5.0,
+            )
+        ],
+        published_date="2026-11-28",
+        cover_path=cover_out,
+    )
+    assert ok and cover_out.exists()
+    with Image.open(cover_out) as cov_im:
+        assert cov_im.size == (1482, 966)

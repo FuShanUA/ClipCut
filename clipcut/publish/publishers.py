@@ -285,6 +285,159 @@ def get_platforms_status() -> dict[str, dict[str, Any]]:
     return out
 
 
+def _wechat_collections_cache_file(wx_info: dict[str, Any]) -> Path | None:
+    prof = wx_info.get("profile_dir")
+    if prof is not None:
+        return Path(os.path.realpath(prof)).parent / "wechat_collections_cache.json"
+    script = wx_info.get("script")
+    if script is not None:
+        return Path(script).parent.parent / "assets" / "wechat_collections_cache.json"
+    return None
+
+
+def _read_wechat_collections_cache(cache_path: Path | None) -> dict[str, Any]:
+    if cache_path is None or not cache_path.is_file():
+        return {"collections": [], "updated_at": None}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        cols = [str(c).strip() for c in (raw.get("collections") or []) if str(c).strip()]
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for c in cols:
+            if c not in seen:
+                seen.add(c)
+                deduped.append(c)
+        upd = raw.get("updated_at")
+        return {"collections": deduped, "updated_at": str(upd) if upd else None}
+    except Exception:
+        return {"collections": [], "updated_at": None}
+
+
+def get_wechat_collections(*, refresh: bool = False) -> dict[str, Any]:
+    """Return cached or freshly fetched WeChat Channels collection titles."""
+    wx = _get_paths()["wechat"]
+    wx_script = wx.get("script")
+    wx_prof = wx.get("profile_dir")
+    py = wx.get("python")
+    wx_script_ready = bool(py and wx_script and wx_script.is_file())
+    logged_in = bool(wx_prof and wx_prof.is_dir() and any(wx_prof.iterdir()))
+
+    cache_path = _wechat_collections_cache_file(wx)
+    cache_data = _read_wechat_collections_cache(cache_path)
+    cached_cols: list[str] = cache_data["collections"]
+    updated_at: str | None = cache_data["updated_at"]
+
+    if not refresh:
+        return {
+            "collections": cached_cols,
+            "updated_at": updated_at,
+            "cached": True,
+            "logged_in": logged_in,
+            "busy": False,
+            "error": None,
+        }
+
+    if not wx_script_ready:
+        return {
+            "collections": cached_cols,
+            "updated_at": updated_at,
+            "cached": True,
+            "logged_in": logged_in,
+            "busy": False,
+            "error": _UNCONFIGURED_HINT,
+        }
+
+    if not logged_in:
+        return {
+            "collections": cached_cols,
+            "updated_at": updated_at,
+            "cached": True,
+            "logged_in": False,
+            "busy": False,
+            "error": "尚未扫码登录微信视频号",
+        }
+
+    login_running, _, _ = _login_proc_status("wechat")
+    lock = _PLATFORM_LOCKS["wechat"]
+    if login_running or not lock.acquire(blocking=False):
+        return {
+            "collections": cached_cols,
+            "updated_at": updated_at,
+            "cached": True,
+            "logged_in": logged_in,
+            "busy": True,
+            "error": "视频号正在执行发布或扫码登录，暂返回缓存列表",
+        }
+
+    try:
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        if wx_prof is not None:
+            env["WECHAT_BROWSER_DATA_DIR"] = str(wx_prof)
+        cmd = [str(py), "-u", str(wx_script), "--list-collections", "--headless", "--json"]
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        parsed: dict[str, Any] | None = None
+        for line in reversed((proc.stdout or "").splitlines()):
+            if line.startswith("WECHAT_COLLECTIONS_JSON:"):
+                raw_json = line[len("WECHAT_COLLECTIONS_JSON:"):].strip()
+                parsed = json.loads(raw_json)
+                break
+
+        if parsed is not None and parsed.get("ok"):
+            cols = [str(c).strip() for c in (parsed.get("collections") or []) if str(c).strip()]
+            return {
+                "collections": cols,
+                "updated_at": parsed.get("updated_at") or utc_now_iso(),
+                "cached": False,
+                "logged_in": bool(parsed.get("logged_in", True)),
+                "busy": False,
+                "error": None,
+            }
+
+        err_msg = (
+            (parsed or {}).get("error")
+            or (proc.stderr or "").strip().splitlines()[-1:]
+            or [f"读取视频号合集失败 (exit={proc.returncode})"]
+        )
+        if isinstance(err_msg, list):
+            err_msg = err_msg[0] if err_msg else f"读取视频号合集失败 (exit={proc.returncode})"
+        res_logged_in = bool(parsed["logged_in"]) if (parsed is not None and "logged_in" in parsed) else logged_in
+        return {
+            "collections": cached_cols,
+            "updated_at": updated_at,
+            "cached": True,
+            "logged_in": res_logged_in,
+            "busy": False,
+            "error": str(err_msg),
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "collections": cached_cols,
+            "updated_at": updated_at,
+            "cached": True,
+            "logged_in": logged_in,
+            "busy": False,
+            "error": "读取视频号合集超时，暂返回缓存列表",
+        }
+    except Exception as exc:
+        return {
+            "collections": cached_cols,
+            "updated_at": updated_at,
+            "cached": True,
+            "logged_in": logged_in,
+            "busy": False,
+            "error": f"读取视频号合集异常: {exc}",
+        }
+    finally:
+        lock.release()
+
+
 def launch_platform_login(platform: str) -> dict[str, Any]:
     """Spawn the interactive QR login helper in a background process (non-blocking)."""
     paths = _get_paths()

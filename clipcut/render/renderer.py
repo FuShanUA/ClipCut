@@ -19,6 +19,12 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from ..adapters.ingest import _find_best_info_json, extract_published_date
 from ..assets_gen import ensure_default_assets
+from ..blur_mask import (
+    apply_static_blur_to_pil_image,
+    blur_hash_payload,
+    build_static_blur_filter_chain,
+    resolve_effective_blur_regions,
+)
 from ..cancel import check_cancelled, run_cancellable_subprocess
 from ..config import load_editorial_config, load_local_config
 from ..crop import (
@@ -28,7 +34,7 @@ from ..crop import (
     crop_vf_expr,
     resolve_effective_crop,
 )
-from ..models import ClipItem, CropRect, ProjectManifest
+from ..models import BlurRegion, ClipItem, CropRect, ProjectManifest
 from ..pipeline.content_filter import (
     build_masked_ass_file,
     compute_clean_cut_render_hash,
@@ -410,6 +416,7 @@ def compute_cover_hash(
     published_date: str,
     theme: str = "tiffany",
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> str:
     c_cfg = cfg.get("cover", {})
     payload: dict[str, Any] = {
@@ -428,6 +435,9 @@ def compute_cover_hash(
     }
     if (cp := crop_hash_payload(crop_rect)) is not None:
         payload["crop"] = cp
+        payload["crop_cover_layout"] = "v2"
+    if (bp := blur_hash_payload(blur_regions)) is not None:
+        payload["blur_regions"] = bp
     if theme != "tiffany":
         payload["theme"] = theme
     if theme != "crimson":
@@ -906,8 +916,9 @@ def _render_masked_span(
     video_size: tuple[int, int] = (1920, 1080),
     overlay_png: Path | None = None,
     crop_vf: str = "",
+    static_blur_regions: list[BlurRegion] | None = None,
 ) -> tuple[bool, str, str]:
-    """Apply local visual box blur and/or burn redacted ASS onto clean video + bleep masked words."""
+    """Apply local visual box blur and/or fixed-region blur and/or burn redacted ASS onto clean video."""
     start_s = max(0.0, float(span_start))
     end_s = max(start_s + 0.2, float(span_end))
     dur = max(0.2, end_s - start_s)
@@ -926,22 +937,42 @@ def _render_masked_span(
         and bool(r.get("boxes"))
     ]
 
-    v_prefix = ""
+    v_prefix_parts: list[str] = []
     v_in_label = "[0:v]"
-    if vis_overlapping:
+    active_static_blurs = [r for r in (static_blur_regions or []) if r.enabled]
+    if vis_overlapping or active_static_blurs:
         vw, vh = _probe_video_wh(str(video_input), video_size[0], video_size[1])
-        time_off = 0.0 if use_ass else start_s
-        v_prefix = _build_visual_blur_filter_chain(
-            "[0:v]",
-            "[vvis]",
-            vis_overlapping,
-            vw,
-            vh,
-            time_offset=time_off,
-            span_start=start_s,
-            span_end=end_s,
-        )
-        v_in_label = "[vvis]"
+        if vis_overlapping:
+            time_off = 0.0 if use_ass else start_s
+            v_prefix_parts.append(
+                _build_visual_blur_filter_chain(
+                    v_in_label,
+                    "[vvis]",
+                    vis_overlapping,
+                    vw,
+                    vh,
+                    time_offset=time_off,
+                    span_start=start_s,
+                    span_end=end_s,
+                )
+            )
+            v_in_label = "[vvis]"
+        if active_static_blurs:
+            sb_chain = build_static_blur_filter_chain(
+                v_in_label,
+                "[vsb]",
+                active_static_blurs,
+                vw,
+                vh,
+                work_dir=out_path.parent / ".blur_masks",
+                span_start=start_s,
+                span_end=end_s,
+                pts_offset=start_s if use_ass else 0.0,
+            )
+            if sb_chain:
+                v_prefix_parts.append(sb_chain)
+                v_in_label = "[vsb]"
+    v_prefix = ";".join(p for p in v_prefix_parts if p)
 
     use_overlay = overlay_png is not None and overlay_png.is_file()
     v_parts: list[str] = []
@@ -1044,19 +1075,21 @@ def _render_multi_span_video(
     visual_mask_regions: list[dict[str, Any]] | None = None,
     video_size: tuple[int, int] = (1920, 1080),
     crop_vf: str = "",
+    static_blur_regions: list[BlurRegion] | None = None,
 ) -> tuple[bool, str, str]:
     """Render kept time intervals into out_path (precise stream-copy or VT re-encode + concat)."""
     if not keep_spans:
         return False, "skipped", "无有效保留视频区间"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    has_static_blur = any(r.enabled for r in (static_blur_regions or []))
     has_text_masked_part = bool(
         clean_video is not None
         and masked_ass_path is not None
         and any(_span_needs_mask(ks, ke, mask_spans) for ks, ke in keep_spans)
     )
     has_vis_masked_part = any(_span_needs_visual_mask(ks, ke, visual_mask_regions) for ks, ke in keep_spans)
-    if precise_copy and not has_text_masked_part and not has_vis_masked_part and not crop_vf:
+    if precise_copy and not has_text_masked_part and not has_vis_masked_part and not crop_vf and not has_static_blur:
         try:
             _cut_media_precise_copy(source_video, keep_spans, out_path)
             return True, "precise_copy", ""
@@ -1076,7 +1109,7 @@ def _render_multi_span_video(
             clean_video is not None and masked_ass_path is not None and _span_needs_mask(start_s, end_s, mask_spans)
         )
         need_vis = _span_needs_visual_mask(start_s, end_s, visual_mask_regions)
-        if need_text or need_vis:
+        if need_text or need_vis or has_static_blur:
             use_clean = clean_video is not None and masked_ass_path is not None
             ok, enc, err = _render_masked_span(
                 clean_video if use_clean and clean_video is not None else source_video,
@@ -1091,6 +1124,7 @@ def _render_multi_span_video(
                 visual_mask_regions=visual_mask_regions,
                 video_size=video_size,
                 crop_vf=crop_vf,
+                static_blur_regions=static_blur_regions,
             )
         else:
             dur = max(0.2, end_s - start_s)
@@ -1163,6 +1197,7 @@ def _render_single_clip(
     visual_mask_regions: list[dict[str, Any]] | None = None,
     video_size: tuple[int, int] = (1920, 1080),
     crop_vf: str = "",
+    static_blur_regions: list[BlurRegion] | None = None,
 ) -> tuple[bool, str, str]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     start_s = max(0.0, clip.start_s)
@@ -1170,6 +1205,7 @@ def _render_single_clip(
     keep_spans = subtract_cut_intervals(start_s, end_s, cut_spans, min_keep_s=0.4)
     if not keep_spans:
         return False, "skipped", "切片已被广告/政治敏感区间完全覆盖"
+    has_static_blur = any(r.enabled for r in (static_blur_regions or []))
     needs_mask = bool(
         (
             clean_video is not None
@@ -1183,7 +1219,7 @@ def _render_single_clip(
         or abs(keep_spans[0][0] - round(start_s, 3)) > 0.05
         or abs(keep_spans[0][1] - round(end_s, 3)) > 0.05
     )
-    if is_trimmed or needs_mask:
+    if is_trimmed or needs_mask or has_static_blur:
         local_tmp = tmp_dir or (out_path.parent / ".clipcut_span_tmp")
         return _render_multi_span_video(
             source_video,
@@ -1200,6 +1236,7 @@ def _render_single_clip(
             visual_mask_regions=visual_mask_regions,
             video_size=video_size,
             crop_vf=crop_vf,
+            static_blur_regions=static_blur_regions,
         )
 
     dur = max(0.5, end_s - start_s)
@@ -1253,17 +1290,38 @@ def _draw_top_badges(
     w, h = img.size
     min_dim = min(w, h)
     draw = ImageDraw.Draw(img)
-    pad_x = int(w * 0.042)
-    by = int(h * 0.034)
-    badge_font = _load_cjk_font(max(20, int(min_dim * 0.029)), weight="bold")
+    pad_x = max(12, int(w * 0.042))
+    by = max(10, int(h * 0.034))
+    pad_bx = max(12, int(min_dim * 0.018))
+    pad_by = max(7, int(min_dim * 0.011))
+    radius = max(10, int(min_dim * 0.012))
 
+    font_sz = max(18, int(min_dim * 0.029))
+    min_badge_sz = max(14, int(min_dim * 0.020))
+    badge_font = _load_cjk_font(font_sz, weight="bold")
     b_box = draw.textbbox((0, 0), badge_text, font=badge_font)
     bw, bh = b_box[2] - b_box[0], b_box[3] - b_box[1]
     bx = pad_x
-    pad_bx = max(14, int(min_dim * 0.018))
-    pad_by = max(8, int(min_dim * 0.011))
+    tr_overlap = bool(dur_text) and any((f.x + f.w) > 0.78 and f.y < 0.16 for f in (faces or []))
+
+    if dur_text:
+        d_box = draw.textbbox((0, 0), dur_text, font=badge_font)
+        dw = d_box[2] - d_box[0]
+        while font_sz > min_badge_sz:
+            right_needed = bx + bw + pad_bx * 2 + 10 + dw + pad_bx * 2 + pad_x
+            if right_needed <= w:
+                break
+            font_sz = max(min_badge_sz, font_sz - 2)
+            badge_font = _load_cjk_font(font_sz, weight="bold")
+            b_box = draw.textbbox((0, 0), badge_text, font=badge_font)
+            bw, bh = b_box[2] - b_box[0], b_box[3] - b_box[1]
+            d_box = draw.textbbox((0, 0), dur_text, font=badge_font)
+            dw = d_box[2] - d_box[0]
+    else:
+        d_box = (0, 0, 0, 0)
+        dw = 0
+
     pill_h = bh + pad_by * 2
-    radius = max(10, int(min_dim * 0.012))
 
     if theme in ("tiffany", "crimson"):
         base_rgb = (216, 24, 24) if theme == "crimson" else (accent_rgb or (12, 174, 168))
@@ -1294,36 +1352,37 @@ def _draw_top_badges(
 
     if not dur_text:
         return
-    d_box = draw.textbbox((0, 0), dur_text, font=badge_font)
-    dw = d_box[2] - d_box[0]
-    tr_overlap = any((f.x + f.w) > 0.78 and f.y < 0.16 for f in (faces or []))
+    dy = by
     dx = (bx + bw + pad_bx * 2 + 12) if tr_overlap else (w - pad_x - dw - pad_bx * 2)
+    if (tr_overlap and dx + dw + pad_bx * 2 > w - pad_x) or (not tr_overlap and dx < bx + bw + pad_bx * 2 + 10):
+        dx = bx
+        dy = by + pill_h + 8
     if theme in ("tiffany", "crimson"):
         base_rgb = (216, 24, 24) if theme == "crimson" else (accent_rgb or (12, 174, 168))
         dur_fill = (*_blend_rgb(base_rgb, (0, 0, 0), 0.78), 236)
         dur_outline = (*_blend_rgb(base_rgb, (255, 255, 255), 0.18), 255)
         draw.rounded_rectangle(
-            [dx + 3, by + 4, dx + dw + pad_bx * 2 + 3, by + pill_h + 4],
+            [dx + 3, dy + 4, dx + dw + pad_bx * 2 + 3, dy + pill_h + 4],
             radius=radius,
             fill=(0, 0, 0, 140),
         )
         draw.rounded_rectangle(
-            [dx, by, dx + dw + pad_bx * 2, by + pill_h],
+            [dx, dy, dx + dw + pad_bx * 2, dy + pill_h],
             radius=radius,
             fill=dur_fill,
             outline=dur_outline,
             width=3,
         )
-        draw.text((dx + pad_bx - d_box[0], by + pad_by - d_box[1]), dur_text, font=badge_font, fill=(255, 255, 255, 255))
+        draw.text((dx + pad_bx - d_box[0], dy + pad_by - d_box[1]), dur_text, font=badge_font, fill=(255, 255, 255, 255))
     else:
         draw.rounded_rectangle(
-            [dx, by, dx + dw + pad_bx * 2, by + pill_h],
+            [dx, dy, dx + dw + pad_bx * 2, dy + pill_h],
             radius=radius,
             fill=(8, 12, 20, 228),
             outline=(245, 158, 11, 200),
             width=2,
         )
-        draw.text((dx + pad_bx - d_box[0], by + pad_by - d_box[1]), dur_text, font=badge_font, fill=(248, 250, 252, 255))
+        draw.text((dx + pad_bx - d_box[0], dy + pad_by - d_box[1]), dur_text, font=badge_font, fill=(248, 250, 252, 255))
 
 
 def _draw_frosted_glass_box(
@@ -1385,8 +1444,9 @@ def _draw_frosted_glass_box(
         title_font_sz = int(w * init_ratio)
 
     min_font_sz = max(22, int(min_dim * 0.030))
+    shrink_min_sz = max(16, int(min_dim * 0.022))
     title_font_sz = max(min_font_sz, title_font_sz)
-    pad_x_inner = max(36, int(w * 0.038))
+    pad_x_inner = max(20, min(int(w * 0.038), int(w * 0.06)))
     max_text_w = max(120, int(w * max_width_ratio) - pad_x_inner * 2)
 
     title_font = _load_cjk_font(title_font_sz, weight="heavy")
@@ -1429,24 +1489,33 @@ def _draw_frosted_glass_box(
         return bw, bh, pad_top, line_h, div_gap, mh
 
     box_w, box_h, pad_top, line_h, div_gap, meta_h = _measure_box(title_font_sz, lines, title_font, compact=False)
+    max_box_h = max(64, int(h * 0.44))
+    while box_h > max_box_h and title_font_sz > shrink_min_sz:
+        title_font_sz = max(shrink_min_sz, title_font_sz - 3)
+        title_font = _load_cjk_font(title_font_sz, weight="heavy")
+        lines = _wrap_title_smart(probe_draw, title, title_font, max_text_w, max_lines=max_lines, stroke_width=stroke_w)
+        box_w, box_h, pad_top, line_h, div_gap, meta_h = _measure_box(title_font_sz, lines, title_font, compact=True)
+
+    min_bottom_margin = max(10, int(h * 0.016))
     bottom_limit_px = h - max(12, int(h * bottom_margin_ratio))
     by0 = bottom_limit_px - box_h
 
     max_face_bottom_px = max((int(round(f.bottom * h)) for f in (faces or [])), default=0)
     if max_face_bottom_px > 0 and by0 < max_face_bottom_px + 10:
-        bottom_limit_px = h - max(10, int(h * 0.016))
+        bottom_limit_px = h - min_bottom_margin
         by0 = bottom_limit_px - box_h
         if by0 < max_face_bottom_px + 8:
-            title_font_sz = max(min_font_sz, int(title_font_sz * 0.88))
+            title_font_sz = max(shrink_min_sz, int(title_font_sz * 0.88))
             title_font = _load_cjk_font(title_font_sz, weight="heavy")
-            lines = _wrap_text(probe_draw, title, title_font, max_text_w)
+            lines = _wrap_title_smart(probe_draw, title, title_font, max_text_w, max_lines=max_lines, stroke_width=stroke_w)
             box_w, box_h, pad_top, line_h, div_gap, meta_h = _measure_box(title_font_sz, lines, title_font, compact=True)
-            by0 = max(max_face_bottom_px + 6, min(bottom_limit_px - box_h, h - box_h - 10))
+            max_valid_by0 = max(0, h - box_h - min_bottom_margin)
+            by0 = max(0, min(max_valid_by0, max(max_face_bottom_px + 6, bottom_limit_px - box_h)))
 
-    bx0 = max(0, (w - box_w) // 2)
-    bx1 = min(w - 1, bx0 + box_w)
+    by0 = max(0, min(by0, max(0, h - box_h - min_bottom_margin)))
+    bx0 = max(4, (w - box_w) // 2)
+    bx1 = min(w - 5, bx0 + box_w)
     by1 = min(h - 1, by0 + box_h)
-    by0 = max(0, by0)
     box_w = max(2, bx1 - bx0)
     box_h = max(2, by1 - by0)
     radius = max(14, int(min_dim * 0.020))
@@ -1614,24 +1683,30 @@ def render_natural_cover_image(
     theme: str = "tiffany",
     color_scheme: str = "tiffany",
     custom_accent: str = "#0ABAB5",
+    preserve_framing: bool = False,
 ) -> Image.Image:
     """Render natural-portrait cover with guest-locked crop (or 4:3 cinema fit-width for two-shots) + themed card."""
     cover_accent = None if theme == "crimson" else resolve_nav_palette(color_scheme, custom_accent)["accent_rgb"]
     orig_w, orig_h = frame_img.size
     ar = width / max(1, height)
     s_ar = orig_w / max(1, orig_h)
-    use_cinema_fit = False
-    if 1.0 <= ar < 1.5 and orig_w > 0 and orig_h > 0 and s_ar > ar * 1.15 and len(faces) >= 2:
-        base_vw = (orig_h * ar) / orig_w
-        span_x = max(f.x + f.w for f in faces) - min(f.x for f in faces)
-        if span_x > base_vw * 0.85:
-            use_cinema_fit = True
-
-    if use_cinema_fit:
-        bg, safe_faces = compose_cinema_fit_width_frame(frame_img.convert("RGBA"), width, height, faces)
+    if preserve_framing and orig_w > 0 and orig_h > 0 and abs(s_ar - ar) <= 0.03:
+        rgba = frame_img.convert("RGBA")
+        bg = rgba if (orig_w == width and orig_h == height) else rgba.resize((width, height), Image.Resampling.LANCZOS)
+        safe_faces = list(faces)
     else:
-        safe_bottom_ratio = 0.68 if ar < 1.0 else 0.735
-        bg, safe_faces = crop_frame_face_safe(frame_img.convert("RGBA"), width, height, faces, safe_bottom_ratio=safe_bottom_ratio)
+        use_cinema_fit = False
+        if 1.0 <= ar < 1.5 and orig_w > 0 and orig_h > 0 and s_ar > ar * 1.15 and len(faces) >= 2:
+            base_vw = (orig_h * ar) / orig_w
+            span_x = max(f.x + f.w for f in faces) - min(f.x for f in faces)
+            if span_x > base_vw * 0.85:
+                use_cinema_fit = True
+
+        if use_cinema_fit:
+            bg, safe_faces = compose_cinema_fit_width_frame(frame_img.convert("RGBA"), width, height, faces)
+        else:
+            safe_bottom_ratio = 0.68 if ar < 1.0 else 0.735
+            bg, safe_faces = crop_frame_face_safe(frame_img.convert("RGBA"), width, height, faces, safe_bottom_ratio=safe_bottom_ratio)
 
     # Subtle top & bottom edge scrim so badges and Tiffany card read crisply without dulling bright areas
     scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -1664,8 +1739,14 @@ def _crop_pil_image_and_faces(
     frame_img: Image.Image,
     faces: list[FaceBox] | None,
     crop_rect: CropRect | None,
+    blur_regions: list[BlurRegion] | None = None,
+    timestamp_s: float | None = None,
 ) -> tuple[Image.Image, list[FaceBox]]:
-    """Crop PIL frame image to CropRect and remap normalized FaceBox coordinates."""
+    """Apply fixed/tracked blur masks in source coords, then crop PIL frame image and remap FaceBox coords."""
+    if blur_regions:
+        frame_img = apply_static_blur_to_pil_image(
+            frame_img, blur_regions, timestamp_s=timestamp_s
+        )
     face_list = list(faces or [])
     if crop_rect is None:
         return frame_img, face_list
@@ -1725,6 +1806,7 @@ def compose_pip_card_image(
     color_scheme: str = "amber",
     custom_accent: str = "#0ABAB5",
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> Image.Image:
     """
     Compose the dark charcoal editorial card with customizable color scheme,
@@ -1785,7 +1867,11 @@ def compose_pip_card_image(
 
             with Image.open(portrait_frame.image_path) as raw_im:
                 cropped_im, cropped_faces = _crop_pil_image_and_faces(
-                    raw_im.convert("RGBA"), portrait_frame.faces, crop_rect
+                    raw_im.convert("RGBA"),
+                    portrait_frame.faces,
+                    crop_rect,
+                    blur_regions,
+                    timestamp_s=portrait_frame.timestamp_s,
                 )
                 pip_img = crop_pip_portrait(cropped_im, pip_w, pip_h, cropped_faces)
             pip_mask = Image.new("L", (pip_w, pip_h), 0)
@@ -1836,7 +1922,7 @@ def compose_pip_card_image(
 
         with Image.open(portrait_frame.image_path) as raw_im:
             cropped_im, cropped_faces = _crop_pil_image_and_faces(
-                raw_im.convert("RGBA"), portrait_frame.faces, crop_rect
+                raw_im.convert("RGBA"), portrait_frame.faces, crop_rect, blur_regions
             )
             pip_img = crop_pip_portrait(cropped_im, pip_w, pip_h, cropped_faces)
         pip_mask = Image.new("L", (pip_w, pip_h), 0)
@@ -2039,6 +2125,24 @@ def _save_cover_jpeg(img: Image.Image, out_path: Path, comment: bytes | None = N
     img.convert("RGB").save(out_path, **save_kwargs)
 
 
+def _resolve_cover_canvas_size(
+    src_w: int,
+    src_h: int,
+    crop_rect: CropRect | None,
+) -> tuple[int, int]:
+    """Return even-aligned cover dimensions matching effective crop aspect ratio."""
+    base_w = max(16, int(src_w or 1920))
+    base_h = max(16, int(src_h or 1080))
+    if crop_rect is None:
+        return base_w, base_h
+    cw, ch = crop_output_size(crop_rect, base_w, base_h)
+    if min(cw, ch) < 720 and max(cw, ch) < 1280:
+        scale = min(720.0 / max(1, min(cw, ch)), 1920.0 / max(1, max(cw, ch)))
+        cw = max(16, int(round(cw * scale)) & ~1)
+        ch = max(16, int(round(ch * scale)) & ~1)
+    return cw, ch
+
+
 def _render_cover_image_at_size(
     *,
     selected: SelectedFrame,
@@ -2056,6 +2160,8 @@ def _render_cover_image_at_size(
     color_scheme: str = "tiffany",
     custom_accent: str = "#0ABAB5",
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
+    preserve_framing: bool = False,
 ) -> Image.Image:
     if style == "editorial_pip" and width >= height:
         return compose_pip_card_image(
@@ -2071,9 +2177,16 @@ def _render_cover_image_at_size(
             color_scheme=color_scheme,
             custom_accent=custom_accent,
             crop_rect=crop_rect,
+            blur_regions=blur_regions,
         )
     with Image.open(selected.image_path) as raw_im:
-        cropped_im, cropped_faces = _crop_pil_image_and_faces(raw_im, selected.faces, crop_rect)
+        cropped_im, cropped_faces = _crop_pil_image_and_faces(
+            raw_im,
+            selected.faces,
+            crop_rect,
+            blur_regions,
+            timestamp_s=selected.timestamp_s,
+        )
         return render_natural_cover_image(
             frame_img=cropped_im,
             faces=cropped_faces,
@@ -2086,6 +2199,7 @@ def _render_cover_image_at_size(
             theme=theme,
             color_scheme=color_scheme,
             custom_accent=custom_accent,
+            preserve_framing=preserve_framing,
         )
 
 
@@ -2107,6 +2221,7 @@ def sync_existing_platform_covers(
     color_scheme: str = "tiffany",
     custom_accent: str = "#0ABAB5",
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> list[Path]:
     """Refresh any existing AutoSub platform cover siblings in place from clean raw portrait frames."""
     written: list[Path] = []
@@ -2132,6 +2247,7 @@ def sync_existing_platform_covers(
             color_scheme=color_scheme,
             custom_accent=custom_accent,
             crop_rect=crop_rect,
+            blur_regions=blur_regions,
         )
         _save_cover_jpeg(img, p, comment=build_autosub_cover_comment(title, orient, video_path, published_date))
         written.append(p)
@@ -2247,6 +2363,7 @@ def _compose_clip_cover_image(
     cover_path: Path,
     hero_pool: list[SelectedFrame] | None = None,
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> bool:
     if not selected.image_path.exists():
         return False
@@ -2262,9 +2379,9 @@ def _compose_clip_cover_image(
     left_meta = [f"时长 {dur_text}", manifest.metadata.channel_zh or manifest.metadata.channel or ""]
 
     nav_s = resolve_navigation_settings(cfg)
-    w = manifest.source.width or 1920
-    h = manifest.source.height or 1080
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest, clip)
+    eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest, clip)
+    w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
     out_img = _render_cover_image_at_size(
         selected=selected,
         width=w,
@@ -2280,6 +2397,8 @@ def _compose_clip_cover_image(
         color_scheme=nav_s["color_scheme"],
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
+        preserve_framing=eff_crop is not None,
     )
     _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
@@ -2298,6 +2417,7 @@ def _compose_clip_cover_image(
         color_scheme=nav_s["color_scheme"],
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
     )
     return True
 
@@ -2316,6 +2436,7 @@ def _generate_clip_cover(
     cover_path: Path,
     reuse_cached_frame: bool = False,
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> bool:
     """Select an unsubtitled face-verified frame and render clip cover."""
     c_cfg = cfg.get("cover", {})
@@ -2341,6 +2462,7 @@ def _generate_clip_cover(
         cover_path=cover_path,
         hero_pool=hero_pool,
         crop_rect=crop_rect,
+        blur_regions=blur_regions,
     )
 
 
@@ -2354,6 +2476,7 @@ def _generate_remix_cover(
     cover_path: Path,
     total_duration_s: float | None = None,
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> bool:
     """Render cover JPEG for Remix highlight video (supports natural & editorial_pip styles)."""
     c_cfg = cfg.get("cover", {})
@@ -2373,14 +2496,14 @@ def _generate_remix_cover(
 
     dur_text = _fmt_dur(dur_s)
     meta_parts = _build_cover_meta_parts(manifest, published_date)
-    w = manifest.source.width or 1920
-    h = manifest.source.height or 1080
     remix_title = (manifest.remix.cover_title or manifest.remix.title or "全片高光集锦").strip()
     badge_text = "REMIX  ·  高光集锦"
     left_meta = [f"总长 {dur_text}", f"共 {len(enabled_items)} 段精华"]
 
     nav_s = resolve_navigation_settings(cfg)
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest)
+    eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest)
+    w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
     out_img = _render_cover_image_at_size(
         selected=picked,
         width=w,
@@ -2396,6 +2519,8 @@ def _generate_remix_cover(
         color_scheme=nav_s["color_scheme"],
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
+        preserve_framing=eff_crop is not None,
     )
     _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
@@ -2414,6 +2539,7 @@ def _generate_remix_cover(
         color_scheme=nav_s["color_scheme"],
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
     )
     return True
 
@@ -2428,6 +2554,7 @@ def _generate_compilation_cover(
     cover_path: Path,
     total_duration_s: float | None = None,
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> bool:
     """Render cover JPEG for Compilation video."""
     c_cfg = cfg.get("cover", {})
@@ -2446,14 +2573,14 @@ def _generate_compilation_cover(
     dur_s = total_duration_s if (total_duration_s is not None and total_duration_s > 0) else sum(c.end_s - c.start_s for c in enabled_clips)
     dur_text = _fmt_dur(dur_s)
     meta_parts = _build_cover_meta_parts(manifest, published_date)
-    w = manifest.source.width or 1920
-    h = manifest.source.height or 1080
     _, comp_title = _resolve_compilation_effective_title(manifest, persist=True)
     badge_text = "COMPILATION  ·  精选合辑"
     left_meta = [f"总长 {dur_text}", f"精选 {len(enabled_clips)} 支切片"]
 
     nav_s = resolve_navigation_settings(cfg)
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest)
+    eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest)
+    w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
     out_img = _render_cover_image_at_size(
         selected=picked,
         width=w,
@@ -2469,6 +2596,8 @@ def _generate_compilation_cover(
         color_scheme=nav_s["color_scheme"],
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
+        preserve_framing=eff_crop is not None,
     )
     _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
@@ -2487,6 +2616,7 @@ def _generate_compilation_cover(
         color_scheme=nav_s["color_scheme"],
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
     )
     return True
 
@@ -2501,6 +2631,7 @@ def _generate_clean_cut_cover(
     cover_path: Path,
     total_duration_s: float | None = None,
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> bool:
     """Render cover JPEG for Clean Cut full video."""
     c_cfg = cfg.get("cover", {})
@@ -2522,13 +2653,13 @@ def _generate_clean_cut_cover(
     saved_s = max(0.0, float(manifest.source.duration_s or kept_dur) - kept_dur)
     dur_text = _fmt_dur(kept_dur)
     meta_parts = _build_cover_meta_parts(manifest, published_date)
-    w = manifest.source.width or 1920
-    h = manifest.source.height or 1080
     cc_title = (manifest.clean_cut.cover_title or manifest.clean_cut.title or manifest.metadata.original_theme_zh or manifest.metadata.original_title or "全片净版").strip()
     badge_text = "CLEAN CUT  ·  净版全片"
     left_meta = [f"净版 {dur_text}", f"已剪除 {_fmt_dur(saved_s)}" if saved_s > 0.5 else "完整合规版"]
 
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest)
+    eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest)
+    w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
     out_img = _render_cover_image_at_size(
         selected=picked,
         width=w,
@@ -2543,6 +2674,8 @@ def _generate_clean_cut_cover(
         left_meta_lines=left_meta,
         theme="crimson",
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
+        preserve_framing=eff_crop is not None,
     )
     _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
@@ -2560,6 +2693,7 @@ def _generate_clean_cut_cover(
         hero_pool=hero_pool,
         theme="crimson",
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
     )
     return True
 
@@ -2709,14 +2843,13 @@ def sync_platform_covers_for_target(
         elif plat == "wechat":
             spec_keys.extend(["wechat", "wechat_share"])
 
-    eff_crop = (
-        resolve_effective_crop(
-            manifest,
-            next((c for c in manifest.clips if c.clip_id == target), None)
-            if target not in ("remix", "compilation", "clean_cut")
-            else None,
-        )
+    target_clip_obj = (
+        next((c for c in manifest.clips if c.clip_id == target), None)
+        if target not in ("remix", "compilation", "clean_cut")
+        else None
     )
+    eff_crop = resolve_effective_crop(manifest, target_clip_obj)
+    eff_blurs = resolve_effective_blur_regions(manifest, target_clip_obj)
     nav_s = resolve_navigation_settings(cfg)
     for key in spec_keys:
         if key in seen_specs or key not in _PLATFORM_COVER_SPECS:
@@ -2741,15 +2874,17 @@ def sync_platform_covers_for_target(
             color_scheme=nav_s["color_scheme"],
             custom_accent=nav_s["custom_accent"],
             crop_rect=eff_crop,
+            blur_regions=eff_blurs,
         )
         _save_cover_jpeg(img, out_path, comment=build_autosub_cover_comment(effective_title, orient, target_mp4, published_date))
         written.append(out_path)
 
     if "xiaohongshu" in platforms and (not cover_jpg.exists() or effective_title != stored_title):
+        mw, mh = _resolve_cover_canvas_size(w, h, eff_crop)
         img = _render_cover_image_at_size(
             selected=selected,
-            width=w,
-            height=h,
+            width=mw,
+            height=mh,
             badge_text=badge_text,
             dur_text=dur_text,
             title=effective_title,
@@ -2762,6 +2897,8 @@ def sync_platform_covers_for_target(
             color_scheme=nav_s["color_scheme"],
             custom_accent=nav_s["custom_accent"],
             crop_rect=eff_crop,
+            blur_regions=eff_blurs,
+            preserve_framing=eff_crop is not None,
         )
         _save_cover_jpeg(img, cover_jpg)
         written.append(cover_jpg)
@@ -2796,6 +2933,7 @@ def refresh_single_cover(
         cover_jpg = target_mp4.with_suffix(".jpg")
         effective_title = (manifest.remix.cover_title or manifest.remix.title or "全片高光集锦").strip()
         proj_crop = resolve_effective_crop(manifest)
+        proj_blurs = resolve_effective_blur_regions(manifest)
         exp_hash = compute_cover_hash(
             key="remix",
             title=effective_title,
@@ -2806,6 +2944,7 @@ def refresh_single_cover(
             cfg=cfg,
             published_date=published_date,
             crop_rect=proj_crop,
+            blur_regions=proj_blurs,
         )
         ok = _generate_remix_cover(
             manifest=manifest,
@@ -2815,6 +2954,7 @@ def refresh_single_cover(
             published_date=published_date,
             cover_path=cover_jpg,
             crop_rect=proj_crop,
+            blur_regions=proj_blurs,
         )
         if ok:
             manifest.remix.cover_file = str(cover_jpg)
@@ -2838,6 +2978,7 @@ def refresh_single_cover(
         cover_jpg = target_mp4.with_suffix(".jpg")
         _, effective_title = _resolve_compilation_effective_title(manifest, persist=True)
         proj_crop = resolve_effective_crop(manifest)
+        proj_blurs = resolve_effective_blur_regions(manifest)
         exp_hash = compute_cover_hash(
             key="compilation",
             title=effective_title,
@@ -2848,6 +2989,7 @@ def refresh_single_cover(
             cfg=cfg,
             published_date=published_date,
             crop_rect=proj_crop,
+            blur_regions=proj_blurs,
         )
         ok = _generate_compilation_cover(
             manifest=manifest,
@@ -2858,6 +3000,7 @@ def refresh_single_cover(
             cover_path=cover_jpg,
             total_duration_s=est_dur_s,
             crop_rect=proj_crop,
+            blur_regions=proj_blurs,
         )
         if ok:
             manifest.compilation.cover_file = str(cover_jpg)
@@ -2883,6 +3026,7 @@ def refresh_single_cover(
             or "全片净版"
         ).strip()
         proj_crop = resolve_effective_crop(manifest)
+        proj_blurs = resolve_effective_blur_regions(manifest)
         exp_hash = compute_cover_hash(
             key="clean_cut",
             title=effective_title,
@@ -2894,6 +3038,7 @@ def refresh_single_cover(
             published_date=published_date,
             theme="crimson",
             crop_rect=proj_crop,
+            blur_regions=proj_blurs,
         )
         ok = _generate_clean_cut_cover(
             manifest=manifest,
@@ -2904,6 +3049,7 @@ def refresh_single_cover(
             cover_path=cover_jpg,
             total_duration_s=kept_dur,
             crop_rect=proj_crop,
+            blur_regions=proj_blurs,
         )
         if ok:
             manifest.clean_cut.cover_file = str(cover_jpg)
@@ -2921,6 +3067,7 @@ def refresh_single_cover(
         cover_jpg = target_mp4.with_suffix(".jpg")
         effective_title = (clip.cover_title or clip.title).strip()
         clip_crop = resolve_effective_crop(manifest, clip)
+        clip_blurs = resolve_effective_blur_regions(manifest, clip)
         exp_hash = compute_cover_hash(
             key=clip.clip_id,
             title=effective_title,
@@ -2931,6 +3078,7 @@ def refresh_single_cover(
             cfg=cfg,
             published_date=published_date,
             crop_rect=clip_crop,
+            blur_regions=clip_blurs,
         )
         ok = _generate_clip_cover(
             clean_video=frame_src,
@@ -2945,6 +3093,7 @@ def refresh_single_cover(
             cover_path=cover_jpg,
             reuse_cached_frame=True,
             crop_rect=clip_crop,
+            blur_regions=clip_blurs,
         )
         if ok:
             clip.cover_file = str(cover_jpg)
@@ -3459,6 +3608,7 @@ def _create_title_card_video(
     color_scheme: str = "amber",
     custom_accent: str = "#0ABAB5",
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> bool:
     """Render an editorial PiP title card PNG and encode to an MP4 segment matching main stream."""
     img = compose_pip_card_image(
@@ -3474,6 +3624,7 @@ def _create_title_card_video(
         color_scheme=color_scheme,
         custom_accent=custom_accent,
         crop_rect=crop_rect,
+        blur_regions=blur_regions,
     )
 
     png_path = out_mp4.with_suffix(".png")
@@ -3561,6 +3712,7 @@ def _render_remix(
     remix.render_hash = compute_remix_render_hash(manifest)
     effective_remix_title = (remix.cover_title or remix.title or "全片高光集锦").strip()
     proj_crop = resolve_effective_crop(manifest)
+    proj_blurs = resolve_effective_blur_regions(manifest)
     exp_remix_cover_hash = compute_cover_hash(
         key="remix",
         title=effective_remix_title,
@@ -3571,6 +3723,7 @@ def _render_remix(
         cfg=cfg,
         published_date=published_date,
         crop_rect=proj_crop,
+        blur_regions=proj_blurs,
     )
 
     if remix.render_hash == remix.last_rendered_hash:
@@ -3587,6 +3740,7 @@ def _render_remix(
                     published_date=published_date,
                     cover_path=cover_jpg,
                     crop_rect=proj_crop,
+                    blur_regions=proj_blurs,
                 ):
                     remix.cover_file = str(cover_jpg)
                     remix.cover_hash = exp_remix_cover_hash
@@ -3811,6 +3965,10 @@ def _render_remix(
                         manifest,
                         clip_by_id.get(it.source_clip_id) if it.source_clip_id else None,
                     ),
+                    blur_regions=resolve_effective_blur_regions(
+                        manifest,
+                        clip_by_id.get(it.source_clip_id) if it.source_clip_id else None,
+                    ),
                 )
                 if ok_card:
                     concat_files.append(card_mp4)
@@ -3833,6 +3991,7 @@ def _render_remix(
         src_clip = clip_by_id.get(it.source_clip_id) if it.source_clip_id else None
         item_crop = resolve_effective_crop(manifest, src_clip)
         item_crop_vf = crop_vf_expr(item_crop, src_w, src_h)
+        item_blurs = resolve_effective_blur_regions(manifest, src_clip)
         for part_i, (sub_s, sub_e) in enumerate(sub_spans):
             seg_mp4 = tmp_dir / f"seg_{idx + 1:02d}_{part_i + 1:02d}.mp4"
             dur = max(0.5, sub_e - sub_s)
@@ -3846,6 +4005,7 @@ def _render_remix(
             need_rmx_mask = bool(
                 (clean_vid is not None and masked_ass is not None and _span_needs_mask(sub_s, sub_e, mask_spans))
                 or _span_needs_visual_mask(sub_s, sub_e, visual_mask_regions)
+                or item_blurs
             )
             if need_rmx_mask:
                 use_clean = clean_vid is not None and masked_ass is not None
@@ -3865,6 +4025,7 @@ def _render_remix(
                     video_size=(src_w, src_h),
                     overlay_png=nav_png,
                     crop_vf=item_crop_vf,
+                    static_blur_regions=item_blurs,
                 )
             else:
                 fade_s = min(0.03, dur * 0.15)
@@ -4109,6 +4270,7 @@ def _render_remix(
         cover_path=cover_jpg,
         total_duration_s=cursor_s,
         crop_rect=proj_crop,
+        blur_regions=proj_blurs,
     ):
         remix.cover_file = str(cover_jpg)
         remix.cover_hash = exp_remix_cover_hash
@@ -4178,6 +4340,7 @@ def _render_compilation(
     _, effective_title = _resolve_compilation_effective_title(manifest, persist=True)
     comp.render_hash = compute_compilation_render_hash(manifest)
     proj_crop = resolve_effective_crop(manifest)
+    proj_blurs = resolve_effective_blur_regions(manifest)
     exp_cover_hash = compute_cover_hash(
         key="compilation",
         title=effective_title,
@@ -4188,6 +4351,7 @@ def _render_compilation(
         cfg=cfg,
         published_date=published_date,
         crop_rect=proj_crop,
+        blur_regions=proj_blurs,
     )
 
     if comp.render_hash == comp.last_rendered_hash:
@@ -4205,6 +4369,7 @@ def _render_compilation(
                     cover_path=cover_jpg,
                     total_duration_s=est_dur_s,
                     crop_rect=proj_crop,
+                    blur_regions=proj_blurs,
                 ):
                     comp.cover_file = str(cover_jpg)
                     comp.cover_hash = exp_cover_hash
@@ -4294,6 +4459,7 @@ def _render_compilation(
                 color_scheme=nav_color_scheme,
                 custom_accent=nav_custom_accent,
                 crop_rect=resolve_effective_crop(manifest, clip),
+                blur_regions=resolve_effective_blur_regions(manifest, clip),
             )
             concat_files.append(card_mp4)
 
@@ -4336,6 +4502,7 @@ def _render_compilation(
         # 2. Obtain clean base clip segment (reuse cached standalone clip if up-to-date)
         clip_crop = resolve_effective_crop(manifest, clip)
         clip_crop_vf = crop_vf_expr(clip_crop, src_w, src_h)
+        clip_blurs = resolve_effective_blur_regions(manifest, clip)
         clip_masks = (
             get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg)
             if manifest.clean_cut.apply_to_clips
@@ -4348,6 +4515,7 @@ def _render_compilation(
             manifest.source.subtitle_sha256,
             mask_payload=clip_masks,
             crop_rect=clip_crop,
+            blur_regions=clip_blurs,
         )
         base_mp4: Path | None = (
             Path(clip.output_file)
@@ -4377,6 +4545,7 @@ def _render_compilation(
                 visual_mask_regions=visual_mask_regions,
                 video_size=(src_w, src_h),
                 crop_vf=clip_crop_vf,
+                static_blur_regions=clip_blurs,
             )
             if ok and raw_seg_mp4.exists():
                 base_mp4 = raw_seg_mp4
@@ -4505,6 +4674,7 @@ def _render_compilation(
             cover_path=cover_jpg,
             total_duration_s=est_dur_s,
             crop_rect=proj_crop,
+            blur_regions=proj_blurs,
         ):
             comp.cover_file = str(cover_jpg)
             comp.cover_hash = exp_cover_hash
@@ -4544,9 +4714,10 @@ def _render_clean_cut(
     cc = manifest.clean_cut
     active_segs = get_active_cut_segments(manifest, cfg)
     proj_crop = resolve_effective_crop(manifest)
-    if not active_segs and proj_crop is None:
+    proj_blurs = resolve_effective_blur_regions(manifest)
+    if not active_segs and proj_crop is None and not proj_blurs:
         cc.enabled = False
-        store.log("[render] 当前没有任何生效的去广、脱敏片段或画面裁剪，自动跳过全片净版")
+        store.log("[render] 当前没有任何生效的去广、脱敏片段、画面裁剪或遮蔽，自动跳过全片净版")
         store.save(manifest)
         return None
     keep_spans = _clean_cut_keep_spans(manifest, cfg)
@@ -4589,6 +4760,7 @@ def _render_clean_cut(
         published_date=published_date,
         theme="crimson",
         crop_rect=proj_crop,
+        blur_regions=proj_blurs,
     )
 
     if cc.render_hash == cc.last_rendered_hash:
@@ -4606,6 +4778,7 @@ def _render_clean_cut(
                     cover_path=cover_jpg,
                     total_duration_s=kept_dur,
                     crop_rect=proj_crop,
+                    blur_regions=proj_blurs,
                 ):
                     cc.cover_file = str(cover_jpg)
                     cc.cover_hash = exp_cover_hash
@@ -4634,10 +4807,18 @@ def _render_clean_cut(
     src_video = Path(manifest.source.render_video)
     src_w, src_h = _probe_video_wh(str(src_video), manifest.source.width or 1920, manifest.source.height or 1080)
     proj_crop_vf = crop_vf_expr(proj_crop, src_w, src_h)
-    precise_copy = should_use_precise_copy(manifest, cfg) and not mask_spans and not visual_mask_regions and not proj_crop_vf
+    precise_copy = (
+        should_use_precise_copy(manifest, cfg)
+        and not mask_spans
+        and not visual_mask_regions
+        and not proj_crop_vf
+        and not proj_blurs
+    )
     store.log(
         f"[render] 开始渲染全片净版: 生效 {len(active_segs)} 段（去广 {ad_cnt} / 删敏 {max(0, pol_del_cnt)} / 遮蔽 {pol_mask_cnt} [含画面模糊 {len(visual_mask_regions)}]，时长变化 -{saved_s:.1f}s），"
-        f"{'裁剪=' + proj_crop_vf + '，' if proj_crop_vf else ''}模式={'极速无损' if precise_copy else '帧精准硬件重编'}"
+        f"{'裁剪=' + proj_crop_vf + '，' if proj_crop_vf else ''}"
+        f"{'固定遮蔽=' + str(len(proj_blurs)) + '区，' if proj_blurs else ''}"
+        f"模式={'极速无损' if precise_copy else '帧精准硬件重编'}"
     )
 
     fade_ms = int(cfg.get("boundary", {}).get("audio_fade_ms", 25))
@@ -4658,6 +4839,7 @@ def _render_clean_cut(
         visual_mask_regions=visual_mask_regions,
         video_size=(src_w, src_h),
         crop_vf=proj_crop_vf,
+        static_blur_regions=proj_blurs,
     )
     if not ok or not out_mp4.exists():
         store.log(f"[render] 全片净版渲染失败: {err}")
@@ -4666,10 +4848,15 @@ def _render_clean_cut(
     cc.last_rendered_hash = cc.render_hash
     cc.output_file = str(out_mp4)
     base_tag = describe_applied_filter(manifest, None, cfg)
-    if not active_segs and proj_crop is not None:
-        cc.rendered_filter_tag = "画面裁剪"
-    elif proj_crop is not None:
-        cc.rendered_filter_tag = f"{base_tag} + 画面裁剪"
+    extra_tags: list[str] = []
+    if proj_crop is not None:
+        extra_tags.append("画面裁剪")
+    if proj_blurs:
+        extra_tags.append("画面遮蔽")
+    if not active_segs and extra_tags:
+        cc.rendered_filter_tag = " + ".join(extra_tags)
+    elif extra_tags:
+        cc.rendered_filter_tag = f"{base_tag} + {' + '.join(extra_tags)}"
     else:
         cc.rendered_filter_tag = base_tag
     if _generate_clean_cut_cover(
@@ -4681,6 +4868,7 @@ def _render_clean_cut(
         cover_path=cover_jpg,
         total_duration_s=kept_dur,
         crop_rect=proj_crop,
+        blur_regions=proj_blurs,
     ):
         cc.cover_file = str(cover_jpg)
         cc.cover_hash = exp_cover_hash
@@ -4720,10 +4908,10 @@ def render_clean_cut_and_cover(
     """On-demand render of Clean Cut full video and cover."""
     if cfg is None:
         cfg = load_editorial_config()
-    if not get_active_cut_segments(manifest, cfg) and resolve_effective_crop(manifest) is None:
+    if not get_active_cut_segments(manifest, cfg) and resolve_effective_crop(manifest) is None and not resolve_effective_blur_regions(manifest):
         manifest.clean_cut.enabled = False
         store.save(manifest)
-        return False, "当前没有任何需要剪切、脱敏或画面裁剪的内容，无需输出全片净版"
+        return False, "当前没有任何需要剪切、脱敏、画面裁剪或遮蔽的内容，无需输出全片净版"
     manifest.clean_cut.enabled = True
     use_vt = _has_videotoolbox()
     published_date = _ensure_published_date(manifest, store)
@@ -4951,6 +5139,7 @@ def run_render_stage(
                 continue
             eff_crop = resolve_effective_crop(manifest, clip)
             clip_crop_vf = crop_vf_expr(eff_crop, src_w, src_h)
+            eff_blurs = resolve_effective_blur_regions(manifest, clip)
             clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg) if apply_links else []
             clip.render_hash = compute_clip_render_hash(
                 clip,
@@ -4959,6 +5148,7 @@ def run_render_stage(
                 manifest.source.subtitle_sha256,
                 mask_payload=clip_masks,
                 crop_rect=eff_crop,
+                blur_regions=eff_blurs,
             )
             fname = build_clip_filename(clip, manifest, published_date)
             out_mp4 = output_dir / fname
@@ -4974,6 +5164,7 @@ def run_render_stage(
                 cfg=cfg,
                 published_date=published_date,
                 crop_rect=eff_crop,
+                blur_regions=eff_blurs,
             )
 
             if not force and clip.render_hash == clip.last_rendered_hash:
@@ -4995,6 +5186,7 @@ def run_render_stage(
                             cover_path=cover_jpg,
                             reuse_cached_frame=True,
                             crop_rect=eff_crop,
+                            blur_regions=eff_blurs,
                         ):
                             clip.cover_file = str(cover_jpg)
                             clip.cover_hash = exp_cover_hash
@@ -5021,6 +5213,7 @@ def run_render_stage(
                 visual_mask_regions=visual_mask_regions,
                 video_size=(src_w, src_h),
                 crop_vf=clip_crop_vf,
+                static_blur_regions=eff_blurs,
             )
             celapsed = int((time.monotonic() - ct0) * 1000)
 
@@ -5044,6 +5237,7 @@ def run_render_stage(
                     published_date=published_date,
                     cover_path=cover_jpg,
                     crop_rect=eff_crop,
+                    blur_regions=eff_blurs,
                 ):
                     clip.cover_file = str(cover_jpg)
                     clip.cover_hash = exp_cover_hash
@@ -5134,7 +5328,9 @@ def run_render_stage(
 
     clean_status = ""
     if "clean_cut" in targets and manifest.clean_cut.enabled and (
-        get_active_cut_segments(manifest, cfg) or resolve_effective_crop(manifest) is not None
+        get_active_cut_segments(manifest, cfg)
+        or resolve_effective_crop(manifest) is not None
+        or bool(resolve_effective_blur_regions(manifest))
     ):
         check_cancelled()
         if force:
@@ -5220,6 +5416,7 @@ def render_single_clip_and_cover(
     )
     eff_crop = resolve_effective_crop(manifest, clip)
     clip_crop_vf = crop_vf_expr(eff_crop, src_w, src_h)
+    eff_blurs = resolve_effective_blur_regions(manifest, clip)
     clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg) if apply_links else []
     clip.render_hash = compute_clip_render_hash(
         clip,
@@ -5228,6 +5425,7 @@ def render_single_clip_and_cover(
         manifest.source.subtitle_sha256,
         mask_payload=clip_masks,
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
     )
     fname = build_clip_filename(clip, manifest, published_date)
     out_mp4 = output_dir / fname
@@ -5243,6 +5441,7 @@ def render_single_clip_and_cover(
         cfg=cfg,
         published_date=published_date,
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
     )
 
     if not force and clip.render_hash == clip.last_rendered_hash and out_mp4.exists() and out_mp4.stat().st_size > 1024:
@@ -5261,6 +5460,7 @@ def render_single_clip_and_cover(
                 cover_path=cover_jpg,
                 reuse_cached_frame=True,
                 crop_rect=eff_crop,
+                blur_regions=eff_blurs,
             )
             clip.cover_file = str(cover_jpg)
             clip.cover_hash = exp_cover_hash
@@ -5283,6 +5483,7 @@ def render_single_clip_and_cover(
         visual_mask_regions=visual_mask_regions,
         video_size=(src_w, src_h),
         crop_vf=clip_crop_vf,
+        static_blur_regions=eff_blurs,
     )
     if not ok:
         store.log(f"[render] 切片 {clip.clip_id} 渲染失败: {err}")
@@ -5307,6 +5508,7 @@ def render_single_clip_and_cover(
         published_date=published_date,
         cover_path=cover_jpg,
         crop_rect=eff_crop,
+        blur_regions=eff_blurs,
     )
     clip.cover_file = str(cover_jpg)
     clip.cover_hash = exp_cover_hash

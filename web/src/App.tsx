@@ -10,16 +10,28 @@ import {
 } from "react";
 import { api } from "./api";
 import VideoCropOverlay, {
+  BLUR_EFFECT_OPTIONS,
+  BLUR_SHAPE_OPTIONS,
+  BLUR_TRACK_OPTIONS,
+  blurEffectLabel,
+  blurShapeLabel,
+  blurTrackLabel,
   computeEvenOutputDims,
   sanitizeRect,
   type NormalizedCropRect,
 } from "./components/VideoCropOverlay";
 import type {
+  BlurEffectStyle,
+  BlurRegion,
+  BlurShape,
+  BlurTrackMode,
   CleanCutConfig,
+  ClipBlurOverride,
   ClipCropOverride,
   ClipItem,
   ContentFilterConfig,
   CutSegment,
+  DetectedTargetBox,
   NavigationConfig,
   PlatformStatus,
   PoliticalAction,
@@ -68,6 +80,23 @@ function resolveEffectiveCropFrontend(
     return isFullFrameRect(s) ? null : s;
   }
   return null;
+}
+
+function resolveEffectiveBlurFrontend(
+  manifest: ProjectManifest | null,
+  clip: ClipItem | null
+): BlurRegion[] {
+  if (!manifest) return [];
+  if (clip?.blur_override) {
+    if (clip.blur_override.mode === "none") return [];
+    if (clip.blur_override.mode === "custom") {
+      return (clip.blur_override.regions || []).filter((r) => r.enabled);
+    }
+  }
+  if (manifest.blur_mask?.enabled) {
+    return (manifest.blur_mask.regions || []).filter((r) => r.enabled);
+  }
+  return [];
 }
 
 interface ComplianceSegmentHit {
@@ -789,12 +818,32 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
+  // Interactive visual edit session (crop + fixed-region blur compose seamlessly)
+  const [visualEditing, setVisualEditing] = useState(false);
+  const [drawTool, setDrawTool] = useState<"crop" | "blur">("crop");
+  const [editPreviewCropped, setEditPreviewCropped] = useState(false);
+  const [cropDraftDirty, setCropDraftDirty] = useState(false);
+  const [blurDraftDirty, setBlurDraftDirty] = useState(false);
+
   // Interactive frame crop state
-  const [cropEditing, setCropEditing] = useState(false);
   const [cropEditScope, setCropEditScope] = useState<"project" | "clip">("project");
-  const [cropDraft, setCropDraft] = useState<NormalizedCropRect>({ x: 0, y: 0, w: 1, h: 0.85 });
+  const [cropDraft, setCropDraft] = useState<NormalizedCropRect>({ x: 0, y: 0, w: 1, h: 1 });
   const [cropPreviewOnly, setCropPreviewOnly] = useState(true);
   const [cropSaving, setCropSaving] = useState(false);
+
+  // Interactive fixed-region blur mask state
+  const [blurEditScope, setBlurEditScope] = useState<"project" | "clip">("project");
+  const [blurDraftRegions, setBlurDraftRegions] = useState<BlurRegion[]>([]);
+  const [selectedBlurId, setSelectedBlurId] = useState<string | null>(null);
+  const [defaultBlurEffect, setDefaultBlurEffect] = useState<BlurEffectStyle>("frosted_light");
+  const [defaultBlurStrength, setDefaultBlurStrength] = useState<number>(60);
+  const [defaultBlurShape, setDefaultBlurShape] = useState<BlurShape>("rect");
+  const [blurSaving, setBlurSaving] = useState(false);
+  const [blurTracking, setBlurTracking] = useState(false);
+  const [blurTrackMsg, setBlurTrackMsg] = useState<string | null>(null);
+  const [candidateTargets, setCandidateTargets] = useState<DetectedTargetBox[]>([]);
+  const [detectingTargets, setDetectingTargets] = useState(false);
+  const [blurPickedIds, setBlurPickedIds] = useState<Record<string, boolean>>({});
 
   // Right pane logs state (loaded only when opened / job running)
   const [rightTab, setRightTab] = useState<"receipts" | "topics" | "logs">("receipts");
@@ -873,6 +922,10 @@ export default function App() {
   const [pubTags, setPubTags] = useState("");
   const [pubPublic, setPubPublic] = useState(false);
   const [pubCollection, setPubCollection] = useState("");
+  const [wxCollections, setWxCollections] = useState<string[]>([]);
+  const [wxCollectionsUpdatedAt, setWxCollectionsUpdatedAt] = useState<string | null>(null);
+  const [wxCollectionsLoading, setWxCollectionsLoading] = useState(false);
+  const [wxCollectionsError, setWxCollectionsError] = useState<string | null>(null);
   const [pubLoginNotice, setPubLoginNotice] = useState<string | null>(null);
   const [pubResettingKey, setPubResettingKey] = useState<string | null>(null);
   const [pubLoginWatchPlat, setPubLoginWatchPlat] = useState<string | null>(null);
@@ -1078,7 +1131,13 @@ export default function App() {
   }, [manifest?.utterances, activeClip?.clip_id, activeClip?.start_utt, activeClip?.end_utt]);
 
   useEffect(() => {
-    setCropEditing(false);
+    setVisualEditing(false);
+    setEditPreviewCropped(false);
+    setCropDraftDirty(false);
+    setBlurDraftDirty(false);
+    setCandidateTargets([]);
+    setBlurTrackMsg(null);
+    setBlurPickedIds({});
   }, [manifest?.project_id, selectedId]);
 
   useEffect(() => {
@@ -1092,30 +1151,589 @@ export default function App() {
     [manifest?.crop, activeClip]
   );
 
+  const effectiveBlurRegions = useMemo(
+    () => resolveEffectiveBlurFrontend(manifest, activeClip),
+    [manifest?.blur_mask, activeClip]
+  );
+
+  const liveCropForPreview = useMemo(() => {
+    if (visualEditing || cropDraftDirty) {
+      const s = sanitizeRect(cropDraft);
+      return isFullFrameRect(s) ? null : s;
+    }
+    return effectiveCrop;
+  }, [visualEditing, cropDraftDirty, cropDraft, effectiveCrop]);
+
+  const liveBlursForPreview = useMemo(
+    () =>
+      (visualEditing || blurDraftDirty ? blurDraftRegions : effectiveBlurRegions).filter(
+        (r) => r.enabled
+      ),
+    [visualEditing, blurDraftDirty, blurDraftRegions, effectiveBlurRegions]
+  );
+
+  const selectedBlurRegion = useMemo(
+    () => blurDraftRegions.find((r) => r.region_id === selectedBlurId) || null,
+    [blurDraftRegions, selectedBlurId]
+  );
+
   const effectiveCropDims = useMemo(() => {
-    if (!effectiveCrop || !manifest) return null;
+    if (!liveCropForPreview || !manifest) return null;
     return computeEvenOutputDims(
-      effectiveCrop,
+      liveCropForPreview,
       manifest.source.width || 1920,
       manifest.source.height || 1080
     );
-  }, [effectiveCrop, manifest?.source.width, manifest?.source.height]);
+  }, [liveCropForPreview, manifest?.source.width, manifest?.source.height]);
 
-  function openCropEditor(scopeOverride?: "project" | "clip") {
+  function handleCropDraftChange(next: NormalizedCropRect) {
+    setCropDraft(next);
+    setCropDraftDirty(true);
+  }
+
+  function handleBlurDraftChange(next: BlurRegion[]) {
+    setBlurDraftRegions(next);
+    setBlurDraftDirty(true);
+  }
+
+  function makeSmoothOvalPolygon(box: NormalizedCropRect, n = 24): number[][] {
+    const cx = box.x + box.w * 0.5;
+    const cy = box.y + box.h * 0.5;
+    const rx = box.w * 0.5;
+    const ry = box.h * 0.5;
+    return Array.from({ length: n }, (_, k) => {
+      const ang = (Math.PI * 2 * k) / n;
+      return [
+        Math.round((cx + Math.cos(ang) * rx) * 10000) / 10000,
+        Math.round((cy + Math.sin(ang) * ry) * 10000) / 10000,
+      ];
+    });
+  }
+
+  function makeDefaultBlurRegion(
+    preset: "bottom" | "top_right" | "center",
+    cropBase?: NormalizedCropRect | null
+  ): BlurRegion {
+    const id = `blur_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    const base = cropBase !== undefined ? cropBase || { x: 0, y: 0, w: 1, h: 1 } : liveCropForPreview || { x: 0, y: 0, w: 1, h: 1 };
+    const r =
+      preset === "top_right"
+        ? sanitizeRect(
+            {
+              x: base.x + base.w * 0.78,
+              y: base.y + base.h * 0.04,
+              w: base.w * 0.18,
+              h: base.h * 0.1,
+            },
+            0.02
+          )
+        : preset === "center"
+        ? sanitizeRect(
+            {
+              x: base.x + base.w * 0.35,
+              y: base.y + base.h * 0.2,
+              w: base.w * 0.3,
+              h: base.h * 0.5,
+            },
+            0.02
+          )
+        : sanitizeRect(
+            {
+              x: base.x + base.w * 0.05,
+              y: base.y + base.h * 0.8,
+              w: base.w * 0.9,
+              h: base.h * 0.16,
+            },
+            0.02
+          );
+    const shape: BlurShape =
+      preset === "center"
+        ? "ellipse"
+        : defaultBlurShape === "polygon"
+        ? "ellipse"
+        : defaultBlurShape;
+    return {
+      region_id: id,
+      enabled: true,
+      ...r,
+      effect: defaultBlurEffect,
+      strength: defaultBlurStrength,
+      shape,
+      points: [],
+      track_mode: "static",
+      track_keyframes: [],
+    };
+  }
+
+  function openVisualEditor(initialTool: "crop" | "blur", scopeOverride?: "project" | "clip") {
     if (!manifest) return;
     setPlayMode("source");
-    const nextScope: "project" | "clip" =
-      scopeOverride ||
-      (activeClip?.crop_override?.mode === "custom" ? "clip" : "project");
-    let initRect: NormalizedCropRect = { x: 0, y: 0, w: 1, h: 0.85 };
-    if (nextScope === "clip" && activeClip?.crop_override?.mode === "custom") {
-      initRect = sanitizeRect(activeClip.crop_override);
-    } else if (manifest.crop?.enabled) {
-      initRect = sanitizeRect(manifest.crop);
+    setDrawTool(initialTool);
+    if (initialTool === "crop") {
+      setEditPreviewCropped(false);
     }
-    setCropEditScope(nextScope);
-    setCropDraft(initRect);
-    setCropEditing(true);
+
+    if (visualEditing) {
+      if (initialTool === "blur" && blurDraftRegions.length === 0) {
+        const initRegion = makeDefaultBlurRegion("bottom", liveCropForPreview);
+        setBlurDraftRegions([initRegion]);
+        setSelectedBlurId(initRegion.region_id);
+        setBlurDraftDirty(true);
+      }
+      return;
+    }
+
+    let resolvedCropForBlur: NormalizedCropRect | null = liveCropForPreview;
+    if (!cropDraftDirty) {
+      const nextCropScope: "project" | "clip" =
+        scopeOverride ||
+        (activeClip?.crop_override?.mode === "custom" ? "clip" : "project");
+      let initCrop: NormalizedCropRect = { x: 0, y: 0, w: 1, h: 1 };
+      let seededDefaultCrop = false;
+      if (nextCropScope === "clip" && activeClip?.crop_override?.mode === "custom") {
+        initCrop = sanitizeRect(activeClip.crop_override);
+      } else if (nextCropScope === "clip" && activeClip?.crop_override?.mode === "none") {
+        initCrop = { x: 0, y: 0, w: 1, h: 1 };
+      } else if (manifest.crop?.enabled) {
+        initCrop = sanitizeRect(manifest.crop);
+      } else if (initialTool === "crop") {
+        initCrop = { x: 0, y: 0, w: 1, h: 0.85 };
+        seededDefaultCrop = true;
+      }
+      setCropEditScope(nextCropScope);
+      setCropDraft(initCrop);
+      if (seededDefaultCrop) setCropDraftDirty(true);
+      resolvedCropForBlur = isFullFrameRect(initCrop) ? null : initCrop;
+    }
+
+    if (!blurDraftDirty) {
+      const nextBlurScope: "project" | "clip" =
+        scopeOverride ||
+        (activeClip?.blur_override?.mode === "custom" ? "clip" : "project");
+      let initRegions: BlurRegion[] = [];
+      let seededDefaultBlur = false;
+      if (nextBlurScope === "clip" && activeClip?.blur_override?.mode === "custom") {
+        initRegions = (activeClip.blur_override.regions || []).map((r) => ({ ...r }));
+      } else if (nextBlurScope === "clip" && activeClip?.blur_override?.mode === "none") {
+        initRegions = [];
+      } else if (manifest.blur_mask?.regions?.length && manifest.blur_mask.enabled) {
+        initRegions = manifest.blur_mask.regions.map((r) => ({ ...r }));
+      } else if (manifest.blur_mask?.regions?.length && initialTool === "blur") {
+        initRegions = manifest.blur_mask.regions.map((r) => ({ ...r }));
+      }
+      if (initRegions.length === 0 && initialTool === "blur") {
+        initRegions = [makeDefaultBlurRegion("bottom", resolvedCropForBlur)];
+        seededDefaultBlur = true;
+      }
+      setBlurEditScope(nextBlurScope);
+      setBlurDraftRegions(initRegions);
+      setSelectedBlurId(initRegions[0]?.region_id || null);
+      if (seededDefaultBlur) setBlurDraftDirty(true);
+    }
+
+    setEditPreviewCropped(false);
+    setVisualEditing(true);
+  }
+
+  function handleBlurScopeChange(nextScope: "project" | "clip") {
+    setBlurEditScope(nextScope);
+    let nextRegions: BlurRegion[] = [];
+    if (nextScope === "clip" && activeClip?.blur_override?.mode === "custom") {
+      nextRegions = (activeClip.blur_override.regions || []).map((r) => ({ ...r }));
+    } else if (manifest?.blur_mask?.regions?.length) {
+      nextRegions = manifest.blur_mask.regions.map((r) => ({ ...r }));
+    }
+    if (nextRegions.length === 0 && drawTool === "blur") {
+      nextRegions = [makeDefaultBlurRegion("bottom", liveCropForPreview)];
+    }
+    setBlurDraftRegions(nextRegions);
+    setSelectedBlurId(nextRegions[0]?.region_id || null);
+    setBlurDraftDirty(true);
+  }
+
+  function handleAddBlurPreset(preset: "bottom" | "top_right" | "center") {
+    const r = makeDefaultBlurRegion(preset, liveCropForPreview);
+    setBlurDraftRegions((prev) => [...prev, r]);
+    setSelectedBlurId(r.region_id);
+    setBlurDraftDirty(true);
+    setDrawTool("blur");
+  }
+
+  function handleUpdateSelectedBlur(patch: Partial<BlurRegion>) {
+    if (patch.effect) setDefaultBlurEffect(patch.effect);
+    if (typeof patch.strength === "number") setDefaultBlurStrength(patch.strength);
+    if (patch.shape) setDefaultBlurShape(patch.shape);
+    if (!selectedBlurId) return;
+    setBlurDraftRegions((prev) =>
+      prev.map((r) => (r.region_id === selectedBlurId ? { ...r, ...patch } : r))
+    );
+    setBlurDraftDirty(true);
+  }
+
+  function handleSetBlurShape(nextShape: BlurShape) {
+    setDefaultBlurShape(nextShape);
+    setDrawTool("blur");
+    if (!selectedBlurId) return;
+    const srcW = Math.max(16, manifest?.source.width || 1920);
+    const srcH = Math.max(16, manifest?.source.height || 1080);
+    setBlurDraftRegions((prev) =>
+      prev.map((r) => {
+        if (r.region_id !== selectedBlurId) return r;
+        let nextBox = { x: r.x, y: r.y, w: r.w, h: r.h };
+        let nextPts = r.points || [];
+        if (nextShape === "circle") {
+          const sidePx = Math.max(
+            24,
+            Math.min(r.w * srcW, r.h * srcH, srcW, srcH)
+          );
+          const cw = Math.max(0.02, Math.min(1, sidePx / srcW));
+          const ch = Math.max(0.02, Math.min(1, sidePx / srcH));
+          const cx = r.x + r.w * 0.5;
+          const cy = r.y + r.h * 0.5;
+          nextBox = sanitizeRect({ x: cx - cw * 0.5, y: cy - ch * 0.5, w: cw, h: ch }, 0.02);
+        } else if (nextShape === "polygon" && nextPts.length < 3) {
+          nextPts = makeSmoothOvalPolygon(nextBox, 24);
+        }
+        return { ...r, ...nextBox, shape: nextShape, points: nextPts };
+      })
+    );
+    setBlurDraftDirty(true);
+  }
+
+  async function handleDetectFrameTargets(mode: "face" | "person") {
+    if (!manifest) return;
+    const t = Math.max(0, videoRef.current?.currentTime ?? activeClip?.start_s ?? 0);
+    setDetectingTargets(true);
+    setCandidateTargets([]);
+    try {
+      const res = await api.detectBlurTargets(manifest.project_id, { t, mode });
+      setCandidateTargets(res.boxes || []);
+      if (!res.boxes || res.boxes.length === 0) {
+        setBlurTrackMsg(
+          `当前帧未检测到${mode === "face" ? "人脸" : "人物"}，请拖动进度条到目标清晰帧后再点「识别当前帧目标」，或直接在画面手动框选目标`
+        );
+      } else {
+        setBlurTrackMsg(
+          `已在当前帧识别出 ${res.boxes.length} 个${
+            mode === "face" ? "人脸" : "人物"
+          }，请先在画面点击绿框选中要遮蔽的对象（也可手动微调框体），再点击「开始追踪」`
+        );
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setDetectingTargets(false);
+    }
+  }
+
+  function handlePickCandidateTarget(box: DetectedTargetBox) {
+    const srcW = Math.max(16, manifest?.source.width || 1920);
+    const srcH = Math.max(16, manifest?.source.height || 1080);
+    const targetRegion = selectedBlurRegion;
+    const rawShape: BlurShape =
+      targetRegion?.shape || (defaultBlurShape === "polygon" ? "ellipse" : defaultBlurShape);
+    const curMode: BlurTrackMode =
+      targetRegion?.track_mode && targetRegion.track_mode !== "static"
+        ? targetRegion.track_mode
+        : "face";
+    const shape: BlurShape =
+      rawShape === "rect" && (curMode === "face" || curMode === "person") ? "ellipse" : rawShape;
+    const avoidSubY =
+      curMode === "person"
+        ? targetRegion?.avoid_subtitle_y ?? 0.8
+        : targetRegion?.avoid_subtitle_y ?? null;
+    const padFactor = curMode === "person" ? 1.08 : 1.3;
+    const cx = box.x + box.w * 0.5;
+    const cy = box.y + box.h * 0.5;
+    let nextBox: NormalizedCropRect;
+    if (shape === "circle") {
+      const sidePx = Math.max(
+        24,
+        Math.min(Math.max(box.w * srcW, box.h * srcH) * padFactor, srcW, srcH)
+      );
+      const cw = Math.max(0.02, Math.min(1, sidePx / srcW));
+      const ch = Math.max(0.02, Math.min(1, sidePx / srcH));
+      nextBox = sanitizeRect({ x: cx - cw * 0.5, y: cy - ch * 0.5, w: cw, h: ch }, 0.02);
+    } else {
+      const bw = Math.max(0.02, Math.min(1, box.w * padFactor));
+      const bh = Math.max(0.02, Math.min(1, box.h * padFactor));
+      nextBox = sanitizeRect({ x: cx - bw * 0.5, y: cy - bh * 0.5, w: bw, h: bh }, 0.02);
+    }
+    const nextPts: number[][] = shape === "polygon" ? makeSmoothOvalPolygon(nextBox, 24) : [];
+
+    let pickedId = targetRegion?.region_id || "";
+    if (targetRegion) {
+      setBlurDraftRegions((prev) =>
+        prev.map((r) =>
+          r.region_id === targetRegion.region_id
+            ? {
+                ...r,
+                ...nextBox,
+                shape,
+                points: nextPts,
+                track_mode: curMode,
+                track_anchor_t: null,
+                track_keyframes: [],
+                avoid_subtitle_y: avoidSubY,
+              }
+            : r
+        )
+      );
+    } else {
+      pickedId = `blur_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const created: BlurRegion = {
+        region_id: pickedId,
+        enabled: true,
+        ...nextBox,
+        effect: defaultBlurEffect,
+        strength: defaultBlurStrength,
+        shape,
+        points: nextPts,
+        track_mode: curMode,
+        track_keyframes: [],
+        avoid_subtitle_y: avoidSubY,
+      };
+      setBlurDraftRegions((prev) => [...prev, created]);
+      setSelectedBlurId(pickedId);
+    }
+    setBlurPickedIds((prev) => ({ ...prev, [pickedId]: true }));
+    setCandidateTargets([]);
+    setBlurDraftDirty(true);
+    setBlurTrackMsg(`已选中「${box.label}」，请点击「开始追踪」生成动态轨迹`);
+  }
+
+  function handleSetBlurTrackMode(nextMode: BlurTrackMode) {
+    setBlurTrackMsg(null);
+    setCandidateTargets([]);
+    if (!selectedBlurId) return;
+    setBlurDraftRegions((prev) =>
+      prev.map((r) => {
+        if (r.region_id !== selectedBlurId) return r;
+        if (nextMode === "static") {
+          return { ...r, track_mode: "static", track_anchor_t: null, track_keyframes: [] };
+        }
+        const sameMode = r.track_mode === nextMode;
+        const nextAvoidY =
+          nextMode === "person" ? r.avoid_subtitle_y ?? 0.8 : r.avoid_subtitle_y ?? null;
+        return {
+          ...r,
+          track_mode: nextMode,
+          track_keyframes: sameMode ? r.track_keyframes || [] : [],
+          avoid_subtitle_y: nextAvoidY,
+        };
+      })
+    );
+    setBlurDraftDirty(true);
+    if (nextMode === "face" || nextMode === "person") {
+      setBlurPickedIds((prev) => ({ ...prev, [selectedBlurId]: false }));
+      void handleDetectFrameTargets(nextMode);
+    } else if (nextMode === "object") {
+      if (selectedBlurRegion?.track_mode !== "object") {
+        setBlurPickedIds((prev) => ({ ...prev, [selectedBlurId]: false }));
+      }
+      setBlurTrackMsg("请在画面中大致框选/圈选要追踪的运动物体，然后再点击「开始追踪」");
+    }
+  }
+
+  async function handleTrackSelectedBlur(modeOverride?: BlurTrackMode) {
+    if (!manifest || !selectedBlurRegion) return;
+    const rawMode =
+      modeOverride ||
+      (selectedBlurRegion.track_mode && selectedBlurRegion.track_mode !== "static"
+        ? selectedBlurRegion.track_mode
+        : "face");
+    const effMode: BlurTrackMode =
+      rawMode === "auto" || rawMode === "animal" ? "object" : rawMode;
+    const anchorT = Math.max(0, videoRef.current?.currentTime ?? activeClip?.start_s ?? 0);
+    setBlurTracking(true);
+    setBlurTrackMsg(null);
+    setCandidateTargets([]);
+    setErrorMsg(null);
+    try {
+      const reqRegion: BlurRegion = {
+        ...selectedBlurRegion,
+        track_mode: effMode,
+        track_keyframes: [],
+      };
+      const res = await api.trackBlurRegion(manifest.project_id, {
+        region: reqRegion,
+        anchor_t: anchorT,
+        scope: blurEditScope,
+        clip_id: activeClip?.clip_id || null,
+      });
+      setBlurDraftRegions((prev) =>
+        prev.map((r) => (r.region_id === selectedBlurRegion.region_id ? res.region : r))
+      );
+      setBlurPickedIds((prev) => ({ ...prev, [selectedBlurRegion.region_id]: true }));
+      setBlurDraftDirty(true);
+      setBlurTrackMsg(
+        `已完成「${blurTrackLabel(effMode)}」追踪：${res.keyframe_count} 个关键帧（${(
+          res.elapsed_ms / 1000
+        ).toFixed(1)}s）${
+          res.detected_initial || effMode === "object"
+            ? ""
+            : " · 当前帧未匹配到检测框，已按手选框位置视觉追踪"
+        }`
+      );
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBlurTracking(false);
+    }
+  }
+
+  function handleRemoveSelectedBlur() {
+    if (!selectedBlurId) return;
+    const next = blurDraftRegions.filter((r) => r.region_id !== selectedBlurId);
+    setBlurDraftRegions(next);
+    setSelectedBlurId(next[0]?.region_id || null);
+    setBlurTrackMsg(null);
+    setBlurDraftDirty(true);
+  }
+
+  async function handleApplyVisualEdits() {
+    if (!manifest) return;
+    const saveCrop = cropDraftDirty;
+    const saveBlur = blurDraftDirty;
+    if (!saveCrop && !saveBlur) {
+      setVisualEditing(false);
+      setEditPreviewCropped(false);
+      return;
+    }
+    setCropSaving(saveCrop);
+    setBlurSaving(saveBlur);
+    setErrorMsg(null);
+    try {
+      const rect = sanitizeRect(cropDraft);
+      const cleanedBlurs = blurDraftRegions.map((r) => ({
+        ...r,
+        ...sanitizeRect(r, 0.02),
+      }));
+      let latestManifest = manifest;
+
+      if (saveCrop && saveBlur && activeClip && cropEditScope === "clip" && blurEditScope === "clip") {
+        const cropOv: ClipCropOverride = isFullFrameRect(rect)
+          ? { mode: "none", x: 0, y: 0, w: 1, h: 1 }
+          : { mode: "custom", ...rect };
+        const blurOv: ClipBlurOverride = cleanedBlurs.some((r) => r.enabled)
+          ? { mode: "custom", regions: cleanedBlurs }
+          : { mode: "none", regions: [] };
+        const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
+          crop_override: cropOv,
+          blur_override: blurOv,
+        });
+        latestManifest = res.manifest;
+      } else {
+        if (saveCrop) {
+          if (cropEditScope === "clip" && activeClip) {
+            const cropOv: ClipCropOverride = isFullFrameRect(rect)
+              ? { mode: "none", x: 0, y: 0, w: 1, h: 1 }
+              : { mode: "custom", ...rect };
+            const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
+              crop_override: cropOv,
+            });
+            latestManifest = res.manifest;
+          } else {
+            const res = await api.patchCrop(manifest.project_id, {
+              enabled: !isFullFrameRect(rect),
+              ...rect,
+            });
+            latestManifest = res.manifest;
+          }
+        }
+        if (saveBlur) {
+          if (blurEditScope === "clip" && activeClip) {
+            const blurOv: ClipBlurOverride = cleanedBlurs.some((r) => r.enabled)
+              ? { mode: "custom", regions: cleanedBlurs }
+              : { mode: "none", regions: [] };
+            const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
+              blur_override: blurOv,
+            });
+            latestManifest = res.manifest;
+          } else {
+            const res = await api.patchBlurMask(manifest.project_id, {
+              enabled: cleanedBlurs.some((r) => r.enabled),
+              regions: cleanedBlurs,
+            });
+            latestManifest = res.manifest;
+          }
+        }
+      }
+
+      setManifest(latestManifest);
+      if (latestManifest.clips.length === 0 && (latestManifest.crop?.enabled || latestManifest.blur_mask?.enabled)) {
+        setSelectedId("CLEAN_CUT");
+      }
+      setCropDraftDirty(false);
+      setBlurDraftDirty(false);
+      setVisualEditing(false);
+      setEditPreviewCropped(false);
+      setCandidateTargets([]);
+      setBlurTrackMsg(null);
+      setCropPreviewOnly(true);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setCropSaving(false);
+      setBlurSaving(false);
+    }
+  }
+
+  function handleCancelVisualEdits() {
+    setCropDraftDirty(false);
+    setBlurDraftDirty(false);
+    setVisualEditing(false);
+    setEditPreviewCropped(false);
+    setCandidateTargets([]);
+    setBlurTrackMsg(null);
+    setBlurPickedIds({});
+  }
+
+  async function handleDisableBlurForScope() {
+    if (!manifest) return;
+    setBlurSaving(true);
+    setErrorMsg(null);
+    try {
+      if (blurEditScope === "clip" && activeClip) {
+        const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
+          blur_override: { mode: "none", regions: [] },
+        });
+        setManifest(res.manifest);
+      } else {
+        const res = await api.patchBlurMask(manifest.project_id, { enabled: false });
+        setManifest(res.manifest);
+      }
+      setBlurDraftRegions([]);
+      setSelectedBlurId(null);
+      setCandidateTargets([]);
+      setBlurTrackMsg(null);
+      setBlurPickedIds({});
+      setBlurDraftDirty(false);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBlurSaving(false);
+    }
+  }
+
+  async function handleInheritClipBlur() {
+    if (!manifest || !activeClip) return;
+    setBlurSaving(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
+        blur_override: { mode: "inherit", regions: [] },
+      });
+      setManifest(res.manifest);
+      const nextBlurs = resolveEffectiveBlurFrontend(res.manifest, activeClip);
+      setBlurDraftRegions(nextBlurs);
+      setSelectedBlurId(nextBlurs[0]?.region_id || null);
+      setBlurDraftDirty(false);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBlurSaving(false);
+    }
   }
 
   function handleCropScopeChange(nextScope: "project" | "clip") {
@@ -1124,40 +1742,10 @@ export default function App() {
       setCropDraft(sanitizeRect(activeClip.crop_override));
     } else if (manifest?.crop?.enabled) {
       setCropDraft(sanitizeRect(manifest.crop));
+    } else {
+      setCropDraft({ x: 0, y: 0, w: 1, h: 1 });
     }
-  }
-
-  async function handleApplyCrop() {
-    if (!manifest) return;
-    setCropSaving(true);
-    setErrorMsg(null);
-    const rect = sanitizeRect(cropDraft);
-    try {
-      if (cropEditScope === "clip" && activeClip) {
-        const override: ClipCropOverride = isFullFrameRect(rect)
-          ? { mode: "none", x: 0, y: 0, w: 1, h: 1 }
-          : { mode: "custom", ...rect };
-        const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
-          crop_override: override,
-        });
-        setManifest(res.manifest);
-      } else {
-        const res = await api.patchCrop(manifest.project_id, {
-          enabled: !isFullFrameRect(rect),
-          ...rect,
-        });
-        setManifest(res.manifest);
-        if (!isFullFrameRect(rect) && res.manifest.clips.length === 0) {
-          setSelectedId("CLEAN_CUT");
-        }
-      }
-      setCropEditing(false);
-      setCropPreviewOnly(true);
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    } finally {
-      setCropSaving(false);
-    }
+    setCropDraftDirty(true);
   }
 
   async function handleDisableCropForScope() {
@@ -1174,7 +1762,9 @@ export default function App() {
         const res = await api.patchCrop(manifest.project_id, { enabled: false });
         setManifest(res.manifest);
       }
-      setCropEditing(false);
+      setCropDraft({ x: 0, y: 0, w: 1, h: 1 });
+      setCropDraftDirty(false);
+      setEditPreviewCropped(false);
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
@@ -1191,8 +1781,9 @@ export default function App() {
         crop_override: { mode: "inherit", x: 0, y: 0, w: 1, h: 1 },
       });
       setManifest(res.manifest);
-      setCropEditing(false);
-      setCropPreviewOnly(true);
+      const nextCrop = resolveEffectiveCropFrontend(res.manifest, activeClip);
+      setCropDraft(nextCrop || { x: 0, y: 0, w: 1, h: 1 });
+      setCropDraftDirty(false);
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
@@ -2035,6 +2626,117 @@ export default function App() {
     }
   }
 
+  async function loadWechatCollections(refresh = false, autoIfEmpty = false) {
+    setWxCollectionsLoading(true);
+    if (refresh) setWxCollectionsError(null);
+    try {
+      const res = await api.getWechatCollections(refresh);
+      setWxCollections(res.collections || []);
+      setWxCollectionsUpdatedAt(res.updated_at || null);
+      setWxCollectionsError(res.error || null);
+      if (autoIfEmpty && !refresh && (res.collections || []).length === 0 && res.logged_in && !res.busy) {
+        const fresh = await api.getWechatCollections(true);
+        setWxCollections(fresh.collections || []);
+        setWxCollectionsUpdatedAt(fresh.updated_at || null);
+        setWxCollectionsError(fresh.error || null);
+      }
+    } catch (err) {
+      setWxCollectionsError((err as Error).message);
+    } finally {
+      setWxCollectionsLoading(false);
+    }
+  }
+
+  function renderCollectionField(opts: {
+    value: string;
+    onChange: (next: string) => void;
+    label: string;
+    placeholder: string;
+    helperText: string;
+    showCharCount?: boolean;
+  }) {
+    const trimmed = opts.value.trim();
+    const matchedExisting = wxCollections.includes(trimmed);
+    const selectVal = matchedExisting ? trimmed : "__CUSTOM__";
+    let syncHint = "";
+    if (wxCollectionsLoading) {
+      syncHint = "正在读取视频号合集…";
+    } else if (wxCollectionsError) {
+      syncHint = wxCollectionsError;
+    } else if (wxCollections.length > 0) {
+      const timePart = wxCollectionsUpdatedAt
+        ? ` · ${new Date(wxCollectionsUpdatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+        : "";
+      syncHint = `已同步 ${wxCollections.length} 个视频号合集${timePart}`;
+    } else {
+      syncHint = "暂无缓存合集，可点击右侧「刷新合集」从视频号读取，或直接手动输入创建";
+    }
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12, color: "var(--text-1)", fontWeight: 600 }}>
+            {opts.label}
+          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {opts.showCharCount && (
+              <span style={{ fontSize: 11, color: trimmed.length > 10 ? "#fcd34d" : "var(--text-2)" }}>
+                {trimmed.length} 字{trimmed.length > 10 ? "（视频号自动取前10字）" : ""}
+              </span>
+            )}
+            <button
+              type="button"
+              className="sm"
+              disabled={wxCollectionsLoading}
+              onClick={() => void loadWechatCollections(true)}
+              title="无头打开视频号创作者页读取当前已有合集列表"
+            >
+              {wxCollectionsLoading ? "读取中…" : "刷新视频号合集"}
+            </button>
+          </div>
+        </div>
+        {wxCollections.length > 0 && (
+          <select
+            aria-label="选择视频号已有合集"
+            value={selectVal}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === "__CLEAR__") {
+                opts.onChange("");
+              } else if (v !== "__CUSTOM__") {
+                opts.onChange(v);
+              }
+            }}
+          >
+            <option value="__CUSTOM__">
+              {trimmed && !matchedExisting
+                ? `自定义 / 新建: ${trimmed}`
+                : `-- 选择视频号已有合集 (${wxCollections.length}) --`}
+            </option>
+            {wxCollections.map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+            <option value="__CLEAR__">（不加入合集 / 留空）</option>
+          </select>
+        )}
+        <input
+          type="text"
+          maxLength={30}
+          placeholder={opts.placeholder}
+          value={opts.value}
+          onChange={(e) => opts.onChange(e.target.value)}
+        />
+        <span style={{ fontSize: 11, color: wxCollectionsError ? "#fca5a5" : "var(--text-2)" }}>
+          {syncHint}
+        </span>
+        <span style={{ fontSize: 11, color: "var(--text-2)" }}>
+          {opts.helperText}
+        </span>
+      </div>
+    );
+  }
+
   async function handleResetPublish(target: string, platform?: string, silent = false) {
     if (!manifest) return;
     const key = platform ? `${target}:${platform}` : `${target}:all`;
@@ -2158,6 +2860,7 @@ export default function App() {
     }
     setPubCollection(defaultCollectionName(manifest));
     setPubPublic(false);
+    void loadWechatCollections(false, true);
     publishDialogRef.current?.showModal();
   }
 
@@ -2191,6 +2894,7 @@ export default function App() {
     setBatchCollection((prev) => prev || defaultCollectionName(manifest));
     setBatchPublic(false);
     setBatchSkipPublished(true);
+    void loadWechatCollections(false, true);
     batchPublishDialogRef.current?.showModal();
   }
 
@@ -3413,6 +4117,16 @@ export default function App() {
                             不裁剪
                           </span>
                         )}
+                        {c.blur_override?.mode === "custom" && (
+                          <span className="tag" style={{ color: "#fbbf24", borderColor: "rgba(251,191,36,0.45)" }}>
+                            单独遮蔽
+                          </span>
+                        )}
+                        {c.blur_override?.mode === "none" && (
+                          <span className="tag" style={{ color: "#94a3b8" }}>
+                            不遮蔽
+                          </span>
+                        )}
                         {renderPubBadges(c.publish_records)}
                       </div>
                     </div>
@@ -3451,11 +4165,30 @@ export default function App() {
                 playMode={playMode}
                 sourceWidth={manifest.source.width || 1920}
                 sourceHeight={manifest.source.height || 1080}
-                effectiveCrop={effectiveCrop}
-                editing={cropEditing}
+                effectiveCrop={liveCropForPreview}
+                visualEditing={visualEditing}
+                drawTool={drawTool}
+                editPreviewCropped={editPreviewCropped}
+                hasCropDraft={cropDraftDirty}
                 draftRect={cropDraft}
                 previewCroppedOnly={cropPreviewOnly}
-                onDraftChange={setCropDraft}
+                onDraftChange={handleCropDraftChange}
+                onDrawToolChange={setDrawTool}
+                effectiveBlurRegions={liveBlursForPreview}
+                hasBlurDraft={blurDraftDirty}
+                blurDraftRegions={blurDraftRegions}
+                selectedBlurId={selectedBlurId}
+                defaultBlurEffect={defaultBlurEffect}
+                defaultBlurStrength={defaultBlurStrength}
+                defaultBlurShape={defaultBlurShape}
+                candidateTargets={candidateTargets}
+                onPickCandidateTarget={handlePickCandidateTarget}
+                onBlurTargetTouched={(rid) => {
+                  setBlurPickedIds((prev) => ({ ...prev, [rid]: true }));
+                  setCandidateTargets([]);
+                }}
+                onBlurDraftChange={handleBlurDraftChange}
+                onSelectBlurId={setSelectedBlurId}
                 onTimeUpdate={handleTimeUpdate}
                 onLoadedMetadata={(e) => {
                   if (activeClip && playMode === "source" && e.currentTarget.currentTime < 0.2) {
@@ -3486,7 +4219,8 @@ export default function App() {
                         : !activeClip?.output_file
                     }
                     onClick={() => {
-                      setCropEditing(false);
+                      setVisualEditing(false);
+                      setEditPreviewCropped(false);
                       setPlayMode("rendered");
                     }}
                   >
@@ -3494,20 +4228,37 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    className={`sm ${cropEditing ? "primary" : ""}`}
+                    className={`sm ${visualEditing && drawTool === "crop" ? "primary" : ""}`}
                     disabled={jobRunning}
-                    onClick={() => (cropEditing ? setCropEditing(false) : openCropEditor())}
-                    title="用鼠标在画面上框选保留区域，去除原视频硬字幕"
+                    onClick={() => openVisualEditor("crop")}
+                    title="在同画面中框选保留区域，去除原视频硬字幕（与模糊遮蔽同步生效）"
                   >
-                    {cropEditing ? "退出框选" : effectiveCrop ? "调整裁剪框" : "裁剪画面"}
+                    {visualEditing && drawTool === "crop"
+                      ? "裁剪框 (编辑中)"
+                      : liveCropForPreview
+                      ? "调整裁剪框"
+                      : "裁剪画面"}
                   </button>
-                  {effectiveCrop && !cropEditing && playMode === "source" && (
+                  <button
+                    type="button"
+                    className={`sm ${visualEditing && drawTool === "blur" ? "primary" : ""}`}
+                    disabled={jobRunning}
+                    onClick={() => openVisualEditor("blur")}
+                    title="在同画面中添加或调整磨砂/模糊/马赛克遮蔽区（与裁剪画面同步生效）"
+                  >
+                    {visualEditing && drawTool === "blur"
+                      ? "遮蔽区 (编辑中)"
+                      : liveBlursForPreview.length > 0
+                      ? `调整遮蔽 (${liveBlursForPreview.length})`
+                      : "模糊遮蔽"}
+                  </button>
+                  {liveCropForPreview && !visualEditing && playMode === "source" && (
                     <>
                       <button
                         type="button"
                         className="sm"
                         onClick={() => setCropPreviewOnly((v) => !v)}
-                        title="切换仅看框选区域画面或查看原画裁剪框位置"
+                        title="切换仅看裁剪框内合成画面，或对照原画查看裁剪与遮蔽位置"
                       >
                         {cropPreviewOnly ? "仅看框内" : "原画对照"}
                       </button>
@@ -3526,86 +4277,395 @@ export default function App() {
                   </label>
                 )}
               </div>
-              {cropEditing && playMode === "source" && (
-                <div className="crop-toolbar">
-                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                    <span style={{ color: "#22d3ee", fontWeight: 600 }}>拖拽画框/调整边缘</span>
-                    {activeClip && (
-                      <>
-                        <select
-                          value={cropEditScope}
-                          onChange={(e) => handleCropScopeChange(e.target.value as "project" | "clip")}
-                          disabled={cropSaving}
-                          style={{ fontSize: 12, padding: "2px 6px" }}
-                        >
-                          <option value="project">全局裁剪（全片/切片默认）</option>
-                          <option value="clip">当前切片单独框选</option>
-                        </select>
-                        {activeClip.crop_override && (
-                          <button
-                            type="button"
-                            className="sm"
-                            disabled={cropSaving}
-                            onClick={handleInheritClipCrop}
-                            title="清除此切片的单独设置，恢复跟随全局裁剪"
-                          >
-                            跟随全局
-                          </button>
-                        )}
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="sm"
-                      onClick={() => setCropDraft({ x: 0, y: 0, w: 1, h: 0.85 })}
-                      title="快速裁掉底部 15% 硬字幕区"
-                    >
-                      去底15%
-                    </button>
-                    <button
-                      type="button"
-                      className="sm"
-                      onClick={() => setCropDraft({ x: 0, y: 0, w: 1, h: 0.8 })}
-                      title="快速裁掉底部 20% 硬字幕区"
-                    >
-                      去底20%
-                    </button>
-                    <button
-                      type="button"
-                      className="sm"
-                      onClick={() => setCropDraft({ x: 0, y: 0, w: 1, h: 1 })}
-                    >
-                      全画幅
-                    </button>
-                  </div>
-                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                    <button
-                      type="button"
-                      className="sm primary"
-                      disabled={cropSaving}
-                      onClick={handleApplyCrop}
-                    >
-                      {cropSaving ? "保存中..." : "应用裁剪"}
-                    </button>
-                    {(cropEditScope === "clip" ? activeClip?.crop_override?.mode !== "none" : manifest.crop?.enabled) && (
+              {visualEditing && playMode === "source" && (
+                <div className="visual-edit-panel">
+                  <div className="visual-edit-row">
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      <span style={{ color: "var(--text-1)", fontWeight: 600 }}>拖拽绘图工具：</span>
                       <button
                         type="button"
-                        className="sm danger"
-                        disabled={cropSaving}
-                        onClick={handleDisableCropForScope}
+                        className={`sm ${drawTool === "crop" && !editPreviewCropped ? "primary" : ""}`}
+                        onClick={() => {
+                          setDrawTool("crop");
+                          setEditPreviewCropped(false);
+                        }}
+                        title="在画面拖拽框选或移动裁剪区域（所有遮蔽效果同步显示且可直接拖角点调整）"
                       >
-                        {cropEditScope === "clip" ? "此切片不裁剪" : "关闭全局裁剪"}
+                        裁剪框
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="sm"
-                      disabled={cropSaving}
-                      onClick={() => setCropEditing(false)}
-                    >
-                      取消
-                    </button>
+                      <button
+                        type="button"
+                        className={`sm ${drawTool === "blur" ? "primary" : ""}`}
+                        onClick={() => setDrawTool("blur")}
+                        title="在画面拖拽新增或调整磨砂/模糊区域（裁剪框边线与角点仍可直接拖拽）"
+                      >
+                        遮蔽区
+                      </button>
+                      {liveCropForPreview && (
+                        <button
+                          type="button"
+                          className={`sm ${editPreviewCropped ? "primary" : ""}`}
+                          onClick={() => {
+                            const next = !editPreviewCropped;
+                            setEditPreviewCropped(next);
+                            if (next) setDrawTool("blur");
+                          }}
+                          title="切换同画全景编辑，或直接查看裁剪+遮蔽最终合帧效果"
+                        >
+                          {editPreviewCropped ? "← 返回同画编辑" : "预览框内合成效果"}
+                        </button>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="sm primary"
+                        disabled={cropSaving || blurSaving}
+                        onClick={handleApplyVisualEdits}
+                      >
+                        {cropSaving || blurSaving ? "保存中..." : "应用裁剪与遮蔽"}
+                      </button>
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={cropSaving || blurSaving}
+                        onClick={handleCancelVisualEdits}
+                      >
+                        取消
+                      </button>
+                    </div>
                   </div>
+
+                  <div className="visual-edit-row visual-edit-row-sub">
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      <span className="visual-edit-tag visual-edit-tag-crop">裁剪框</span>
+                      {effectiveCropDims ? (
+                        <span className="mono" style={{ color: "#22d3ee", fontSize: 11 }}>
+                          {effectiveCropDims.pw}×{effectiveCropDims.ph} px
+                        </span>
+                      ) : (
+                        <span style={{ color: "var(--text-2)", fontSize: 11 }}>未裁剪（全画幅）</span>
+                      )}
+                      {activeClip && (
+                        <>
+                          <select
+                            value={cropEditScope}
+                            onChange={(e) => handleCropScopeChange(e.target.value as "project" | "clip")}
+                            disabled={cropSaving}
+                            style={{ fontSize: 11, padding: "2px 6px" }}
+                          >
+                            <option value="project">全局裁剪</option>
+                            <option value="clip">当前切片单独裁剪</option>
+                          </select>
+                          {activeClip.crop_override && (
+                            <button
+                              type="button"
+                              className="sm"
+                              disabled={cropSaving}
+                              onClick={handleInheritClipCrop}
+                            >
+                              跟随全局
+                            </button>
+                          )}
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="sm"
+                        onClick={() => {
+                          handleCropDraftChange({ x: 0, y: 0, w: 1, h: 0.85 });
+                          setEditPreviewCropped(false);
+                        }}
+                      >
+                        去底15%
+                      </button>
+                      <button
+                        type="button"
+                        className="sm"
+                        onClick={() => {
+                          handleCropDraftChange({ x: 0, y: 0, w: 1, h: 0.8 });
+                          setEditPreviewCropped(false);
+                        }}
+                      >
+                        去底20%
+                      </button>
+                      <button
+                        type="button"
+                        className="sm"
+                        onClick={() => {
+                          handleCropDraftChange({ x: 0, y: 0, w: 1, h: 1 });
+                          setEditPreviewCropped(false);
+                        }}
+                      >
+                        全画幅
+                      </button>
+                      {(cropEditScope === "clip" ? activeClip?.crop_override?.mode !== "none" : manifest.crop?.enabled) && (
+                        <button
+                          type="button"
+                          className="sm danger"
+                          disabled={cropSaving || blurSaving}
+                          onClick={handleDisableCropForScope}
+                        >
+                          {cropEditScope === "clip" ? "此切片不裁剪" : "关闭全局裁剪"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="visual-edit-row visual-edit-row-sub">
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      <span className="visual-edit-tag visual-edit-tag-blur">遮蔽区</span>
+                      {activeClip && (
+                        <>
+                          <select
+                            value={blurEditScope}
+                            onChange={(e) => handleBlurScopeChange(e.target.value as "project" | "clip")}
+                            disabled={blurSaving}
+                            style={{ fontSize: 11, padding: "2px 6px" }}
+                          >
+                            <option value="project">全局遮蔽</option>
+                            <option value="clip">当前切片单独遮蔽</option>
+                          </select>
+                          {activeClip.blur_override && (
+                            <button
+                              type="button"
+                              className="sm"
+                              disabled={blurSaving}
+                              onClick={handleInheritClipBlur}
+                            >
+                              跟随全局
+                            </button>
+                          )}
+                        </>
+                      )}
+                      {blurDraftRegions.map((r, i) => (
+                        <button
+                          key={r.region_id}
+                          type="button"
+                          className={`sm ${r.region_id === selectedBlurId ? "primary" : ""}`}
+                          onClick={() => {
+                            setSelectedBlurId(r.region_id);
+                            setDrawTool("blur");
+                          }}
+                        >
+                          区域{i + 1} · {blurShapeLabel(r.shape)} · {blurEffectLabel(r.effect)}
+                          {r.track_mode && r.track_mode !== "static"
+                            ? ` · ${blurTrackLabel(r.track_mode)}`
+                            : ""}
+                        </button>
+                      ))}
+                      <button type="button" className="sm" onClick={() => handleAddBlurPreset("center")}>
+                        + 新增遮蔽区
+                      </button>
+                      <button type="button" className="sm" onClick={() => handleAddBlurPreset("bottom")}>
+                        + 底部字幕区
+                      </button>
+                      <button type="button" className="sm" onClick={() => handleAddBlurPreset("top_right")}>
+                        + 右上角标
+                      </button>
+                      {selectedBlurRegion && (
+                        <button type="button" className="sm danger" onClick={handleRemoveSelectedBlur}>
+                          删除此区
+                        </button>
+                      )}
+                      {(blurEditScope === "clip"
+                        ? activeClip?.blur_override?.mode !== "none"
+                        : manifest.blur_mask?.enabled) && (
+                        <button
+                          type="button"
+                          className="sm danger"
+                          disabled={blurSaving || cropSaving}
+                          onClick={handleDisableBlurForScope}
+                        >
+                          {blurEditScope === "clip" ? "此切片不遮蔽" : "关闭全局遮蔽"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="visual-edit-row">
+                    <div className="blur-effect-pills">
+                      <span style={{ color: "var(--text-2)" }}>形状：</span>
+                      {BLUR_SHAPE_OPTIONS.map((opt) => {
+                        const curShape = selectedBlurRegion?.shape ?? defaultBlurShape;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`sm ${curShape === opt.id ? "primary" : ""}`}
+                            title={opt.desc}
+                            onClick={() => handleSetBlurShape(opt.id)}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                      <span style={{ color: "var(--text-2)", marginLeft: 8 }}>
+                        {defaultBlurShape === "polygon"
+                          ? "提示：按住鼠标在画面上自由画圈即可闭合遮蔽"
+                          : "提示：点击/拖拽可绘制并调整"}
+                      </span>
+                    </div>
+                  </div>
+
+                  {blurDraftRegions.length > 0 && (
+                    <>
+                      <div className="visual-edit-row">
+                        <div className="blur-effect-pills">
+                          <span style={{ color: "var(--text-2)" }}>效果：</span>
+                          {BLUR_EFFECT_OPTIONS.map((opt) => {
+                            const curEff = selectedBlurRegion?.effect ?? defaultBlurEffect;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                className={`sm ${curEff === opt.id ? "primary" : ""}`}
+                                title={opt.desc}
+                                onClick={() => handleUpdateSelectedBlur({ effect: opt.id })}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                          {(selectedBlurRegion?.effect ?? defaultBlurEffect) !== "solid_dark" && (
+                            <label style={{ display: "inline-flex", alignItems: "center", gap: 5, marginLeft: 6 }}>
+                              <span style={{ color: "var(--text-2)" }}>强度</span>
+                              <input
+                                type="range"
+                                min={10}
+                                max={100}
+                                step={5}
+                                value={selectedBlurRegion?.strength ?? defaultBlurStrength}
+                                onChange={(e) => handleUpdateSelectedBlur({ strength: Number(e.target.value) })}
+                                style={{ width: 88, accentColor: "#f59e0b" }}
+                              />
+                              <span className="mono" style={{ minWidth: 26 }}>
+                                {selectedBlurRegion?.strength ?? defaultBlurStrength}
+                              </span>
+                            </label>
+                          )}
+                          {selectedBlurRegion && (
+                            <label
+                              style={{ display: "inline-flex", alignItems: "center", gap: 5, marginLeft: 8 }}
+                              title="开启后将遮蔽限制在字幕保护线以上，避免遮挡底部字幕"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={selectedBlurRegion.avoid_subtitle_y != null}
+                                onChange={(e) =>
+                                  handleUpdateSelectedBlur({
+                                    avoid_subtitle_y: e.target.checked ? 0.8 : null,
+                                  })
+                                }
+                                style={{ accentColor: "#38bdf8" }}
+                              />
+                              <span style={{ color: "var(--text-1)" }}>避开底部字幕</span>
+                              {typeof selectedBlurRegion.avoid_subtitle_y === "number" && (
+                                <>
+                                  <input
+                                    type="range"
+                                    min={65}
+                                    max={95}
+                                    step={1}
+                                    value={Math.round(selectedBlurRegion.avoid_subtitle_y * 100)}
+                                    onChange={(e) =>
+                                      handleUpdateSelectedBlur({
+                                        avoid_subtitle_y: Number(e.target.value) / 100,
+                                      })
+                                    }
+                                    style={{ width: 80, accentColor: "#38bdf8" }}
+                                  />
+                                  <span className="mono" style={{ color: "#bae6fd", minWidth: 32 }}>
+                                    {Math.round(selectedBlurRegion.avoid_subtitle_y * 100)}%
+                                  </span>
+                                </>
+                              )}
+                            </label>
+                          )}
+                        </div>
+                      </div>
+
+                      {selectedBlurRegion && (() => {
+                        const rawMode = selectedBlurRegion.track_mode ?? "static";
+                        const curMode: BlurTrackMode =
+                          rawMode === "auto" || rawMode === "animal" ? "object" : rawMode;
+                        const isFaceOrPerson = curMode === "face" || curMode === "person";
+                        const hasKeyframes = (selectedBlurRegion.track_keyframes?.length || 0) > 0;
+                        const targetPicked = Boolean(
+                          blurPickedIds[selectedBlurRegion.region_id] || hasKeyframes
+                        );
+                        return (
+                          <div className="visual-edit-row">
+                            <div className="blur-effect-pills">
+                              <span style={{ color: "var(--text-2)" }}>动态追踪：</span>
+                              {BLUR_TRACK_OPTIONS.map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  className={`sm ${curMode === opt.id ? "primary" : ""}`}
+                                  title={opt.desc}
+                                  disabled={blurTracking || detectingTargets}
+                                  onClick={() => handleSetBlurTrackMode(opt.id)}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                              {isFaceOrPerson && (
+                                <button
+                                  type="button"
+                                  className="sm"
+                                  disabled={detectingTargets || blurTracking}
+                                  onClick={() => void handleDetectFrameTargets(curMode)}
+                                  title="识别当前播放帧上出现的所有人脸或人物，点击绿框锁定目标"
+                                >
+                                  {detectingTargets
+                                    ? "识别中..."
+                                    : candidateTargets.length > 0
+                                    ? `重识当前帧 (${candidateTargets.length})`
+                                    : "识别当前帧目标"}
+                                </button>
+                              )}
+                              {curMode !== "static" && (
+                                <button
+                                  type="button"
+                                  className="sm primary"
+                                  disabled={
+                                    blurTracking ||
+                                    detectingTargets ||
+                                    blurSaving ||
+                                    cropSaving ||
+                                    !targetPicked
+                                  }
+                                  onClick={() => void handleTrackSelectedBlur()}
+                                  title={
+                                    targetPicked
+                                      ? "以当前已选中目标为起点，前后双向追踪移动轨迹"
+                                      : "请先在画面中点选识别框或大致框选目标"
+                                  }
+                                >
+                                  {blurTracking
+                                    ? "追踪中..."
+                                    : hasKeyframes
+                                    ? `重新追踪 (${selectedBlurRegion.track_keyframes?.length} 帧)`
+                                    : "开始追踪"}
+                                </button>
+                              )}
+                              {blurTrackMsg && (
+                                <span style={{ color: "#86efac", fontSize: 11 }}>{blurTrackMsg}</span>
+                              )}
+                              {!blurTrackMsg && curMode !== "static" && !targetPicked && (
+                                <span style={{ color: "#fcd34d", fontSize: 11 }}>
+                                  {isFaceOrPerson
+                                    ? "① 请先在画面点选绿框目标（若目标在后续帧才出现，先拖动进度条到该帧再点「识别当前帧目标」） → ② 点击「开始追踪」"
+                                    : "① 请先在画面大致框选/圈选要追踪的物体 → ② 点击「开始追踪」"}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -3691,12 +4751,19 @@ export default function App() {
                       <button
                         type="button"
                         className="sm"
-                        disabled={jobRunning || (cleanCutStats.activeCount === 0 && !manifest.crop?.enabled)}
+                        disabled={
+                          jobRunning ||
+                          (cleanCutStats.activeCount === 0 &&
+                            !manifest.crop?.enabled &&
+                            !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled)))
+                        }
                         onClick={() => handleRenderCleanCut(true)}
                         title={
-                          cleanCutStats.activeCount === 0 && !manifest.crop?.enabled
-                            ? "当前标准/开关下无生效剪切、脱敏或裁剪项，无需输出全片净版"
-                            : "对勾选的广告/政治敏感片段执行删段或词级遮蔽（及全局裁剪），输出全片净版 MP4 与封面"
+                          cleanCutStats.activeCount === 0 &&
+                          !manifest.crop?.enabled &&
+                          !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled))
+                            ? "当前标准/开关下无生效剪切、脱敏、裁剪或遮蔽项，无需输出全片净版"
+                            : "对勾选的广告/政治敏感片段执行删段或词级遮蔽（及全局裁剪/固定遮蔽），输出全片净版 MP4 与封面"
                         }
                       >
                         {cleanCutStats.activeCount === 0 && hasGlobalCrop
@@ -3739,7 +4806,8 @@ export default function App() {
                         style={{
                           width: 160,
                           height: 90,
-                          objectFit: "cover",
+                          objectFit: "contain",
+                          background: "#05070b",
                           borderRadius: 6,
                           border: "1px solid var(--border)",
                           display: "block",
@@ -4516,7 +5584,8 @@ export default function App() {
                         style={{
                           width: 160,
                           height: 90,
-                          objectFit: "cover",
+                          objectFit: "contain",
+                          background: "#05070b",
                           borderRadius: 6,
                           border: "1px solid var(--border)",
                           display: "block",
@@ -4781,7 +5850,8 @@ export default function App() {
                         style={{
                           width: 160,
                           height: 90,
-                          objectFit: "cover",
+                          objectFit: "contain",
+                          background: "#05070b",
                           borderRadius: 6,
                           border: "1px solid var(--border)",
                           display: "block",
@@ -5105,7 +6175,8 @@ export default function App() {
                         style={{
                           width: 160,
                           height: 90,
-                          objectFit: "cover",
+                          objectFit: "contain",
+                          background: "#05070b",
                           borderRadius: 6,
                           border: "1px solid var(--border)",
                           display: "block",
@@ -6118,18 +7189,13 @@ export default function App() {
             <input type="text" value={pubTags} onChange={(e) => setPubTags(e.target.value)} />
           </label>
 
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--text-2)" }}>
-              合集名称（视频号自动创建/选择，限10字自动截断；B站按名匹配已有合集；小红书自动加入/创建）
-            </span>
-            <input
-              type="text"
-              maxLength={30}
-              placeholder="默认取本片核心中文主题题眼"
-              value={pubCollection}
-              onChange={(e) => setPubCollection(e.target.value)}
-            />
-          </label>
+          {renderCollectionField({
+            value: pubCollection,
+            onChange: setPubCollection,
+            label: "合集名称",
+            placeholder: "可选已有合集，或直接输入新合集名（默认取本片核心中文主题题眼）",
+            helperText: "视频号自动选择/创建（限10字自动截断）；B站按名匹配已有合集；小红书自动加入/创建。",
+          })}
 
           <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
             <input type="checkbox" checked={pubPublic} onChange={(e) => setPubPublic(e.target.checked)} />
@@ -6164,26 +7230,14 @@ export default function App() {
         {manifest && (
           <>
             <div className="dialog-body scroller" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: 12, color: "var(--text-1)", fontWeight: 600 }}>
-                    合集名称（本次选中切片统一加入此合集）
-                  </span>
-                  <span style={{ fontSize: 11, color: batchCollection.trim().length > 10 ? "#fcd34d" : "var(--text-2)" }}>
-                    {batchCollection.trim().length} 字{batchCollection.trim().length > 10 ? "（视频号自动取前10字）" : ""}
-                  </span>
-                </div>
-                <input
-                  type="text"
-                  maxLength={30}
-                  placeholder="留空则不指定合集，例如：特朗普芯片访谈"
-                  value={batchCollection}
-                  onChange={(e) => setBatchCollection(e.target.value)}
-                />
-                <span style={{ fontSize: 11, color: "var(--text-2)" }}>
-                  视频号/小红书不存在同名合集时将自动新建；B站按名称匹配已有合集。
-                </span>
-              </label>
+              {renderCollectionField({
+                value: batchCollection,
+                onChange: setBatchCollection,
+                label: "合集名称（本次选中切片统一加入此合集）",
+                placeholder: "留空则不指定合集，或从上方列表选择/手动输入",
+                helperText: "视频号/小红书不存在同名合集时将自动新建；B站按名称匹配已有合集。",
+                showCharCount: true,
+              })}
 
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <span style={{ fontSize: 12, color: "var(--text-2)" }}>选择发布平台与登录态</span>

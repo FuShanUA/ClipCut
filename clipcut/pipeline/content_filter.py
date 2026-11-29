@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from ..blur_mask import blur_hash_payload, resolve_effective_blur_regions
 from ..cancel import JobCancelledError, check_cancelled, run_cancellable_subprocess
 from ..config import load_editorial_config
 from ..crop import crop_hash_payload, resolve_effective_crop
@@ -1171,6 +1172,7 @@ def compute_clean_cut_render_hash(
     cc = manifest.clean_cut
     dur = float(manifest.source.duration_s or (manifest.utterances[-1].end_s if manifest.utterances else 0.0))
     proj_crop = resolve_effective_crop(manifest)
+    proj_blurs = resolve_effective_blur_regions(manifest)
     payload: dict[str, Any] = {
         "video": manifest.source.render_video,
         "title": cc.title,
@@ -1178,12 +1180,14 @@ def compute_clean_cut_render_hash(
         "sensitivity": cc.sensitivity,
         "political_action": cc.political_action,
         "cut_mode": cc.cut_mode,
-        "precise_copy": should_use_precise_copy(manifest, cfg) and (proj_crop is None),
+        "precise_copy": should_use_precise_copy(manifest, cfg) and (proj_crop is None) and (not proj_blurs),
         "cut_spans": [[round(s, 3), round(e, 3)] for s, e in get_active_delete_spans(manifest, cfg)],
         "masks": get_overlapping_mask_payload(0.0, max(1.0, dur), manifest, cfg),
     }
     if (cp := crop_hash_payload(proj_crop)) is not None:
         payload["crop"] = cp
+    if (bp := blur_hash_payload(proj_blurs)) is not None:
+        payload["blur_regions"] = bp
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
@@ -1210,6 +1214,7 @@ def sync_all_render_hashes(
             manifest.source.subtitle_sha256,
             mask_payload=clip_masks,
             crop_rect=resolve_effective_crop(manifest, clip),
+            blur_regions=resolve_effective_blur_regions(manifest, clip),
         )
     manifest.compilation.render_hash = compute_compilation_render_hash(manifest)
     manifest.remix.render_hash = compute_remix_render_hash(manifest)

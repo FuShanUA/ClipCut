@@ -1566,6 +1566,115 @@ def test_batch_publish_endpoint_and_collection_forwarding(tmp_path: Path, monkey
     assert xhs_cmd[-2:] == ["0", "特朗普芯片访谈"]
 
 
+def test_wechat_collections_api_cache_refresh_busy_and_expired(tmp_path: Path, monkeypatch):
+    import json
+    import subprocess
+    from clipcut.publish import publishers as pub_mod
+
+    prof_dir = tmp_path / "assets" / "browser_data"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "Cookies").write_text("dummy", encoding="utf-8")
+    wx_script = tmp_path / "scripts" / "wechat_upload.py"
+    wx_script.parent.mkdir(parents=True)
+    wx_script.write_text("# stub", encoding="utf-8")
+    cache_file = tmp_path / "assets" / "wechat_collections_cache.json"
+    cache_file.write_text(
+        json.dumps({"collections": ["缓存合集A", "缓存合集B"], "updated_at": "2026-11-28T10:00:00+00:00"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        pub_mod,
+        "_get_paths",
+        lambda: {
+            "wechat": {
+                "label": "微信视频号",
+                "python": "/usr/bin/python3",
+                "script": wx_script,
+                "login_cmd_args": [],
+                "profile_dir": prof_dir,
+            },
+            "bilibili": {"label": "B站"},
+            "xiaohongshu": {"label": "小红书"},
+        },
+    )
+
+    sub_calls: list[list[str]] = []
+
+    def _fail_run(*args, **kwargs):
+        raise AssertionError("cache read should not spawn subprocess")
+
+    monkeypatch.setattr(pub_mod.subprocess, "run", _fail_run)
+    r_cache = client.get("/api/publish/wechat/collections")
+    assert r_cache.status_code == 200
+    d_cache = r_cache.json()
+    assert d_cache["collections"] == ["缓存合集A", "缓存合集B"]
+    assert d_cache["cached"] is True
+    assert d_cache["logged_in"] is True
+    assert d_cache["error"] is None
+
+    # Busy lock returns cache with busy=True
+    lock = pub_mod._PLATFORM_LOCKS["wechat"]
+    assert lock.acquire(blocking=False)
+    try:
+        r_busy = client.get("/api/publish/wechat/collections?refresh=1")
+        assert r_busy.status_code == 200
+        d_busy = r_busy.json()
+        assert d_busy["busy"] is True
+        assert d_busy["collections"] == ["缓存合集A", "缓存合集B"]
+    finally:
+        lock.release()
+
+    # Live refresh parses WECHAT_COLLECTIONS_JSON output
+    def _ok_run(cmd, **kwargs):
+        sub_calls.append(cmd)
+        payload = {
+            "ok": True,
+            "logged_in": True,
+            "collections": ["英伟达", "人工智能", "Palantir"],
+            "updated_at": "2026-11-28T15:30:00+00:00",
+        }
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=">>> 启动\nWECHAT_COLLECTIONS_JSON:" + json.dumps(payload, ensure_ascii=False) + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(pub_mod.subprocess, "run", _ok_run)
+    r_ref = client.get("/api/publish/wechat/collections?refresh=1")
+    assert r_ref.status_code == 200
+    d_ref = r_ref.json()
+    assert d_ref["collections"] == ["英伟达", "人工智能", "Palantir"]
+    assert d_ref["cached"] is False
+    assert d_ref["logged_in"] is True
+    assert "--list-collections" in sub_calls[0]
+    assert "--json" in sub_calls[0]
+
+    # Expired session falls back cleanly
+    def _expired_run(cmd, **kwargs):
+        payload = {
+            "ok": False,
+            "logged_in": False,
+            "collections": [],
+            "error": "视频号登录态已失效，请重新扫码登录",
+        }
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="WECHAT_COLLECTIONS_JSON:" + json.dumps(payload, ensure_ascii=False) + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(pub_mod.subprocess, "run", _expired_run)
+    r_exp = client.get("/api/publish/wechat/collections?refresh=1")
+    assert r_exp.status_code == 200
+    d_exp = r_exp.json()
+    assert d_exp["logged_in"] is False
+    assert d_exp["collections"] == ["缓存合集A", "缓存合集B"]
+    assert "失效" in (d_exp["error"] or "")
+
+
 
 
 

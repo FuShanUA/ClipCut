@@ -10,10 +10,12 @@ from typing import Any
 
 import numpy as np
 
+from ..blur_mask import blur_hash_payload, resolve_effective_blur_regions
 from ..cancel import JobCancelledError, check_cancelled, run_cancellable_subprocess
 from ..crop import crop_hash_payload, resolve_effective_crop
 from ..llm import ClipCutLLM, DEFAULT_MULTIMODAL_FALLBACK_MODELS, DEFAULT_TEXT_FALLBACK_MODELS
 from ..models import (
+    BlurRegion,
     Candidate,
     Chapter,
     ClipItem,
@@ -171,6 +173,7 @@ def compute_clip_render_hash(
     subtitle_sha256: str = "",
     mask_payload: list[dict[str, Any]] | None = None,
     crop_rect: CropRect | None = None,
+    blur_regions: list[BlurRegion] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "video": render_video,
@@ -189,6 +192,8 @@ def compute_clip_render_hash(
         payload["masks"] = mask_payload
     if (cp := crop_hash_payload(crop_rect)) is not None:
         payload["crop"] = cp
+    if (bp := blur_hash_payload(blur_regions)) is not None:
+        payload["blur_regions"] = bp
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
@@ -996,6 +1001,7 @@ def compute_remix_render_hash(manifest: ProjectManifest) -> str:
     nav_fields = _resolve_nav_hash_fields("remix")
     clip_by_id = {c.clip_id: c for c in manifest.clips}
     proj_cp = crop_hash_payload(resolve_effective_crop(manifest))
+    proj_bp = blur_hash_payload(resolve_effective_blur_regions(manifest))
     item_entries: list[dict[str, Any]] = []
     for it in enabled_items:
         entry: dict[str, Any] = {
@@ -1011,6 +1017,9 @@ def compute_remix_render_hash(manifest: ProjectManifest) -> str:
         item_cp = crop_hash_payload(resolve_effective_crop(manifest, src_clip))
         if item_cp != proj_cp:
             entry["crop"] = item_cp
+        item_bp = blur_hash_payload(resolve_effective_blur_regions(manifest, src_clip))
+        if item_bp != proj_bp:
+            entry["blur_regions"] = item_bp
         item_entries.append(entry)
     payload: dict[str, Any] = {
         "video": manifest.source.render_video,
@@ -1032,6 +1041,8 @@ def compute_remix_render_hash(manifest: ProjectManifest) -> str:
     }
     if proj_cp is not None:
         payload["crop"] = proj_cp
+    if proj_bp is not None:
+        payload["blur_regions"] = proj_bp
     if manifest.clean_cut.apply_to_clips:
         intervals = [(it.start_s, it.end_s) for it in enabled_items]
         hit_del, hit_masks = _collect_interval_filters(intervals, manifest)
@@ -1051,6 +1062,7 @@ def compute_compilation_render_hash(manifest: ProjectManifest) -> str:
     enabled_clips = get_compilation_clips(manifest)
     nav_fields = _resolve_nav_hash_fields("compilation")
     proj_cp = crop_hash_payload(resolve_effective_crop(manifest))
+    proj_bp = blur_hash_payload(resolve_effective_blur_regions(manifest))
     clip_entries: list[dict[str, Any]] = []
     for c in enabled_clips:
         entry: dict[str, Any] = {
@@ -1063,6 +1075,9 @@ def compute_compilation_render_hash(manifest: ProjectManifest) -> str:
         clip_cp = crop_hash_payload(resolve_effective_crop(manifest, c))
         if clip_cp != proj_cp:
             entry["crop"] = clip_cp
+        clip_bp = blur_hash_payload(resolve_effective_blur_regions(manifest, c))
+        if clip_bp != proj_bp:
+            entry["blur_regions"] = clip_bp
         clip_entries.append(entry)
     payload: dict[str, Any] = {
         "video": manifest.source.render_video,
@@ -1079,6 +1094,8 @@ def compute_compilation_render_hash(manifest: ProjectManifest) -> str:
     }
     if proj_cp is not None:
         payload["crop"] = proj_cp
+    if proj_bp is not None:
+        payload["blur_regions"] = proj_bp
     if manifest.clean_cut.apply_to_clips:
         intervals = [(c.start_s, c.end_s) for c in enabled_clips]
         hit_del, hit_masks = _collect_interval_filters(intervals, manifest)
@@ -2252,6 +2269,7 @@ def run_verify_and_plan_stage(
             manifest.source.subtitle_sha256,
             mask_payload=clip_masks,
             crop_rect=resolve_effective_crop(manifest, clip),
+            blur_regions=resolve_effective_blur_regions(manifest, clip),
         )
         clips.append(clip)
         cand.disposition = "selected"
