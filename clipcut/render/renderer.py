@@ -64,6 +64,14 @@ from ..pipeline.verify_and_plan import (
     plan_remix_from_clips,
 )
 from ..receipts import ProjectStore
+from ..splice import (
+    apply_cuts_to_ordered_spans,
+    has_active_project_splice,
+    manifest_duration_s,
+    resolve_clip_splice_spans,
+    resolve_project_splice_spans,
+    splice_total_duration,
+)
 from .frame_selector import (
     FaceBox,
     SelectedFrame,
@@ -273,11 +281,16 @@ def _clean_cut_keep_spans(
     manifest: ProjectManifest,
     cfg: dict[str, Any] | None = None,
 ) -> list[tuple[float, float]]:
-    total_dur = max(0.0, float(manifest.source.duration_s or 0.0))
-    if total_dur <= 0.0 and manifest.utterances:
-        total_dur = max(0.0, float(manifest.utterances[-1].end_s))
+    total_dur = manifest_duration_s(manifest)
+    proj_splice = resolve_project_splice_spans(manifest)
+    if proj_splice is not None:
+        base_spans = proj_splice
+    elif total_dur > 0.0:
+        base_spans = [(0.0, total_dur)]
+    else:
+        return []
     delete_spans = get_active_delete_spans(manifest, cfg)
-    return subtract_cut_intervals(0.0, total_dur, delete_spans, min_keep_s=0.4)
+    return apply_cuts_to_ordered_spans(base_spans, delete_spans, min_keep_s=0.3)
 
 
 def build_clean_cut_filename(manifest: ProjectManifest, published_date: str = "", duration_s: float | None = None) -> str:
@@ -722,7 +735,7 @@ def _cut_media_precise_copy(source_video: Path, keep_spans: list[tuple[float, fl
 
 
 def _escape_ass_filter_path(path: Path) -> str:
-    return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "'\\\\\\''")
 
 
 def _span_needs_mask(ks: float, ke: float, mask_spans: list[tuple[float, float]] | None) -> bool:
@@ -1202,9 +1215,11 @@ def _render_single_clip(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     start_s = max(0.0, clip.start_s)
     end_s = max(start_s + 0.4, clip.end_s)
-    keep_spans = subtract_cut_intervals(start_s, end_s, cut_spans, min_keep_s=0.4)
+    splice_spans = resolve_clip_splice_spans(clip)
+    base_spans = splice_spans if splice_spans is not None else [(start_s, end_s)]
+    keep_spans = apply_cuts_to_ordered_spans(base_spans, cut_spans, min_keep_s=0.3)
     if not keep_spans:
-        return False, "skipped", "切片已被广告/政治敏感区间完全覆盖"
+        return False, "skipped", "切片保留区间为空（已被剪接或合规规则全部移除）"
     has_static_blur = any(r.enabled for r in (static_blur_regions or []))
     needs_mask = bool(
         (
@@ -1214,8 +1229,10 @@ def _render_single_clip(
         )
         or any(_span_needs_visual_mask(ks, ke, visual_mask_regions) for ks, ke in keep_spans)
     )
+    is_spliced = splice_spans is not None
     is_trimmed = (
-        len(keep_spans) > 1
+        is_spliced
+        or len(keep_spans) > 1
         or abs(keep_spans[0][0] - round(start_s, 3)) > 0.05
         or abs(keep_spans[0][1] - round(end_s, 3)) > 0.05
     )
@@ -1459,15 +1476,65 @@ def _draw_frosted_glass_box(
         title_font = _load_cjk_font(title_font_sz, weight="heavy")
     lines = _wrap_title_smart(probe_draw, title, title_font, max_text_w, max_lines=max_lines, stroke_width=stroke_w)
 
-    meta_text = "  ·  ".join(meta_parts)
+    sep = "  ·  "
+    meta_rows: list[list[str]] = []
     meta_font_sz = max(18, int(min_dim * 0.030))
     meta_font = _load_cjk_font(meta_font_sz, weight="medium")
-    while meta_text and meta_font_sz > 15:
-        mb = probe_draw.textbbox((0, 0), meta_text, font=meta_font)
-        if (mb[2] - mb[0]) <= max_text_w:
-            break
-        meta_font_sz -= 2
-        meta_font = _load_cjk_font(meta_font_sz, weight="medium")
+    if meta_parts:
+        base_meta_sz = meta_font_sz
+        pref_min_sz = max(17, int(min_dim * 0.022))
+        single_text = sep.join(meta_parts)
+        fitted_single = False
+        sz = base_meta_sz
+        while sz >= pref_min_sz:
+            cand_f = _load_cjk_font(sz, weight="medium")
+            mb = probe_draw.textbbox((0, 0), single_text, font=cand_f)
+            if (mb[2] - mb[0]) <= max_text_w:
+                meta_font_sz = sz
+                meta_font = cand_f
+                meta_rows = [list(meta_parts)]
+                fitted_single = True
+                break
+            sz -= 2
+
+        if not fitted_single and len(meta_parts) >= 2:
+            row1_raw = meta_parts[0]
+            row2_parts = list(meta_parts[1:])
+            row2_text = sep.join(row2_parts)
+            fitted_two = False
+            sz = base_meta_sz
+            while sz >= 15:
+                cand_f = _load_cjk_font(sz, weight="medium")
+                b1 = probe_draw.textbbox((0, 0), row1_raw, font=cand_f)
+                b2 = probe_draw.textbbox((0, 0), row2_text, font=cand_f)
+                if (b1[2] - b1[0]) <= max_text_w and (b2[2] - b2[0]) <= max_text_w:
+                    meta_font_sz = sz
+                    meta_font = cand_f
+                    meta_rows = [[row1_raw], row2_parts]
+                    fitted_two = True
+                    break
+                sz -= 2
+            if not fitted_two:
+                meta_font_sz = 15
+                meta_font = _load_cjk_font(meta_font_sz, weight="medium")
+                wrapped_r1 = _wrap_text(probe_draw, row1_raw, meta_font, max_text_w)[:2]
+                meta_rows = [[ln] for ln in wrapped_r1 if ln] + [row2_parts]
+        elif not fitted_single:
+            sz = base_meta_sz
+            while sz > 15:
+                cand_f = _load_cjk_font(sz, weight="medium")
+                mb = probe_draw.textbbox((0, 0), single_text, font=cand_f)
+                if (mb[2] - mb[0]) <= max_text_w:
+                    meta_font_sz = sz
+                    meta_font = cand_f
+                    meta_rows = [list(meta_parts)]
+                    break
+                sz -= 2
+            if not meta_rows:
+                meta_font_sz = 15
+                meta_font = _load_cjk_font(meta_font_sz, weight="medium")
+                wrapped = _wrap_text(probe_draw, single_text, meta_font, max_text_w)[:2]
+                meta_rows = [[ln] for ln in wrapped if ln] or [list(meta_parts)]
 
     def _measure_box(t_sz: int, lns: list[str], tf: Any, compact: bool = False) -> tuple[int, int, int, int, int, int]:
         max_lw = 0
@@ -1476,14 +1543,18 @@ def _draw_frosted_glass_box(
             max_lw = max(max_lw, lb[2] - lb[0])
         mw = 0
         mh = 0
-        if meta_text:
-            mb2 = probe_draw.textbbox((0, 0), meta_text, font=meta_font)
-            mw = mb2[2] - mb2[0]
-            mh = max(meta_font_sz + 8, mb2[3] - mb2[1] + 4)
+        if meta_rows:
+            row_heights: list[int] = []
+            for row_parts in meta_rows:
+                rtxt = sep.join(row_parts)
+                mb2 = probe_draw.textbbox((0, 0), rtxt, font=meta_font)
+                mw = max(mw, mb2[2] - mb2[0])
+                row_heights.append(max(meta_font_sz + 8, mb2[3] - mb2[1] + 4))
+            mh = sum(row_heights)
         pad_top = int(min_dim * (0.024 if compact else 0.032))
         pad_bot = int(min_dim * (0.020 if compact else 0.026))
         line_h = int(t_sz * (1.18 if compact else 1.24))
-        div_gap = int(min_dim * (0.018 if compact else 0.024)) if meta_text else 0
+        div_gap = int(min_dim * (0.018 if compact else 0.024)) if meta_rows else 0
         bw = max(int(w * min_width_ratio), min(int(w * max_width_ratio), max(max_lw, mw) + pad_x_inner * 2))
         bh = pad_top + len(lns) * line_h + div_gap + mh + pad_bot
         return bw, bh, pad_top, line_h, div_gap, mh
@@ -1638,8 +1709,8 @@ def _draw_frosted_glass_box(
         draw.text((tx, ty), ln, font=title_font, fill=eff_title_color, stroke_width=stroke_w, stroke_fill=stroke_fill)
         y_cursor += line_h
 
-    # Divider + centered metadata parts
-    if meta_parts:
+    # Divider + centered metadata rows
+    if meta_rows:
         div_y = y_cursor + max(4, div_gap // 2 - 2)
         div_margin = max(28, int(box_w * 0.055))
         div_col = (
@@ -1649,23 +1720,26 @@ def _draw_frosted_glass_box(
         )
         draw.line([(bx0 + div_margin, div_y), (bx1 - div_margin, div_y)], fill=div_col, width=2 if is_bright_card else max(1, eff_border_w // 2))
         meta_y = y_cursor + div_gap
-        mb_full = draw.textbbox((0, 0), meta_text, font=meta_font)
-        total_mw = mb_full[2] - mb_full[0]
-        cur_x = (w - total_mw) // 2 - mb_full[0]
-        my = meta_y - mb_full[1]
-        sep = "  ·  "
         sep_w = draw.textbbox((0, 0), sep, font=meta_font)[2] - draw.textbbox((0, 0), sep, font=meta_font)[0]
         sep_col = (254, 240, 138, 255) if is_bright_card else (*eff_accent_light, 255)
         meta_text_col = (255, 255, 255, 255) if is_bright_card else (248, 250, 252, 255)
-        for idx, part in enumerate(meta_parts):
-            pb = draw.textbbox((0, 0), part, font=meta_font)
-            pw = pb[2] - pb[0]
-            draw.text((cur_x + 1, my + 1), part, font=meta_font, fill=(0, 0, 0, 190))
-            draw.text((cur_x, my), part, font=meta_font, fill=meta_text_col)
-            cur_x += pw
-            if idx + 1 < len(meta_parts):
-                draw.text((cur_x, my), sep, font=meta_font, fill=sep_col)
-                cur_x += sep_w
+        for row_parts in meta_rows:
+            row_text = sep.join(row_parts)
+            mb_full = draw.textbbox((0, 0), row_text, font=meta_font)
+            total_mw = mb_full[2] - mb_full[0]
+            row_h = max(meta_font_sz + 8, mb_full[3] - mb_full[1] + 4)
+            cur_x = (w - total_mw) // 2 - mb_full[0]
+            my = meta_y - mb_full[1]
+            for idx, part in enumerate(row_parts):
+                pb = draw.textbbox((0, 0), part, font=meta_font)
+                pw = pb[2] - pb[0]
+                draw.text((cur_x + 1, my + 1), part, font=meta_font, fill=(0, 0, 0, 190))
+                draw.text((cur_x, my), part, font=meta_font, fill=meta_text_col)
+                cur_x += pw
+                if idx + 1 < len(row_parts):
+                    draw.text((cur_x, my), sep, font=meta_font, fill=sep_col)
+                    cur_x += sep_w
+            meta_y += row_h
 
     return out
 
@@ -2369,7 +2443,8 @@ def _compose_clip_cover_image(
         return False
     c_cfg = cfg.get("cover", {})
     style = str(c_cfg.get("style", "natural")).lower()
-    dur = max(1.0, clip.end_s - clip.start_s)
+    sp = resolve_clip_splice_spans(clip, manifest)
+    dur = max(1.0, splice_total_duration(sp) if sp else (clip.end_s - clip.start_s))
     cats_zh = " · ".join(CATEGORY_LABELS_ZH.get(c, c) for c in clip.categories) or "精选切片"
     badge_text = f"#{clip.index:02d}  {cats_zh}"
     dur_text = _fmt_dur(dur)
@@ -3458,34 +3533,85 @@ def compose_portrait_frame_overlay_image(
         lbl_font = _load_cjk_font(18, weight="regular")
         val_font = _load_cjk_font(23, weight="medium")
         col_gap = 20
-        n_cols = len(meta_items)
-        # Measure natural widths for proportional horizontal layout
-        nat_widths: list[float] = []
-        for lbl, val, _ in meta_items:
-            lb = td.textbbox((0, 0), lbl, font=lbl_font)
-            vb = td.textbbox((0, 0), val, font=val_font)
-            nat_widths.append(max(float(lb[2] - lb[0]), float(vb[2] - vb[0]), 64.0))
-        usable_w = max(120.0, float(mw - col_gap * (n_cols - 1)))
-        total_nat = sum(nat_widths)
-        if total_nat > usable_w:
-            col_widths = [max(56.0, w_i * usable_w / total_nat) for w_i in nat_widths]
+
+        def _measure_nat_widths(items: list[tuple[str, str, bool]], vf: Any) -> list[float]:
+            widths: list[float] = []
+            for lbl, val, _ in items:
+                lb = td.textbbox((0, 0), lbl, font=lbl_font)
+                vb = td.textbbox((0, 0), val, font=vf)
+                widths.append(max(float(lb[2] - lb[0]), float(vb[2] - vb[0]), 64.0))
+            return widths
+
+        def _allocate_row_widths(items: list[tuple[str, str, bool]], vf: Any, avail_w: float) -> list[float]:
+            n_cols = len(items)
+            usable = max(120.0, avail_w - col_gap * max(0, n_cols - 1))
+            nat = _measure_nat_widths(items, vf)
+            total_nat = sum(nat)
+            if total_nat <= usable:
+                extra = (usable - total_nat) / max(1, n_cols)
+                return [w_i + min(extra, 44.0) for w_i in nat]
+            fixed_labels = {"发布", "原片", "切片"}
+            fixed_sum = sum(w_i for (lbl, _, _), w_i in zip(items, nat) if lbl in fixed_labels)
+            flex_indices = [idx_i for idx_i, (lbl, _, _) in enumerate(items) if lbl not in fixed_labels]
+            if flex_indices and fixed_sum + 80.0 * len(flex_indices) <= usable:
+                rem = usable - fixed_sum
+                flex_nat = sum(nat[idx_i] for idx_i in flex_indices) or 1.0
+                out_w = list(nat)
+                for idx_i in flex_indices:
+                    out_w[idx_i] = max(72.0, nat[idx_i] * rem / flex_nat)
+                return out_w
+            return [max(56.0, w_i * usable / max(1.0, total_nat)) for w_i in nat]
+
+        def _draw_meta_row(items: list[tuple[str, str, bool]], vf: Any, widths: list[float], y_pos: int) -> None:
+            cx = float(mx)
+            for idx_m, ((lbl, val, is_accent), cw) in enumerate(zip(items, widths)):
+                if idx_m > 0:
+                    div_x = int(round(cx - col_gap / 2.0))
+                    draw.line([(div_x, y_pos + 4), (div_x, y_pos + 52)], fill=(255, 255, 255, 38), width=1)
+                td.text((int(round(cx)), y_pos), lbl, font=lbl_font, fill=(148, 163, 184, 210))
+                val_fit = _truncate_text_to_width(td, val, vf, max(44.0, cw - 2.0))
+                val_color = (*accent_light, 245) if is_accent else (234, 240, 248, 240)
+                td.text((int(round(cx)), y_pos + 24), val_fit, font=vf, fill=val_color)
+                cx += cw + col_gap
+
+        nat_all = _measure_nat_widths(meta_items, val_font)
+        usable_all = max(120.0, float(mw - col_gap * (len(meta_items) - 1)))
+        guest_entry = next((it for it in meta_items if it[0] == "嘉宾"), None)
+
+        if sum(nat_all) <= usable_all:
+            col_widths = _allocate_row_widths(meta_items, val_font, float(mw))
+            _draw_meta_row(meta_items, val_font, col_widths, my)
+            my += 64
+        elif guest_entry is not None and len(meta_items) > 1:
+            row1_items = [it for it in meta_items if it[0] != "嘉宾"]
+            row1_font = val_font
+            row1_usable = max(120.0, float(mw - col_gap * max(0, len(row1_items) - 1)))
+            if sum(_measure_nat_widths(row1_items, row1_font)) > row1_usable:
+                row1_font = _load_cjk_font(20, weight="medium")
+            col_widths_r1 = _allocate_row_widths(row1_items, row1_font, float(mw))
+            _draw_meta_row(row1_items, row1_font, col_widths_r1, my)
+            my += 62
+
+            guest_lbl, guest_val, _ = guest_entry
+            guest_font = _load_cjk_font(22, weight="medium")
+            guest_lines = _wrap_text(td, guest_val, guest_font, mw)
+            if len(guest_lines) > 2:
+                rem_tail = "".join(guest_lines[1:])
+                guest_lines = [guest_lines[0], _truncate_text_to_width(td, rem_tail, guest_font, float(mw))]
+            td.text((mx, my), guest_lbl, font=lbl_font, fill=(148, 163, 184, 210))
+            gy = my + 24
+            for gln in guest_lines:
+                td.text((mx, gy), gln, font=guest_font, fill=(234, 240, 248, 240))
+                gy += 30
+            my = gy + 8
         else:
-            # Spread proportionally with slight breathing room while keeping compact left-to-right flow
-            extra = (usable_w - total_nat) / n_cols
-            col_widths = [w_i + min(extra, 44.0) for w_i in nat_widths]
+            eff_font = val_font
+            if sum(nat_all) > usable_all:
+                eff_font = _load_cjk_font(20, weight="medium")
+            col_widths = _allocate_row_widths(meta_items, eff_font, float(mw))
+            _draw_meta_row(meta_items, eff_font, col_widths, my)
+            my += 64
 
-        cx = float(mx)
-        for idx_m, ((lbl, val, is_accent), cw) in enumerate(zip(meta_items, col_widths)):
-            if idx_m > 0:
-                div_x = int(round(cx - col_gap / 2.0))
-                draw.line([(div_x, my + 4), (div_x, my + 52)], fill=(255, 255, 255, 38), width=1)
-            td.text((int(round(cx)), my), lbl, font=lbl_font, fill=(148, 163, 184, 210))
-            val_fit = _truncate_text_to_width(td, val, val_font, max(44.0, cw - 4.0))
-            val_color = (*accent_light, 245) if is_accent else (234, 240, 248, 240)
-            td.text((int(round(cx)), my + 24), val_fit, font=val_font, fill=val_color)
-            cx += cw + col_gap
-
-        my += 64
         draw.line([(mx, my), (mx + mw, my)], fill=(255, 255, 255, 42), width=1)
         my += 22
 
@@ -4330,7 +4456,10 @@ def _render_compilation(
     has_title_card = nav_style in ("title_card", "both")
     card_dur = float(comp.card_duration_s or 1.8)
     card_fade = float(comp.card_fade_s or 0.2)
-    est_dur_s = sum(max(0.0, c.end_s - c.start_s) for c in enabled_clips) + (
+    est_dur_s = sum(
+        splice_total_duration(sp) if (sp := resolve_clip_splice_spans(c, manifest)) else max(0.0, c.end_s - c.start_s)
+        for c in enabled_clips
+    ) + (
         len(enabled_clips) * card_dur if has_title_card else 0.0
     )
     out_mp4 = output_dir / build_compilation_filename(manifest, published_date, duration_s=est_dur_s)
@@ -4503,11 +4632,21 @@ def _render_compilation(
         clip_crop = resolve_effective_crop(manifest, clip)
         clip_crop_vf = crop_vf_expr(clip_crop, src_w, src_h)
         clip_blurs = resolve_effective_blur_regions(manifest, clip)
-        clip_masks = (
-            get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg)
-            if manifest.clean_cut.apply_to_clips
-            else []
-        )
+        clip_sp = resolve_clip_splice_spans(clip, manifest)
+        if manifest.clean_cut.apply_to_clips:
+            if clip_sp:
+                seen_cm: dict[str, dict[str, Any]] = {}
+                for ss, se in clip_sp:
+                    for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
+                        seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
+                clip_masks = sorted(
+                    seen_cm.values(),
+                    key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
+                )
+            else:
+                clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg)
+        else:
+            clip_masks = []
         expected_hash = compute_clip_render_hash(
             clip,
             manifest.source.render_video,
@@ -4715,9 +4854,11 @@ def _render_clean_cut(
     active_segs = get_active_cut_segments(manifest, cfg)
     proj_crop = resolve_effective_crop(manifest)
     proj_blurs = resolve_effective_blur_regions(manifest)
-    if not active_segs and proj_crop is None and not proj_blurs:
+    proj_splice = resolve_project_splice_spans(manifest)
+    has_splice = proj_splice is not None
+    if not active_segs and proj_crop is None and not proj_blurs and not has_splice:
         cc.enabled = False
-        store.log("[render] 当前没有任何生效的去广、脱敏片段、画面裁剪或遮蔽，自动跳过全片净版")
+        store.log("[render] 当前没有任何生效的去广、脱敏片段、画面裁剪、遮蔽或直接剪接，自动跳过全片净版")
         store.save(manifest)
         return None
     keep_spans = _clean_cut_keep_spans(manifest, cfg)
@@ -4818,6 +4959,7 @@ def _render_clean_cut(
         f"[render] 开始渲染全片净版: 生效 {len(active_segs)} 段（去广 {ad_cnt} / 删敏 {max(0, pol_del_cnt)} / 遮蔽 {pol_mask_cnt} [含画面模糊 {len(visual_mask_regions)}]，时长变化 -{saved_s:.1f}s），"
         f"{'裁剪=' + proj_crop_vf + '，' if proj_crop_vf else ''}"
         f"{'固定遮蔽=' + str(len(proj_blurs)) + '区，' if proj_blurs else ''}"
+        f"{'直接剪接=' + str(len(proj_splice or [])) + '段，' if has_splice else ''}"
         f"模式={'极速无损' if precise_copy else '帧精准硬件重编'}"
     )
 
@@ -4853,6 +4995,8 @@ def _render_clean_cut(
         extra_tags.append("画面裁剪")
     if proj_blurs:
         extra_tags.append("画面遮蔽")
+    if has_splice:
+        extra_tags.append("直接剪接")
     if not active_segs and extra_tags:
         cc.rendered_filter_tag = " + ".join(extra_tags)
     elif extra_tags:
@@ -4908,10 +5052,15 @@ def render_clean_cut_and_cover(
     """On-demand render of Clean Cut full video and cover."""
     if cfg is None:
         cfg = load_editorial_config()
-    if not get_active_cut_segments(manifest, cfg) and resolve_effective_crop(manifest) is None and not resolve_effective_blur_regions(manifest):
+    if (
+        not get_active_cut_segments(manifest, cfg)
+        and resolve_effective_crop(manifest) is None
+        and not resolve_effective_blur_regions(manifest)
+        and not has_active_project_splice(manifest)
+    ):
         manifest.clean_cut.enabled = False
         store.save(manifest)
-        return False, "当前没有任何需要剪切、脱敏、画面裁剪或遮蔽的内容，无需输出全片净版"
+        return False, "当前没有任何需要剪切、脱敏、画面裁剪、遮蔽或直接剪接的内容，无需输出全片净版"
     manifest.clean_cut.enabled = True
     use_vt = _has_videotoolbox()
     published_date = _ensure_published_date(manifest, store)
@@ -5140,7 +5289,21 @@ def run_render_stage(
             eff_crop = resolve_effective_crop(manifest, clip)
             clip_crop_vf = crop_vf_expr(eff_crop, src_w, src_h)
             eff_blurs = resolve_effective_blur_regions(manifest, clip)
-            clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg) if apply_links else []
+            clip_sp = resolve_clip_splice_spans(clip, manifest)
+            if apply_links:
+                if clip_sp:
+                    seen_cm: dict[str, dict[str, Any]] = {}
+                    for ss, se in clip_sp:
+                        for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
+                            seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
+                    clip_masks = sorted(
+                        seen_cm.values(),
+                        key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
+                    )
+                else:
+                    clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg)
+            else:
+                clip_masks = []
             clip.render_hash = compute_clip_render_hash(
                 clip,
                 manifest.source.render_video,
@@ -5220,11 +5383,12 @@ def run_render_stage(
             if ok:
                 clip.last_rendered_hash = clip.render_hash
                 clip.output_file = str(out_mp4)
-                clip.rendered_filter_tag = (
-                    describe_applied_filter(manifest, [(clip.start_s, clip.end_s)], cfg)
+                base_ftag = (
+                    describe_applied_filter(manifest, clip_sp or [(clip.start_s, clip.end_s)], cfg)
                     if apply_links
                     else "原片直出(未关联)"
                 )
+                clip.rendered_filter_tag = f"{base_ftag} + 直接剪接" if clip_sp and base_ftag else ("直接剪接" if clip_sp else base_ftag)
                 if _generate_clip_cover(
                     clean_video=frame_src,
                     fallback_video=out_mp4,
@@ -5331,6 +5495,7 @@ def run_render_stage(
         get_active_cut_segments(manifest, cfg)
         or resolve_effective_crop(manifest) is not None
         or bool(resolve_effective_blur_regions(manifest))
+        or has_active_project_splice(manifest)
     ):
         check_cancelled()
         if force:
@@ -5417,7 +5582,21 @@ def render_single_clip_and_cover(
     eff_crop = resolve_effective_crop(manifest, clip)
     clip_crop_vf = crop_vf_expr(eff_crop, src_w, src_h)
     eff_blurs = resolve_effective_blur_regions(manifest, clip)
-    clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg) if apply_links else []
+    clip_sp = resolve_clip_splice_spans(clip, manifest)
+    if apply_links:
+        if clip_sp:
+            seen_cm: dict[str, dict[str, Any]] = {}
+            for ss, se in clip_sp:
+                for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
+                    seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
+            clip_masks = sorted(
+                seen_cm.values(),
+                key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
+            )
+        else:
+            clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg)
+    else:
+        clip_masks = []
     clip.render_hash = compute_clip_render_hash(
         clip,
         manifest.source.render_video,
@@ -5491,11 +5670,12 @@ def render_single_clip_and_cover(
 
     clip.last_rendered_hash = clip.render_hash
     clip.output_file = str(out_mp4)
-    clip.rendered_filter_tag = (
-        describe_applied_filter(manifest, [(clip.start_s, clip.end_s)], cfg)
+    base_ftag = (
+        describe_applied_filter(manifest, clip_sp or [(clip.start_s, clip.end_s)], cfg)
         if apply_links
         else "原片直出(未关联)"
     )
+    clip.rendered_filter_tag = f"{base_ftag} + 直接剪接" if clip_sp and base_ftag else ("直接剪接" if clip_sp else base_ftag)
     _generate_clip_cover(
         clean_video=frame_src,
         fallback_video=out_mp4,

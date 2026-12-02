@@ -23,14 +23,14 @@ from ..cancel import (
     use_cancel_token,
 )
 from ..config import load_editorial_config, load_local_config
-from ..models import ProjectManifest, PublishRecord, utc_now_iso
+from ..models import ProjectManifest, PublishDraft, PublishRecord, utc_now_iso
 from ..pipeline.verify_and_plan import (
     build_default_clean_cut_description,
     build_default_compilation_description,
     build_default_remix_description,
 )
 from ..receipts import ProjectStore
-from ..render.renderer import sync_platform_covers_for_target
+from ..render.renderer import refresh_single_cover, sync_platform_covers_for_target
 
 PLATFORM_LABELS = {
     "wechat": "微信视频号",
@@ -585,6 +585,17 @@ def _parse_publish_progress(
         if any(
             k in clean
             for k in (
+                "已选择已有合集",
+                "成功新建并关联微信合集",
+                "设置微信合集失败",
+                "当前视频已关联微信合集",
+                "微信合集名称包含不支持字符",
+            )
+        ):
+            return max(floor, 84.0), "设合集", clean.lstrip("> ")
+        if any(
+            k in clean
+            for k in (
                 "等待封面与分享卡片生成",
                 "待生成资源",
                 "封面编辑器仍在处理",
@@ -1066,8 +1077,36 @@ def publish_to_platforms(
 
     started_at = utc_now_iso()
 
+    col_arg = (collection or "").strip()
+
     def _init_running_records(m: ProjectManifest) -> None:
         _, _, _, _, _, target_recs = _default_target_metadata(m, target)
+        draft = PublishDraft(
+            title=final_title,
+            cover_title=final_cover_title,
+            desc=final_desc,
+            tags=list(final_tags),
+            collection=col_arg,
+            is_public=bool(is_public),
+            updated_at=started_at,
+        )
+        if target == "remix":
+            m.remix.publish_draft = draft
+            if (desc or "").strip():
+                m.remix.publish_desc = final_desc
+        elif target == "compilation":
+            m.compilation.publish_draft = draft
+            if (desc or "").strip():
+                m.compilation.publish_desc = final_desc
+        elif target == "clean_cut":
+            m.clean_cut.publish_draft = draft
+            if (desc or "").strip():
+                m.clean_cut.publish_desc = final_desc
+        else:
+            for c in m.clips:
+                if c.clip_id == target:
+                    c.publish_draft = draft
+                    break
         for plat in selected_platforms:
             label = PLATFORM_LABELS.get(plat, plat)
             _upsert_record(
@@ -1138,7 +1177,6 @@ def publish_to_platforms(
 
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
-            col_arg = (collection or "").strip()
             if plat == "bilibili":
                 cmd = [
                     *caff_prefix,
@@ -1164,11 +1202,12 @@ def publish_to_platforms(
             elif plat == "wechat":
                 if pinfo.get("profile_dir") is not None:
                     env["WECHAT_BROWSER_DATA_DIR"] = str(pinfo["profile_dir"])
-                raw_col = (
-                    collection
-                    if collection is not None
-                    else (manifest.metadata.original_theme_zh or manifest.metadata.original_title or "")
-                ).strip()
+                if collection is not None:
+                    raw_col = collection.strip()
+                else:
+                    raw_col = (manifest.metadata.original_theme_zh or "").strip()
+                    if not raw_col and manifest.metadata.metadata_source != "filename_fallback":
+                        raw_col = (manifest.metadata.original_title or "").strip()
                 # WeChat Channels collection titles forbid spaces and special symbols; max 10 chars.
                 effective_col = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9《》\"—【】]", "", raw_col)[:10]
                 cmd = [
@@ -1177,7 +1216,7 @@ def publish_to_platforms(
                     "-u",
                     str(script),
                     str(vpath),
-                    final_title[:30],
+                    final_title[:16],
                     "--no_auto_title",
                     "--cover-title",
                     final_cover_title,
@@ -1332,6 +1371,8 @@ def publish_to_platforms(
                                 "file": vpath.name,
                                 "title": final_title,
                                 "cover_title": final_cover_title,
+                                "collection": col_arg,
+                                "desc_preview": final_desc[:120],
                                 "url_or_id": url_id,
                                 "tail": tail,
                             },
@@ -1635,3 +1676,200 @@ def reset_publish_records(
             details={"target": target, "removed": removed, "only_errors": only_errors},
         )
     return updated, removed
+
+
+def _get_target_publish_draft(manifest: ProjectManifest, target: str) -> PublishDraft | None:
+    if target == "remix":
+        return manifest.remix.publish_draft
+    if target == "compilation":
+        return manifest.compilation.publish_draft
+    if target == "clean_cut":
+        return manifest.clean_cut.publish_draft
+    for c in manifest.clips:
+        if c.clip_id == target:
+            return c.publish_draft
+    return None
+
+
+def _set_target_cover_title(manifest: ProjectManifest, target: str, cover_title: str) -> None:
+    ct = cover_title.strip()
+    if target == "remix":
+        manifest.remix.cover_title = ct
+    elif target == "compilation":
+        manifest.compilation.cover_title = ct
+    elif target == "clean_cut":
+        manifest.clean_cut.cover_title = ct
+    else:
+        for c in manifest.clips:
+            if c.clip_id == target:
+                c.cover_title = ct
+                break
+
+
+def reupload_covers_to_platforms(
+    *,
+    store: ProjectStore,
+    target: str,
+    platforms: list[str] | None = None,
+    cover_title: str | None = None,
+    run_id: str | None = None,
+    cancel_token: JobCancelToken | None = None,
+) -> dict[str, Any]:
+    """Re-upload refreshed cover assets to already-uploaded platforms without re-uploading videos."""
+    manifest = store.load()
+    vpath, def_title, def_cover_title, def_desc, _, rec_list = _default_target_metadata(manifest, target)
+    if vpath is None or not vpath.exists():
+        raise FileNotFoundError("目标视频尚未渲染，无法重传封面")
+
+    allowed = {str(p).strip().lower() for p in platforms} if platforms else None
+    uploaded_recs = [
+        r for r in rec_list
+        if r.status in ("draft", "published") and (allowed is None or r.platform in allowed)
+    ]
+    if not uploaded_recs:
+        raise ValueError("当前目标尚未在任何平台成功上传，无法重传封面")
+
+    cfg = load_editorial_config()
+    req_cover = (cover_title or "").strip()
+    effective_cover_title = req_cover or def_cover_title or def_title
+    if req_cover and req_cover != def_cover_title:
+        def _save_ct(m: ProjectManifest) -> None:
+            _set_target_cover_title(m, target, req_cover)
+        manifest = store.update_manifest(_save_ct)
+
+    refresh_single_cover(manifest, store, cfg, target)
+    manifest = store.load()
+    target_platforms = [r.platform for r in uploaded_recs]
+    synced = sync_platform_covers_for_target(
+        manifest=manifest,
+        store=store,
+        cfg=cfg,
+        target=target,
+        platforms=target_platforms,
+        cover_title_override=effective_cover_title,
+    )
+    if synced:
+        store.log(f"[publish] 已刷新重传用平台封面: {', '.join(p.name for p in synced)}")
+
+    paths = _get_paths()
+    caff_prefix = ["/usr/bin/caffeinate", "-i"] if Path("/usr/bin/caffeinate").exists() else []
+    saved_draft = _get_target_publish_draft(manifest, target)
+    cover_jpg = vpath.with_suffix(".jpg")
+    rid = run_id or f"recov_{uuid.uuid4().hex[:6]}"
+    results: list[dict[str, Any]] = []
+
+    with use_cancel_token(cancel_token):
+        for rec in uploaded_recs:
+            plat = rec.platform
+            label = PLATFORM_LABELS.get(plat, plat)
+            if plat == "xiaohongshu":
+                msg = "小红书暂不支持脚本单独重传封面（已同步更新本地封面文件，请在创作者中心手动替换）"
+                store.log(f"[publish/{plat}] {msg}")
+                results.append({"platform": plat, "label": label, "ok": False, "skipped": True, "message": msg})
+                continue
+
+            if plat == "wechat" and rec.status == "published":
+                msg = "微信视频号已公开发布，暂不支持通过草稿箱重传封面，请前往创作者中心手动修改"
+                store.log(f"[publish/{plat}] {msg}")
+                results.append({"platform": plat, "label": label, "ok": False, "skipped": True, "message": msg})
+                continue
+
+            pinfo = paths.get(plat) or {}
+            py = pinfo.get("python")
+            raw_script = pinfo.get("script")
+            script = Path(raw_script) if raw_script else None
+            if not py or script is None or not script.is_file():
+                msg = f"缺少{label}上传脚本或 Python 环境"
+                store.log(f"[publish/{plat}] 封面重传跳过: {msg}")
+                results.append({"platform": plat, "label": label, "ok": False, "skipped": False, "message": msg})
+                continue
+
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            if plat == "bilibili":
+                bv_m = re.search(r"(BV[0-9A-Za-z]{10})", f"{rec.url_or_id} {rec.message}")
+                if not bv_m:
+                    msg = "B站上传记录缺少 BVID，无法单独重传封面"
+                    store.log(f"[publish/{plat}] {msg}")
+                    results.append({"platform": plat, "label": label, "ok": False, "skipped": False, "message": msg})
+                    continue
+                bvid = bv_m.group(1)
+                bili_16x9 = cover_jpg.with_name(f"{cover_jpg.stem}.cover.bili.jpg")
+                if not bili_16x9.is_file():
+                    bili_16x9 = cover_jpg
+                bili_4x3 = cover_jpg.with_name(f"{cover_jpg.stem}.cover.bili.4x3.jpg")
+                cmd = [
+                    *caff_prefix,
+                    py,
+                    "-u",
+                    str(script),
+                    str(vpath),
+                    "--update-cover",
+                    bvid,
+                    "--cover-file",
+                    str(bili_16x9),
+                ]
+                if bili_4x3.is_file():
+                    cmd.extend(["--cover-4x3-file", str(bili_4x3)])
+            elif plat == "wechat":
+                wechat_title = ((saved_draft.title if saved_draft and saved_draft.title else rec.title) or def_title)[:16]
+                wechat_desc = (saved_draft.desc if saved_draft and saved_draft.desc else def_desc) or def_title
+                cmd = [
+                    *caff_prefix,
+                    py,
+                    "-u",
+                    str(script),
+                    str(vpath),
+                    wechat_title,
+                    "--repair-covers",
+                    "--headless",
+                    "--desc",
+                    wechat_desc,
+                    "--cover-title",
+                    effective_cover_title,
+                ]
+            else:
+                continue
+
+            out_lines: list[str] = []
+            try:
+                lock = _PLATFORM_LOCKS.get(plat)
+                if lock is not None:
+                    with lock:
+                        rc, out_lines = _run_publish_process(cmd, env, 600.0, out_lines.append)
+                else:
+                    rc, out_lines = _run_publish_process(cmd, env, 600.0, out_lines.append)
+            except Exception as exc:
+                msg = f"{label}封面重传异常: {exc}"
+                store.log(f"[publish/{plat}] {msg}")
+                results.append({"platform": plat, "label": label, "ok": False, "skipped": False, "message": msg})
+                continue
+
+            if rc == 0:
+                done_msg = f"B站封面已重传 ({bvid})" if plat == "bilibili" else "微信视频号草稿封面已重传"
+                def _touch_rec(m: ProjectManifest, *, _p: str = plat, _msg: str = done_msg) -> None:
+                    _, _, _, _, _, recs = _default_target_metadata(m, target)
+                    for item in recs:
+                        if item.platform == _p and item.status in ("draft", "published"):
+                            item.updated_at = utc_now_iso()
+                            item.message = _msg
+                            break
+                store.update_manifest(_touch_rec)
+                store.log(f"[publish/{plat}] {done_msg}")
+                results.append({"platform": plat, "label": label, "ok": True, "skipped": False, "message": done_msg})
+            else:
+                tail = " | ".join(out_lines[-4:]) if out_lines else f"退出码 {rc}"
+                msg = f"{label}封面重传失败: {tail}"[:280]
+                store.log(f"[publish/{plat}] {msg}")
+                results.append({"platform": plat, "label": label, "ok": False, "skipped": False, "message": msg})
+
+    summary = "；".join(r["message"] for r in results)
+    store.append_receipt(
+        run_id=rid,
+        stage="publish",
+        actor="human",
+        action="reupload_covers",
+        summary=f"封面重传完成 ({target}): {summary}"[:240],
+        details={"target": target, "cover_title": effective_cover_title, "results": results},
+    )
+    return {"target": target, "results": results, "manifest": store.load().model_dump()}

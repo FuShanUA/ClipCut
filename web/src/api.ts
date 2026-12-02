@@ -3,6 +3,7 @@ import type {
   BlurRegion,
   ClipBlurOverride,
   ClipCropOverride,
+  ClipItem,
   ContentFilterConfig,
   CropConfig,
   DetectBlurTargetsResponse,
@@ -14,6 +15,8 @@ import type {
   Receipt,
   RenderedAssetsInfo,
   ScanResult,
+  SpliceConfig,
+  SpliceSegment,
   SubtitleRepairItem,
   SubtitleRepairResponse,
   TrackBlurResponse,
@@ -122,11 +125,32 @@ export const api = {
       end_utt?: number;
       crop_override?: ClipCropOverride | null;
       blur_override?: ClipBlurOverride | null;
+      splice_edit?: SpliceConfig | null;
+      clear_splice?: boolean;
     }
   ) =>
     req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/clips/${clipId}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+
+  patchSplice: (projectId: string, patch: Partial<SpliceConfig>) =>
+    req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/splice`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  createClipFromSplice: (
+    projectId: string,
+    payload: {
+      title?: string;
+      segments: SpliceSegment[];
+      source_clip_id?: string | null;
+    }
+  ) =>
+    req<{ clip: ClipItem; manifest: ProjectManifest }>(`/api/projects/${projectId}/clips/from-splice`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   patchCrop: (projectId: string, patch: Partial<CropConfig>) =>
@@ -294,6 +318,26 @@ export const api = {
     req<{ refreshed: string; manifest: ProjectManifest }>(`/api/projects/${projectId}/covers/refresh`, {
       method: "POST",
       body: JSON.stringify({ target }),
+    }),
+
+  reuploadCovers: (
+    projectId: string,
+    payload: { target: string; platforms?: string[]; cover_title?: string }
+  ) =>
+    req<{
+      ok: boolean;
+      target: string;
+      results: Array<{
+        platform: string;
+        label: string;
+        ok: boolean;
+        skipped?: boolean;
+        message: string;
+      }>;
+      manifest: ProjectManifest;
+    }>(`/api/projects/${projectId}/publish/reupload-covers`, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   getPublishStatus: () =>

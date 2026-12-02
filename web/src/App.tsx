@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import { api } from "./api";
+import SpliceTimelineEditor from "./components/SpliceTimelineEditor";
 import VideoCropOverlay, {
   BLUR_EFFECT_OPTIONS,
   BLUR_SHAPE_OPTIONS,
@@ -38,12 +39,14 @@ import type {
   PoliticalProfile,
   ProjectManifest,
   ProjectSummary,
+  PublishDraft,
   PublishJobInfo,
   PublishRecord,
   Receipt,
   RemixItem,
   RenderedAssetsInfo,
   ScanResult,
+  SpliceSegment,
   VideoFileCandidate,
 } from "./types";
 
@@ -122,6 +125,31 @@ interface ComplianceSummary {
 
 function isVisualOcrSeg(seg: CutSegment): boolean {
   return seg.detector === "visual_ocr" || Boolean(seg.visual_boxes && seg.visual_boxes.length > 0);
+}
+
+function resolveCutSegmentQuote(
+  seg: CutSegment,
+  utterances: ProjectManifest["utterances"]
+): string {
+  if (isVisualOcrSeg(seg)) return (seg.quote || "").trim();
+  if (utterances && utterances.length > 0) {
+    let matched: ProjectManifest["utterances"] = [];
+    if (typeof seg.start_utt === "number" && typeof seg.end_utt === "number") {
+      const lo = Math.max(0, seg.start_utt);
+      const hi = Math.min(utterances.length - 1, seg.end_utt);
+      if (lo <= hi) {
+        matched = utterances.slice(lo, hi + 1);
+      }
+    } else {
+      matched = utterances.filter((u) => u.end_s > seg.start_s && u.start_s < seg.end_s);
+    }
+    const text = matched
+      .map((u) => (u.zh || u.en || "").trim())
+      .filter(Boolean)
+      .join(" ");
+    if (text) return text;
+  }
+  return (seg.quote || "").trim();
 }
 
 function resolveSegActionFrontend(
@@ -754,7 +782,12 @@ function hasCompilationCardFor(m: ProjectManifest | null): boolean {
 
 function hasCleanCutCardFor(m: ProjectManifest | null): boolean {
   return Boolean(
-    m && ((m.cut_segments || []).length > 0 || Boolean(m.clean_cut?.output_file) || Boolean(m.crop?.enabled))
+    m &&
+      ((m.cut_segments || []).length > 0 ||
+        Boolean(m.clean_cut?.output_file) ||
+        Boolean(m.crop?.enabled) ||
+        Boolean(m.blur_mask?.enabled && m.blur_mask.regions?.some((r) => r.enabled)) ||
+        Boolean(m.splice_edit?.enabled && m.splice_edit.segments?.some((s) => s.enabled)))
   );
 }
 
@@ -845,6 +878,15 @@ export default function App() {
   const [detectingTargets, setDetectingTargets] = useState(false);
   const [blurPickedIds, setBlurPickedIds] = useState<Record<string, boolean>>({});
 
+  // Interactive direct splice-editing state (project / clip)
+  const [spliceEditing, setSpliceEditing] = useState(false);
+  const [spliceScope, setSpliceScope] = useState<"project" | "clip">("project");
+  const [spliceDraftSegments, setSpliceDraftSegments] = useState<SpliceSegment[]>([]);
+  const [spliceDraftDirty, setSpliceDraftDirty] = useState(false);
+  const [spliceSaving, setSpliceSaving] = useState(false);
+  const [previewSpliceOrder, setPreviewSpliceOrder] = useState(true);
+  const activeSpliceSegIdxRef = useRef<number>(0);
+
   // Right pane logs state (loaded only when opened / job running)
   const [rightTab, setRightTab] = useState<"receipts" | "topics" | "logs">("receipts");
   const [stageFilter, setStageFilter] = useState<string>("");
@@ -901,6 +943,8 @@ export default function App() {
   const [coverTitleDraft, setCoverTitleDraft] = useState("");
   const [remixPromptDraft, setRemixPromptDraft] = useState("");
   const [coverRefreshing, setCoverRefreshing] = useState(false);
+  const [coverReuploading, setCoverReuploading] = useState(false);
+  const [coverReuploadMsg, setCoverReuploadMsg] = useState<string | null>(null);
   const [coverNonce, setCoverNonce] = useState(0);
   const [compTitleSuggesting, setCompTitleSuggesting] = useState(false);
   const [cleanCutTitleSuggesting, setCleanCutTitleSuggesting] = useState(false);
@@ -922,6 +966,8 @@ export default function App() {
   const [pubTags, setPubTags] = useState("");
   const [pubPublic, setPubPublic] = useState(false);
   const [pubCollection, setPubCollection] = useState("");
+  const [pubCollectionNewMode, setPubCollectionNewMode] = useState(false);
+  const pubFormDraftsRef = useRef<Record<string, PublishDraft>>({});
   const [wxCollections, setWxCollections] = useState<string[]>([]);
   const [wxCollectionsUpdatedAt, setWxCollectionsUpdatedAt] = useState<string | null>(null);
   const [wxCollectionsLoading, setWxCollectionsLoading] = useState(false);
@@ -937,6 +983,7 @@ export default function App() {
     xiaohongshu: false,
   });
   const [batchCollection, setBatchCollection] = useState("");
+  const [batchCollectionNewMode, setBatchCollectionNewMode] = useState(false);
   const [batchPublic, setBatchPublic] = useState(false);
   const [batchSkipPublished, setBatchSkipPublished] = useState(true);
   const [batchClipPick, setBatchClipPick] = useState<Record<string, boolean>>({});
@@ -1073,6 +1120,9 @@ export default function App() {
     manifest?.cut_segments?.length,
     manifest?.clean_cut?.output_file,
     manifest?.crop?.enabled,
+    manifest?.blur_mask?.enabled,
+    manifest?.splice_edit?.enabled,
+    manifest?.clean_cut?.enabled,
     selectedId,
   ]);
 
@@ -1089,7 +1139,31 @@ export default function App() {
     return manifest.clips.find((c) => c.clip_id === selectedId) || null;
   }, [manifest, selectedId]);
 
+  const currentUploadedPlatforms = useMemo(() => {
+    if (!manifest || !selectedId) return [];
+    let recs = manifest.remix.publish_records || [];
+    if (selectedId === "COMPILATION") {
+      recs = manifest.compilation?.publish_records || [];
+    } else if (selectedId === "CLEAN_CUT") {
+      recs = manifest.clean_cut?.publish_records || [];
+    } else if (activeClip) {
+      recs = activeClip.publish_records || [];
+    } else if (selectedId !== "REMIX") {
+      recs = [];
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const r of recs) {
+      if ((r.status === "draft" || r.status === "published") && !seen.has(r.platform)) {
+        seen.add(r.platform);
+        out.push(r.platform);
+      }
+    }
+    return out;
+  }, [manifest, selectedId, activeClip]);
+
   useEffect(() => {
+    setCoverReuploadMsg(null);
     if (selectedId === "REMIX" && manifest) {
       setTitleDraft(manifest.remix.title || "");
       setCoverTitleDraft(manifest.remix.cover_title || "");
@@ -1138,6 +1212,9 @@ export default function App() {
     setCandidateTargets([]);
     setBlurTrackMsg(null);
     setBlurPickedIds({});
+    setSpliceEditing(false);
+    setSpliceDraftDirty(false);
+    activeSpliceSegIdxRef.current = 0;
   }, [manifest?.project_id, selectedId]);
 
   useEffect(() => {
@@ -1267,6 +1344,7 @@ export default function App() {
 
   function openVisualEditor(initialTool: "crop" | "blur", scopeOverride?: "project" | "clip") {
     if (!manifest) return;
+    setSpliceEditing(false);
     setPlayMode("source");
     setDrawTool(initialTool);
     if (initialTool === "crop") {
@@ -1791,20 +1869,357 @@ export default function App() {
     }
   }
 
+  function getSourceDurationForManifest(m: ProjectManifest): number {
+    const dur = Number(m.source.duration_s || 0);
+    if (dur > 0) return dur;
+    if (m.utterances.length > 0) return Number(m.utterances[m.utterances.length - 1].end_s || 0);
+    return 0;
+  }
+
+  function buildInitialSpliceSegments(
+    m: ProjectManifest,
+    scope: "project" | "clip",
+    clip: ClipItem | null
+  ): SpliceSegment[] {
+    if (scope === "clip" && clip) {
+      if (clip.splice_edit?.enabled && clip.splice_edit.segments.length > 0) {
+        return clip.splice_edit.segments.map((s) => ({ ...s }));
+      }
+      return [
+        {
+          seg_id: "s_01",
+          start_s: Math.max(0, clip.start_s),
+          end_s: Math.max(clip.start_s + 0.4, clip.end_s),
+          enabled: true,
+        },
+      ];
+    }
+    if (m.splice_edit?.enabled && m.splice_edit.segments.length > 0) {
+      return m.splice_edit.segments.map((s) => ({ ...s }));
+    }
+    const dur = Math.max(1, getSourceDurationForManifest(m));
+    return [
+      {
+        seg_id: "s_01",
+        start_s: 0,
+        end_s: dur,
+        enabled: true,
+      },
+    ];
+  }
+
+  const activeSpliceEnabledSegs: SpliceSegment[] = useMemo(() => {
+    if (!manifest) return [];
+    if (spliceEditing) {
+      return spliceDraftSegments.filter((s) => s.enabled && s.end_s > s.start_s);
+    }
+    if (activeClip) {
+      if (activeClip.splice_edit?.enabled) {
+        return activeClip.splice_edit.segments.filter((s) => s.enabled && s.end_s > s.start_s);
+      }
+      return [];
+    }
+    if (selectedId === "CLEAN_CUT" && manifest.splice_edit?.enabled) {
+      return manifest.splice_edit.segments.filter((s) => s.enabled && s.end_s > s.start_s);
+    }
+    return [];
+  }, [manifest, spliceEditing, spliceDraftSegments, activeClip, selectedId]);
+
+  const hasSavedSpliceForScope = useMemo(() => {
+    if (!manifest) return false;
+    if (spliceScope === "clip" && activeClip) {
+      return Boolean(activeClip.splice_edit?.enabled && activeClip.splice_edit.segments.length > 0);
+    }
+    return Boolean(manifest.splice_edit?.enabled && manifest.splice_edit.segments.length > 0);
+  }, [manifest, spliceScope, activeClip]);
+
+  function openSpliceEditor(scopeOverride?: "project" | "clip") {
+    if (!manifest) return;
+    setVisualEditing(false);
+    setEditPreviewCropped(false);
+    setPlayMode("source");
+    if (spliceEditing && !scopeOverride) {
+      setSpliceEditing(false);
+      return;
+    }
+    const targetScope: "project" | "clip" = scopeOverride || (activeClip ? "clip" : "project");
+    const initSegs = buildInitialSpliceSegments(manifest, targetScope, activeClip);
+    setSpliceScope(targetScope);
+    setSpliceDraftSegments(initSegs);
+    setSpliceDraftDirty(false);
+    setSpliceEditing(true);
+    activeSpliceSegIdxRef.current = 0;
+    if (videoRef.current) {
+      const first = initSegs.find((s) => s.enabled);
+      if (first && (videoRef.current.currentTime < first.start_s || videoRef.current.currentTime > first.end_s)) {
+        videoRef.current.currentTime = first.start_s;
+      }
+    }
+  }
+
+  function handleSpliceScopeChange(nextScope: "project" | "clip") {
+    if (!manifest || nextScope === spliceScope) return;
+    const initSegs = buildInitialSpliceSegments(manifest, nextScope, activeClip);
+    setSpliceScope(nextScope);
+    setSpliceDraftSegments(initSegs);
+    setSpliceDraftDirty(false);
+    activeSpliceSegIdxRef.current = 0;
+    const first = initSegs.find((s) => s.enabled);
+    if (first && videoRef.current) {
+      videoRef.current.currentTime = first.start_s;
+    }
+  }
+
+  function handleSpliceDraftChange(nextSegs: SpliceSegment[]) {
+    setSpliceDraftSegments(nextSegs);
+    setSpliceDraftDirty(true);
+  }
+
+  function handleResetSpliceDraft() {
+    if (!manifest) return;
+    if (spliceScope === "clip" && activeClip) {
+      setSpliceDraftSegments([
+        {
+          seg_id: "s_01",
+          start_s: Math.max(0, activeClip.start_s),
+          end_s: Math.max(activeClip.start_s + 0.4, activeClip.end_s),
+          enabled: true,
+        },
+      ]);
+    } else {
+      const dur = Math.max(1, getSourceDurationForManifest(manifest));
+      setSpliceDraftSegments([{ seg_id: "s_01", start_s: 0, end_s: dur, enabled: true }]);
+    }
+    setSpliceDraftDirty(true);
+    activeSpliceSegIdxRef.current = 0;
+  }
+
+  async function handleSaveSplice(renderAfter = false) {
+    if (!manifest) return;
+    const enabledCount = spliceDraftSegments.filter((s) => s.enabled && s.end_s > s.start_s).length;
+    if (enabledCount === 0) {
+      setErrorMsg("至少保留 1 个有效剪接片段");
+      return;
+    }
+    setSpliceSaving(true);
+    setErrorMsg(null);
+    try {
+      let updatedManifest: ProjectManifest;
+      if (spliceScope === "clip" && activeClip) {
+        const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
+          splice_edit: { enabled: true, segments: spliceDraftSegments },
+        });
+        updatedManifest = res.manifest;
+      } else {
+        const res = await api.patchSplice(manifest.project_id, {
+          enabled: true,
+          segments: spliceDraftSegments,
+        });
+        updatedManifest = res.manifest;
+        if (updatedManifest.clips.length === 0 && updatedManifest.splice_edit?.enabled) {
+          setSelectedId("CLEAN_CUT");
+        }
+      }
+      setManifest(updatedManifest);
+      setSpliceDraftDirty(false);
+      setSpliceEditing(false);
+      if (renderAfter) {
+        if (spliceScope === "clip" && activeClip) {
+          await handleRenderSingleClip(activeClip.clip_id);
+        } else {
+          await handleRenderCleanCut(true);
+        }
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setSpliceSaving(false);
+    }
+  }
+
+  async function handleClearSavedSplice() {
+    if (!manifest) return;
+    setSpliceSaving(true);
+    setErrorMsg(null);
+    try {
+      if (spliceScope === "clip" && activeClip) {
+        const res = await api.patchClip(manifest.project_id, activeClip.clip_id, {
+          clear_splice: true,
+        });
+        setManifest(res.manifest);
+        setSpliceDraftSegments([
+          {
+            seg_id: "s_01",
+            start_s: Math.max(0, activeClip.start_s),
+            end_s: Math.max(activeClip.start_s + 0.4, activeClip.end_s),
+            enabled: true,
+          },
+        ]);
+      } else {
+        const res = await api.patchSplice(manifest.project_id, {
+          enabled: false,
+          segments: [],
+        });
+        setManifest(res.manifest);
+        const dur = Math.max(1, getSourceDurationForManifest(res.manifest));
+        setSpliceDraftSegments([{ seg_id: "s_01", start_s: 0, end_s: dur, enabled: true }]);
+      }
+      setSpliceDraftDirty(false);
+      activeSpliceSegIdxRef.current = 0;
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setSpliceSaving(false);
+    }
+  }
+
+  async function handleSaveAsNewClipFromSplice(title: string) {
+    if (!manifest) return;
+    const enabledCount = spliceDraftSegments.filter((s) => s.enabled && s.end_s > s.start_s).length;
+    if (enabledCount === 0) {
+      setErrorMsg("至少保留 1 个有效剪接片段");
+      return;
+    }
+    setSpliceSaving(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.createClipFromSplice(manifest.project_id, {
+        title: title.trim(),
+        segments: spliceDraftSegments,
+        source_clip_id: spliceScope === "clip" && activeClip ? activeClip.clip_id : null,
+      });
+      setManifest(res.manifest);
+      setSpliceDraftDirty(false);
+      setSpliceEditing(false);
+      setSelectedId(res.clip.clip_id);
+      setPlayMode("source");
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setSpliceSaving(false);
+    }
+  }
+
+  function handlePlaySpliceFromStart() {
+    const first = activeSpliceEnabledSegs[0];
+    const v = videoRef.current;
+    if (!first || !v) return;
+    setPreviewSpliceOrder(true);
+    activeSpliceSegIdxRef.current = 0;
+    v.currentTime = first.start_s;
+    v.play().catch(() => {});
+  }
+
+  function syncSplicePlayback(v: HTMLVideoElement) {
+    if (
+      playMode !== "source" ||
+      !previewSpliceOrder ||
+      activeSpliceEnabledSegs.length === 0 ||
+      v.seeking
+    ) {
+      return false;
+    }
+    const segs = activeSpliceEnabledSegs;
+    let idx = activeSpliceSegIdxRef.current;
+    if (idx < 0 || idx >= segs.length) {
+      idx = 0;
+      activeSpliceSegIdxRef.current = 0;
+    }
+    let curSeg = segs[idx];
+    const t = v.currentTime;
+
+    if (t < curSeg.start_s - 0.15 || t > curSeg.end_s + 0.35) {
+      const hitIdx = segs.findIndex((s) => t >= s.start_s - 0.08 && t < s.end_s - 0.04);
+      if (hitIdx >= 0) {
+        activeSpliceSegIdxRef.current = hitIdx;
+        curSeg = segs[hitIdx];
+      } else if (!v.paused) {
+        const nextAfter = segs.findIndex((s) => s.start_s > t);
+        if (nextAfter >= 0) {
+          activeSpliceSegIdxRef.current = nextAfter;
+          v.currentTime = segs[nextAfter].start_s;
+          return true;
+        }
+        if (loopClip) {
+          activeSpliceSegIdxRef.current = 0;
+          v.currentTime = segs[0].start_s;
+          return true;
+        }
+        v.pause();
+        return true;
+      } else {
+        return false;
+      }
+    }
+
+    if (!v.paused && t >= curSeg.end_s - 0.04) {
+      if (idx + 1 < segs.length) {
+        activeSpliceSegIdxRef.current = idx + 1;
+        v.currentTime = segs[idx + 1].start_s;
+        return true;
+      }
+      if (loopClip) {
+        activeSpliceSegIdxRef.current = 0;
+        v.currentTime = segs[0].start_s;
+        return true;
+      }
+      v.pause();
+      v.currentTime = curSeg.end_s;
+      return true;
+    }
+    return false;
+  }
+
+  useEffect(() => {
+    if (playMode !== "source" || !previewSpliceOrder || activeSpliceEnabledSegs.length === 0) {
+      return;
+    }
+    let rafId = 0;
+    const tick = () => {
+      const v = videoRef.current;
+      if (v && !v.paused) {
+        setCurrentTime(v.currentTime);
+        syncSplicePlayback(v);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [playMode, previewSpliceOrder, activeSpliceEnabledSegs, loopClip]);
+
   function handleTimeUpdate() {
     const v = videoRef.current;
     if (!v) return;
     setCurrentTime(v.currentTime);
-    if (playMode === "source" && loopClip && activeClip && v.currentTime >= activeClip.end_s) {
+    if (syncSplicePlayback(v)) return;
+    if (
+      playMode === "source" &&
+      loopClip &&
+      activeClip &&
+      activeSpliceEnabledSegs.length === 0 &&
+      v.currentTime >= activeClip.end_s
+    ) {
       v.currentTime = activeClip.start_s;
     }
   }
 
-  function seekTo(sec: number) {
+  function seekTo(sec: number, autoPlay = true) {
     const v = videoRef.current;
     if (!v) return;
-    v.currentTime = Math.max(0, sec);
-    v.play().catch(() => {});
+    const targetT = Math.max(0, sec);
+    if (activeSpliceEnabledSegs.length > 0) {
+      const hitIdx = activeSpliceEnabledSegs.findIndex(
+        (s) => targetT >= s.start_s - 0.05 && targetT <= s.end_s + 0.05
+      );
+      if (hitIdx >= 0) {
+        activeSpliceSegIdxRef.current = hitIdx;
+      }
+    }
+    v.currentTime = targetT;
+    setCurrentTime(targetT);
+    if (autoPlay) {
+      v.play().catch(() => {});
+    }
   }
 
   function clampLeftWidth(w: number): number {
@@ -2360,6 +2775,38 @@ export default function App() {
     }
   }
 
+  async function handleReuploadCovers() {
+    if (!manifest || !selectedId || currentUploadedPlatforms.length === 0) return;
+    let target = "";
+    if (selectedId === "REMIX") target = "remix";
+    else if (selectedId === "COMPILATION") target = "compilation";
+    else if (selectedId === "CLEAN_CUT") target = "clean_cut";
+    else if (activeClip) target = activeClip.clip_id;
+    if (!target) return;
+
+    setErrorMsg(null);
+    setCoverReuploadMsg(null);
+    setCoverReuploading(true);
+    try {
+      const nextText = coverTitleDraft.trim();
+      const res = await api.reuploadCovers(manifest.project_id, {
+        target,
+        cover_title: nextText || undefined,
+      });
+      setManifest(res.manifest);
+      setCoverNonce((n) => n + 1);
+      const summary = (res.results || []).map((r) => r.message).filter(Boolean).join("；");
+      setCoverReuploadMsg(summary || "封面重传完成");
+      if (showLogs) {
+        refreshReceipts(manifest.project_id, stageFilter);
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setCoverReuploading(false);
+    }
+  }
+
   function moveRemixItem(idx: number, delta: number) {
     if (!manifest) return;
     const sorted = [...manifest.remix.items].sort((a, b) => a.order - b.order);
@@ -2589,10 +3036,172 @@ export default function App() {
   }
 
   function defaultCollectionName(m: ProjectManifest): string {
-    const raw = (m.metadata.original_theme_zh || m.metadata.original_title || "").trim();
+    const theme = (m.metadata.original_theme_zh || "").trim();
+    const raw =
+      theme ||
+      (m.metadata.metadata_source !== "filename_fallback" ? (m.metadata.original_title || "").trim() : "");
     if (!raw) return "";
     const firstClause = raw.split(/[：:。；;，,]+/)[0].trim() || raw;
     return (firstClause.length > 10 ? firstClause.slice(0, 10) : firstClause).trim();
+  }
+
+  function getPublishTargetKey(selId: string | null): string | null {
+    if (!selId) return null;
+    if (selId === "REMIX") return "remix";
+    if (selId === "COMPILATION") return "compilation";
+    if (selId === "CLEAN_CUT") return "clean_cut";
+    return selId;
+  }
+
+  function readAllLocalPubDrafts(): Record<string, PublishDraft> {
+    if (Object.keys(pubFormDraftsRef.current).length > 0) {
+      return pubFormDraftsRef.current;
+    }
+    try {
+      const raw = window.localStorage.getItem("clipcut:pub_drafts:v1");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          pubFormDraftsRef.current = parsed as Record<string, PublishDraft>;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return pubFormDraftsRef.current;
+  }
+
+  function writeAllLocalPubDrafts(nextMap: Record<string, PublishDraft>) {
+    const entries = Object.entries(nextMap);
+    const trimmed =
+      entries.length > 40
+        ? Object.fromEntries(
+            entries
+              .sort((a, b) => String(b[1]?.updated_at || "").localeCompare(String(a[1]?.updated_at || "")))
+              .slice(0, 40)
+          )
+        : nextMap;
+    pubFormDraftsRef.current = trimmed;
+    try {
+      window.localStorage.setItem("clipcut:pub_drafts:v1", JSON.stringify(trimmed));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  function savePublishFormDraft(projectId: string, targetKey: string, draft: PublishDraft) {
+    const key = `${projectId}:${targetKey}`;
+    const all = readAllLocalPubDrafts();
+    writeAllLocalPubDrafts({
+      ...all,
+      [key]: { ...draft, updated_at: new Date().toISOString() },
+    });
+  }
+
+  function loadPublishFormDraft(projectId: string, targetKey: string): PublishDraft | null {
+    const all = readAllLocalPubDrafts();
+    return all[`${projectId}:${targetKey}`] || null;
+  }
+
+  function clearPublishFormDraft(projectId: string, targetKey: string) {
+    const all = readAllLocalPubDrafts();
+    const key = `${projectId}:${targetKey}`;
+    if (key in all) {
+      const next = { ...all };
+      delete next[key];
+      writeAllLocalPubDrafts(next);
+    }
+  }
+
+  function getManifestPublishDraft(m: ProjectManifest, targetKey: string): PublishDraft | null {
+    if (targetKey === "remix") return m.remix.publish_draft || null;
+    if (targetKey === "compilation") return m.compilation?.publish_draft || null;
+    if (targetKey === "clean_cut") return m.clean_cut?.publish_draft || null;
+    return m.clips.find((c) => c.clip_id === targetKey)?.publish_draft || null;
+  }
+
+  function computeDefaultPublishForm(m: ProjectManifest, selId: string): {
+    title: string;
+    cover_title: string;
+    desc: string;
+    tags: string;
+    collection: string;
+    is_public: boolean;
+  } {
+    let title = "";
+    let cover_title = "";
+    let desc = "";
+    let tags = "";
+    if (selId === "REMIX") {
+      const rmx = m.remix;
+      title = (
+        titleDraft.trim() ||
+        rmx.title ||
+        m.metadata.original_theme_zh ||
+        rmx.cover_title ||
+        "高光混剪"
+      ).trim();
+      cover_title = (coverTitleDraft.trim() || rmx.cover_title || title).trim();
+      desc = buildDefaultRemixDesc(m);
+      tags = [...(m.primary_topics || []), "AI", "深度访谈"].slice(0, 6).join(", ");
+    } else if (selId === "COMPILATION") {
+      const cmp = m.compilation;
+      title = (titleDraft.trim() || cmp?.title || "切片精选集").trim();
+      cover_title = (coverTitleDraft.trim() || cmp?.cover_title || title).trim();
+      desc = buildDefaultCompilationDesc(m, compilationClips);
+      tags = [...(m.primary_topics || []), "AI", "深度访谈", "合集"].slice(0, 6).join(", ");
+    } else if (selId === "CLEAN_CUT") {
+      const cc = m.clean_cut;
+      const fallbackT = `${m.metadata.original_theme_zh || m.metadata.original_title || "全片"}（净版）`;
+      title = (titleDraft.trim() || cc?.title || fallbackT).trim();
+      cover_title = (coverTitleDraft.trim() || cc?.cover_title || title).trim();
+      desc = buildDefaultCleanCutDesc(m);
+      tags = [...(m.primary_topics || []), "AI", "深度访谈", "全片"].slice(0, 6).join(", ");
+    } else {
+      const clip = m.clips.find((c) => c.clip_id === selId) || activeClip;
+      title = (titleDraft.trim() || clip?.title || clip?.cover_title || "").trim();
+      cover_title = (coverTitleDraft.trim() || clip?.cover_title || title).trim();
+      desc = (clip?.summary || clip?.reason || title).trim();
+      tags = Array.from(
+        new Set([...(m.primary_topics || []), ...(clip?.matched_hot_topics || []), "AI"])
+      )
+        .slice(0, 6)
+        .join(", ");
+    }
+    return {
+      title,
+      cover_title,
+      desc,
+      tags,
+      collection: defaultCollectionName(m),
+      is_public: false,
+    };
+  }
+
+  function persistCurrentPubForm(patch: {
+    title?: string;
+    cover_title?: string;
+    desc?: string;
+    tags?: string;
+    collection?: string;
+    is_public?: boolean;
+  }) {
+    if (!manifest) return;
+    const tKey = getPublishTargetKey(selectedId);
+    if (!tKey) return;
+    const rawTags = patch.tags !== undefined ? patch.tags : pubTags;
+    const tagsArr = rawTags
+      .split(/[,，、]/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    savePublishFormDraft(manifest.project_id, tKey, {
+      title: patch.title !== undefined ? patch.title : pubTitle,
+      cover_title: patch.cover_title !== undefined ? patch.cover_title : pubCoverTitle,
+      desc: patch.desc !== undefined ? patch.desc : pubDesc,
+      tags: tagsArr,
+      collection: patch.collection !== undefined ? patch.collection : pubCollection,
+      is_public: patch.is_public !== undefined ? patch.is_public : pubPublic,
+    });
   }
 
   const activePublishTarget = useMemo(() => {
@@ -2650,14 +3259,16 @@ export default function App() {
   function renderCollectionField(opts: {
     value: string;
     onChange: (next: string) => void;
+    isNewMode: boolean;
+    onNewModeChange: (next: boolean) => void;
     label: string;
-    placeholder: string;
     helperText: string;
     showCharCount?: boolean;
   }) {
     const trimmed = opts.value.trim();
-    const matchedExisting = wxCollections.includes(trimmed);
-    const selectVal = matchedExisting ? trimmed : "__CUSTOM__";
+    const matchedExisting = Boolean(trimmed) && wxCollections.includes(trimmed);
+    const isNewActive = opts.isNewMode || (Boolean(trimmed) && !matchedExisting);
+    const selectVal = isNewActive ? "__NEW__" : matchedExisting ? trimmed : "__NONE__";
     let syncHint = "";
     if (wxCollectionsLoading) {
       syncHint = "正在读取视频号合集…";
@@ -2669,7 +3280,7 @@ export default function App() {
         : "";
       syncHint = `已同步 ${wxCollections.length} 个视频号合集${timePart}`;
     } else {
-      syncHint = "暂无缓存合集，可点击右侧「刷新合集」从视频号读取，或直接手动输入创建";
+      syncHint = "暂无缓存合集，可点击右侧「刷新合集」从视频号读取，或选择「+ 新建合集」输入";
     }
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -2678,7 +3289,7 @@ export default function App() {
             {opts.label}
           </span>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            {opts.showCharCount && (
+            {opts.showCharCount && isNewActive && (
               <span style={{ fontSize: 11, color: trimmed.length > 10 ? "#fcd34d" : "var(--text-2)" }}>
                 {trimmed.length} 字{trimmed.length > 10 ? "（视频号自动取前10字）" : ""}
               </span>
@@ -2694,39 +3305,50 @@ export default function App() {
             </button>
           </div>
         </div>
-        {wxCollections.length > 0 && (
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <select
-            aria-label="选择视频号已有合集"
+            aria-label="选择视频号合集"
+            style={{ flex: "0 0 auto", minWidth: 180 }}
             value={selectVal}
             onChange={(e) => {
               const v = e.target.value;
-              if (v === "__CLEAR__") {
+              if (v === "__NONE__") {
+                opts.onNewModeChange(false);
                 opts.onChange("");
-              } else if (v !== "__CUSTOM__") {
+              } else if (v === "__NEW__") {
+                opts.onNewModeChange(true);
+                if (!trimmed || matchedExisting) {
+                  opts.onChange("");
+                }
+              } else {
+                opts.onNewModeChange(false);
                 opts.onChange(v);
               }
             }}
           >
-            <option value="__CUSTOM__">
-              {trimmed && !matchedExisting
-                ? `自定义 / 新建: ${trimmed}`
-                : `-- 选择视频号已有合集 (${wxCollections.length}) --`}
-            </option>
+            <option value="__NONE__">不加入合集（留空）</option>
             {wxCollections.map((name) => (
               <option key={name} value={name}>
                 {name}
               </option>
             ))}
-            <option value="__CLEAR__">（不加入合集 / 留空）</option>
+            <option value="__NEW__">+ 新建合集</option>
           </select>
-        )}
-        <input
-          type="text"
-          maxLength={30}
-          placeholder={opts.placeholder}
-          value={opts.value}
-          onChange={(e) => opts.onChange(e.target.value)}
-        />
+          <input
+            type="text"
+            maxLength={30}
+            disabled={!isNewActive}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              opacity: isNewActive ? 1 : 0.55,
+              cursor: isNewActive ? "text" : "not-allowed",
+            }}
+            placeholder={isNewActive ? "输入新合集名称（视频号限10字）" : "选择「+ 新建合集」后可输入"}
+            value={isNewActive ? opts.value : ""}
+            onChange={(e) => opts.onChange(e.target.value)}
+          />
+        </div>
         <span style={{ fontSize: 11, color: wxCollectionsError ? "#fca5a5" : "var(--text-2)" }}>
           {syncHint}
         </span>
@@ -2804,6 +3426,8 @@ export default function App() {
 
   function openPublishModal(preselectPlatform?: string) {
     if (!manifest || !selectedId) return;
+    const targetKey = getPublishTargetKey(selectedId);
+    if (!targetKey) return;
     setErrorMsg(null);
     if (!pubLoginWatchPlat) setPubLoginNotice(null);
     handleRefreshPublishStatus();
@@ -2815,53 +3439,41 @@ export default function App() {
       });
     }
 
-    if (selectedId === "REMIX") {
-      const rmx = manifest.remix;
-      const baseTitle = (
-        titleDraft.trim() ||
-        rmx.title ||
-        manifest.metadata.original_theme_zh ||
-        rmx.cover_title ||
-        "高光混剪"
-      ).trim();
-      const baseCover = (coverTitleDraft.trim() || rmx.cover_title || baseTitle).trim();
-      setPubTitle(baseTitle);
-      setPubCoverTitle(baseCover);
-      setPubDesc(buildDefaultRemixDesc(manifest));
-      setPubTags([...(manifest.primary_topics || []), "AI", "深度访谈"].slice(0, 6).join(", "));
-    } else if (selectedId === "COMPILATION") {
-      const cmp = manifest.compilation;
-      const baseTitle = (titleDraft.trim() || cmp?.title || "切片精选集").trim();
-      const baseCover = (coverTitleDraft.trim() || cmp?.cover_title || baseTitle).trim();
-      setPubTitle(baseTitle);
-      setPubCoverTitle(baseCover);
-      setPubDesc(buildDefaultCompilationDesc(manifest, compilationClips));
-      setPubTags([...(manifest.primary_topics || []), "AI", "深度访谈", "合集"].slice(0, 6).join(", "));
-    } else if (selectedId === "CLEAN_CUT") {
-      const cc = manifest.clean_cut;
-      const fallbackT = `${manifest.metadata.original_theme_zh || manifest.metadata.original_title || "全片"}（净版）`;
-      const baseTitle = (titleDraft.trim() || cc?.title || fallbackT).trim();
-      const baseCover = (coverTitleDraft.trim() || cc?.cover_title || baseTitle).trim();
-      setPubTitle(baseTitle);
-      setPubCoverTitle(baseCover);
-      setPubDesc(buildDefaultCleanCutDesc(manifest));
-      setPubTags([...(manifest.primary_topics || []), "AI", "深度访谈", "全片"].slice(0, 6).join(", "));
-    } else if (activeClip) {
-      const baseTitle = (titleDraft.trim() || activeClip.title || activeClip.cover_title || "").trim();
-      const baseCover = (coverTitleDraft.trim() || activeClip.cover_title || baseTitle).trim();
-      setPubTitle(baseTitle);
-      setPubCoverTitle(baseCover);
-      setPubDesc((activeClip.summary || activeClip.reason || baseTitle).trim());
-      setPubTags(
-        Array.from(new Set([...(manifest.primary_topics || []), ...activeClip.matched_hot_topics, "AI"]))
-          .slice(0, 6)
-          .join(", ")
-      );
-    }
-    setPubCollection(defaultCollectionName(manifest));
-    setPubPublic(false);
+    const defaults = computeDefaultPublishForm(manifest, selectedId);
+    const localDraft = loadPublishFormDraft(manifest.project_id, targetKey);
+    const manifestDraft = getManifestPublishDraft(manifest, targetKey);
+    const saved = localDraft || manifestDraft;
+
+    setPubTitle(saved?.title || defaults.title);
+    setPubCoverTitle(saved?.cover_title || defaults.cover_title);
+    setPubDesc(saved && typeof saved.desc === "string" && saved.desc.trim() ? saved.desc : defaults.desc);
+    setPubTags(
+      saved && Array.isArray(saved.tags)
+        ? saved.tags.join(", ")
+        : defaults.tags
+    );
+    setPubCollection(
+      saved && typeof saved.collection === "string" ? saved.collection : defaults.collection
+    );
+    setPubCollectionNewMode(false);
+    setPubPublic(saved ? Boolean(saved.is_public) : defaults.is_public);
     void loadWechatCollections(false, true);
     publishDialogRef.current?.showModal();
+  }
+
+  function handleResetPublishFormToDefault() {
+    if (!manifest || !selectedId) return;
+    const targetKey = getPublishTargetKey(selectedId);
+    if (!targetKey) return;
+    clearPublishFormDraft(manifest.project_id, targetKey);
+    const defaults = computeDefaultPublishForm(manifest, selectedId);
+    setPubTitle(defaults.title);
+    setPubCoverTitle(defaults.cover_title);
+    setPubDesc(defaults.desc);
+    setPubTags(defaults.tags);
+    setPubCollection(defaults.collection);
+    setPubCollectionNewMode(false);
+    setPubPublic(defaults.is_public);
   }
 
   async function handleSuggestPublishDesc() {
@@ -2871,7 +3483,9 @@ export default function App() {
     try {
       const res = await api.suggestPublishDesc(manifest.project_id, activePublishTarget);
       setManifest(res.manifest);
-      setPubDesc(res.desc || "");
+      const nextDesc = res.desc || "";
+      setPubDesc(nextDesc);
+      persistCurrentPubForm({ desc: nextDesc });
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
@@ -2892,6 +3506,7 @@ export default function App() {
       });
     setBatchClipPick(initPick);
     setBatchCollection((prev) => prev || defaultCollectionName(manifest));
+    setBatchCollectionNewMode(false);
     setBatchPublic(false);
     setBatchSkipPublished(true);
     void loadWechatCollections(false, true);
@@ -3044,6 +3659,14 @@ export default function App() {
         .split(/[,，、]/)
         .map((x) => x.trim())
         .filter(Boolean);
+      savePublishFormDraft(manifest.project_id, targetKey, {
+        title: pubTitle.trim(),
+        cover_title: pubCoverTitle.trim(),
+        desc: pubDesc.trim(),
+        tags: tagsList,
+        collection: pubCollection.trim(),
+        is_public: pubPublic,
+      });
       const res = await api.publishTarget(manifest.project_id, {
         target: targetKey,
         platforms: chosen,
@@ -3235,23 +3858,52 @@ export default function App() {
       .map((s) => [Math.max(0, s.start_s), Math.max(0, s.end_s)] as [number, number])
       .filter(([s, e]) => e > s);
     const merged = mergeSpanPairs(spans, 0.15);
-    const cutS = merged.reduce((acc, [s, e]) => acc + (e - s), 0);
-    const totalS = manifest?.source.duration_s || 0;
-    const keptS = Math.max(0, totalS - cutS);
+    const totalS = manifest?.source.duration_s || (manifest?.utterances.length ? manifest.utterances[manifest.utterances.length - 1].end_s : 0) || 0;
+    const projSpliceSegs =
+      manifest?.splice_edit?.enabled && (manifest.splice_edit.segments || []).some((s) => s.enabled)
+        ? manifest.splice_edit.segments.filter((s) => s.enabled && s.end_s > s.start_s)
+        : null;
+    const baseKeptS = projSpliceSegs
+      ? projSpliceSegs.reduce((acc, s) => acc + Math.max(0, s.end_s - s.start_s), 0)
+      : totalS;
+    const cutS = projSpliceSegs
+      ? Math.max(0, totalS - baseKeptS)
+      : merged.reduce((acc, [s, e]) => acc + (e - s), 0);
+    const keptS = projSpliceSegs
+      ? Math.max(0, baseKeptS - merged.reduce((acc, [ms, me]) => {
+          let ov = 0;
+          for (const ps of projSpliceSegs) {
+            const x = Math.min(me, ps.end_s) - Math.max(ms, ps.start_s);
+            if (x > 0) ov += x;
+          }
+          return acc + ov;
+        }, 0))
+      : Math.max(0, totalS - cutS);
     const politicalAction = (cc?.political_action || contentFilterCfg?.default_political_action || "auto") as PoliticalAction;
     const hasGlobalCrop = Boolean(manifest?.crop?.enabled);
+    const hasGlobalBlur = Boolean(manifest?.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled));
+    const hasProjectSplice = Boolean(projSpliceSegs && projSpliceSegs.length > 0);
+    const spliceTag = hasProjectSplice ? ` · 剪接${projSpliceSegs!.length}段` : "";
     const summaryLabel =
       active.length > 0
-        ? `广告${adCount}/${adTotal} · 删敏${delPolCount} · ${preciseMaskActive.length > 0 && normalMaskActive.length === 0 ? "精准" : "遮蔽"}${maskActive.length}`
+        ? `广告${adCount}/${adTotal} · 删敏${delPolCount} · ${preciseMaskActive.length > 0 && normalMaskActive.length === 0 ? "精准" : "遮蔽"}${maskActive.length}${spliceTag}`
         : !isScanned && segs.length === 0
-          ? hasGlobalCrop
-            ? "仅画面裁剪"
-            : "待分析"
-          : polAllTotal > 0
-            ? `广告${adCount}/${adTotal} · 当前标准放行${polAllTotal}段`
+          ? hasProjectSplice
+            ? `直接剪接${projSpliceSegs!.length}段`
             : hasGlobalCrop
-              ? "画面裁剪"
-              : "无广告/敏感";
+              ? "仅画面裁剪"
+              : hasGlobalBlur
+                ? "仅画面遮蔽"
+                : "待分析"
+          : polAllTotal > 0
+            ? `广告${adCount}/${adTotal} · 当前标准放行${polAllTotal}段${spliceTag}`
+            : hasProjectSplice
+              ? `直接剪接${projSpliceSegs!.length}段`
+              : hasGlobalCrop
+                ? "画面裁剪"
+                : hasGlobalBlur
+                  ? "画面遮蔽"
+                  : "无广告/敏感";
     return {
       total: segs.length,
       adTotal,
@@ -3268,7 +3920,9 @@ export default function App() {
       normalMaskCount: normalMaskActive.length,
       preciseCount: preciseMaskActive.length,
       missingPreciseCount,
-      cutS,
+      hasProjectSplice,
+      spliceCount: projSpliceSegs?.length || 0,
+      cutS: Math.max(0, totalS - keptS),
       keptS,
       merged,
       summaryLabel,
@@ -3342,10 +3996,15 @@ export default function App() {
 
   const compilationTotalS = useMemo(() => {
     if (!manifest) return 0;
+    const clipEffectiveDur = (c: ClipItem) =>
+      c.splice_edit?.enabled && c.splice_edit.segments.some((s) => s.enabled)
+        ? c.splice_edit.segments.reduce((a, s) => (s.enabled ? a + Math.max(0, s.end_s - s.start_s) : a), 0)
+        : Math.max(0, c.end_s - c.start_s);
+    const hasAnySpliced = compilationClips.some((c) => c.splice_edit?.enabled);
     const baseSpeechS =
-      cleanCutStats.isScanned
+      cleanCutStats.isScanned && !hasAnySpliced
         ? compilationCompliance.netDurS
-        : compilationClips.reduce((acc, c) => acc + (c.end_s - c.start_s), 0);
+        : compilationClips.reduce((acc, c) => acc + clipEffectiveDur(c), 0);
     const compStyle = navCfg.compilation_style || navCfg.style;
     if (compStyle === "title_card" || compStyle === "both") {
       const cardDur = manifest.compilation?.card_duration_s ?? 1.8;
@@ -3360,6 +4019,8 @@ export default function App() {
 
   const hasSubtitles = Boolean(manifest && manifest.utterances.length > 0);
   const hasGlobalCrop = Boolean(manifest?.crop?.enabled);
+  const hasGlobalBlur = Boolean(manifest?.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled));
+  const hasProjectSplice = cleanCutStats.hasProjectSplice;
   const showRemixCard = hasRemixCardFor(manifest);
   const showCompilationCard = hasCompilationCardFor(manifest);
   const hasActiveRemixTarget = Boolean(
@@ -3367,7 +4028,9 @@ export default function App() {
       (enabledRemixItemCount > 0 || (manifest.remix.items.length === 0 && (manifest.clips.length > 0 || (manifest.remix_only_pool?.length || 0) > 0)))
   );
   const hasActiveCompilationTarget = Boolean(manifest?.compilation?.enabled && compilationClips.length > 0);
-  const hasActiveCleanCutTarget = Boolean(manifest?.clean_cut?.enabled && (cleanCutStats.activeCount > 0 || hasGlobalCrop));
+  const hasActiveCleanCutTarget = Boolean(
+    manifest?.clean_cut?.enabled && (cleanCutStats.activeCount > 0 || hasGlobalCrop || hasGlobalBlur || hasProjectSplice)
+  );
 
   const renderTargetSummary = useMemo(() => {
     if (!manifest) return "0 项";
@@ -3375,9 +4038,17 @@ export default function App() {
     if (enabledClipCount > 0) parts.push(`${enabledClipCount}切片`);
     if (hasActiveRemixTarget) parts.push("AI混剪");
     if (hasActiveCompilationTarget) parts.push("精选集");
-    if (hasActiveCleanCutTarget) parts.push(cleanCutStats.activeCount === 0 && hasGlobalCrop ? "画面裁剪" : "全片净版");
+    if (hasActiveCleanCutTarget) {
+      parts.push(
+        cleanCutStats.activeCount === 0 && hasProjectSplice
+          ? "原片剪接"
+          : cleanCutStats.activeCount === 0 && hasGlobalCrop
+            ? "画面裁剪"
+            : "全片净版"
+      );
+    }
     return parts.join(" + ") || "0 项";
-  }, [manifest, enabledClipCount, hasActiveRemixTarget, hasActiveCompilationTarget, hasActiveCleanCutTarget, cleanCutStats.activeCount, hasGlobalCrop]);
+  }, [manifest, enabledClipCount, hasActiveRemixTarget, hasActiveCompilationTarget, hasActiveCleanCutTarget, cleanCutStats.activeCount, hasGlobalCrop, hasProjectSplice]);
 
   const isRendering = Boolean(jobRunning && (jobStages.includes("render") || manifest?.stages?.render?.status === "running"));
   const isPlanningRunning = Boolean(manifest && jobRunning && !isRendering);
@@ -3701,7 +4372,7 @@ export default function App() {
           {manifest && (
             <div style={{ display: "flex", gap: 10, alignItems: "center", color: "var(--text-2)", flexWrap: "wrap" }}>
               <span
-                style={{ cursor: "pointer", display: "inline-flex", gap: 8, alignItems: "center" }}
+                style={{ cursor: "pointer", display: "inline-flex", gap: "2px 8px", alignItems: "center", flexWrap: "wrap" }}
                 onClick={openMetadataDialog}
                 title="点击编辑原视频元数据（频道 / 嘉宾 / 发布时间）"
               >
@@ -3940,8 +4611,8 @@ export default function App() {
                 );
               })()}
 
-              {/* 3. Clean Cut Card (Ad & Political-Sensitive Removal or Global Crop; Hidden when nothing active) */}
-              {(cleanCutStats.activeCount > 0 || hasGlobalCrop || Boolean(manifest.clean_cut?.output_file)) && (
+              {/* 3. Clean Cut Card (Ad & Political-Sensitive Removal, Global Crop/Blur, or Direct Splice; Hidden when nothing active) */}
+              {(cleanCutStats.activeCount > 0 || hasGlobalCrop || hasGlobalBlur || hasProjectSplice || Boolean(manifest.clean_cut?.output_file)) && (
               <div
                 className={`clip-card ${selectedId === "CLEAN_CUT" ? "active" : ""} ${!manifest.clean_cut?.enabled ? "disabled" : ""}`}
                 onClick={() => {
@@ -3965,13 +4636,19 @@ export default function App() {
                       borderColor: "rgba(239, 68, 68, 0.55)",
                     }}
                   >
-                    {cleanCutStats.activeCount === 0 && hasGlobalCrop ? "画面裁剪" : "全片净版"}
+                    {cleanCutStats.activeCount === 0 && hasProjectSplice
+                      ? "直接剪接"
+                      : cleanCutStats.activeCount === 0 && hasGlobalCrop
+                        ? "画面裁剪"
+                        : "全片净版"}
                   </span>
                   <div className="clip-title" style={{ color: "#fecaca" }}>
                     {manifest.clean_cut?.title ||
-                      (cleanCutStats.activeCount === 0 && hasGlobalCrop
-                        ? `${manifest.metadata.original_theme_zh || manifest.metadata.original_title || "全片"}（裁剪版）`
-                        : `${manifest.metadata.original_theme_zh || manifest.metadata.original_title || "全片"}（净版）`)}
+                      (cleanCutStats.activeCount === 0 && hasProjectSplice
+                        ? `${manifest.metadata.original_theme_zh || manifest.metadata.original_title || "全片"}（剪接版）`
+                        : cleanCutStats.activeCount === 0 && hasGlobalCrop
+                          ? `${manifest.metadata.original_theme_zh || manifest.metadata.original_title || "全片"}（裁剪版）`
+                          : `${manifest.metadata.original_theme_zh || manifest.metadata.original_title || "全片"}（净版）`)}
                   </div>
                 </div>
                 <div className="clip-meta">
@@ -4127,6 +4804,14 @@ export default function App() {
                             不遮蔽
                           </span>
                         )}
+                        {c.splice_edit?.enabled && c.splice_edit.segments.some((s) => s.enabled) && (
+                          <span
+                            className="tag"
+                            style={{ color: "#67e8f9", borderColor: "rgba(34,211,238,0.45)", background: "rgba(34,211,238,0.12)" }}
+                          >
+                            已剪接 · {c.splice_edit.segments.filter((s) => s.enabled).length}段
+                          </span>
+                        )}
                         {renderPubBadges(c.publish_records)}
                       </div>
                     </div>
@@ -4252,6 +4937,19 @@ export default function App() {
                       ? `调整遮蔽 (${liveBlursForPreview.length})`
                       : "模糊遮蔽"}
                   </button>
+                  <button
+                    type="button"
+                    className={`sm ${spliceEditing ? "primary" : ""}`}
+                    disabled={jobRunning}
+                    onClick={() => openSpliceEditor()}
+                    title="在原片或当前切片时间轴上直接删段、切分与拖拽重排拼接"
+                  >
+                    {spliceEditing
+                      ? "剪接片段 (编辑中)"
+                      : (activeClip?.splice_edit?.enabled || (selectedId === "CLEAN_CUT" && manifest.splice_edit?.enabled))
+                      ? "调整剪接"
+                      : "剪接片段"}
+                  </button>
                   {liveCropForPreview && !visualEditing && playMode === "source" && (
                     <>
                       <button
@@ -4270,13 +4968,55 @@ export default function App() {
                     </>
                   )}
                 </div>
-                {activeClip && (
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                    <input type="checkbox" checked={loopClip} onChange={(e) => setLoopClip(e.target.checked)} />
-                    <span>区间循环</span>
-                  </label>
-                )}
+                <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                  {!spliceEditing && activeSpliceEnabledSegs.length > 0 && playMode === "source" && (
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={previewSpliceOrder}
+                        onChange={(e) => setPreviewSpliceOrder(e.target.checked)}
+                      />
+                      <span>按剪接顺序预览</span>
+                    </label>
+                  )}
+                  {activeClip && (
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                      <input type="checkbox" checked={loopClip} onChange={(e) => setLoopClip(e.target.checked)} />
+                      <span>区间循环</span>
+                    </label>
+                  )}
+                </div>
               </div>
+              {spliceEditing && playMode === "source" && (
+                <SpliceTimelineEditor
+                  scope={spliceScope}
+                  canSwitchScope={Boolean(activeClip)}
+                  onScopeChange={handleSpliceScopeChange}
+                  activeClip={activeClip}
+                  durationS={getSourceDurationForManifest(manifest)}
+                  currentTime={currentTime}
+                  utterances={manifest.utterances || []}
+                  cutSegments={manifest.cut_segments || []}
+                  segments={spliceDraftSegments}
+                  dirty={spliceDraftDirty}
+                  hasSavedSplice={hasSavedSpliceForScope}
+                  saving={spliceSaving}
+                  previewSpliceOrder={previewSpliceOrder}
+                  onPreviewSpliceOrderChange={setPreviewSpliceOrder}
+                  onSegmentsChange={handleSpliceDraftChange}
+                  onSeek={seekTo}
+                  onPlayFromStart={handlePlaySpliceFromStart}
+                  onSave={() => void handleSaveSplice(false)}
+                  onSaveAndRender={() => void handleSaveSplice(true)}
+                  onSaveAsNewClip={(t) => void handleSaveAsNewClipFromSplice(t)}
+                  onResetToOriginal={handleResetSpliceDraft}
+                  onClearSaved={() => void handleClearSavedSplice()}
+                  onClose={() => {
+                    setSpliceEditing(false);
+                    setSpliceDraftDirty(false);
+                  }}
+                />
+              )}
               {visualEditing && playMode === "source" && (
                 <div className="visual-edit-panel">
                   <div className="visual-edit-row">
@@ -4715,24 +5455,49 @@ export default function App() {
                         {cleanCutTitleSuggesting ? "生成中..." : "AI重新生成标题"}
                       </button>
                     </div>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56 }}>封面标题</span>
-                      <input
-                        type="text"
-                        style={{ flex: 1 }}
-                        placeholder={`留空则跟随净版标题（${titleDraft || manifest.clean_cut?.title || "全片净版"}）`}
-                        value={coverTitleDraft}
-                        onChange={(e) => setCoverTitleDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
-                      />
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={coverRefreshing || jobRunning}
-                        onClick={handleSaveCoverTitleAndRefresh}
-                      >
-                        {coverRefreshing ? "生成中..." : "更新封面"}
-                      </button>
+                    <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
+                      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                        <input
+                          type="text"
+                          style={{ width: "100%" }}
+                          placeholder={`留空则跟随净版标题（${titleDraft || manifest.clean_cut?.title || "全片净版"}）`}
+                          value={coverTitleDraft}
+                          onChange={(e) => setCoverTitleDraft(e.target.value)}
+                          onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
+                        />
+                        {coverReuploadMsg && (
+                          <span style={{ fontSize: 11, color: "var(--text-2)" }}>{coverReuploadMsg}</span>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={coverRefreshing || coverReuploading || jobRunning}
+                          onClick={handleSaveCoverTitleAndRefresh}
+                        >
+                          {coverRefreshing ? "生成中..." : "更新封面"}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={
+                            coverReuploading ||
+                            coverRefreshing ||
+                            jobRunning ||
+                            currentUploadedPlatforms.length === 0
+                          }
+                          onClick={handleReuploadCovers}
+                          title={
+                            currentUploadedPlatforms.length === 0
+                              ? "仅在视频号 / B站 / 小红书任一平台有上传记录时可用"
+                              : `将最新封面重新上传到已上传平台 (${currentUploadedPlatforms.join(", ")})`
+                          }
+                        >
+                          {coverReuploading ? "重传中..." : "重传封面"}
+                        </button>
+                      </div>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                       <button
@@ -4755,20 +5520,24 @@ export default function App() {
                           jobRunning ||
                           (cleanCutStats.activeCount === 0 &&
                             !manifest.crop?.enabled &&
-                            !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled)))
+                            !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled)) &&
+                            !hasProjectSplice)
                         }
                         onClick={() => handleRenderCleanCut(true)}
                         title={
                           cleanCutStats.activeCount === 0 &&
                           !manifest.crop?.enabled &&
-                          !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled))
-                            ? "当前标准/开关下无生效剪切、脱敏、裁剪或遮蔽项，无需输出全片净版"
-                            : "对勾选的广告/政治敏感片段执行删段或词级遮蔽（及全局裁剪/固定遮蔽），输出全片净版 MP4 与封面"
+                          !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled)) &&
+                          !hasProjectSplice
+                            ? "当前标准/开关下无生效剪切、脱敏、裁剪、遮蔽或直接剪接项，无需输出全片净版"
+                            : "对勾选的广告/政治敏感片段执行删段或词级遮蔽（及全局裁剪/固定遮蔽/直接剪接），输出全片净版 MP4 与封面"
                         }
                       >
-                        {cleanCutStats.activeCount === 0 && hasGlobalCrop
-                          ? (manifest.clean_cut?.output_file ? "重渲裁剪成片" : "渲染裁剪成片")
-                          : (manifest.clean_cut?.output_file ? "重渲全片净版" : "渲染全片净版")}
+                        {cleanCutStats.activeCount === 0 && hasProjectSplice
+                          ? (manifest.clean_cut?.output_file ? "重渲剪接成片" : "渲染剪接成片")
+                          : cleanCutStats.activeCount === 0 && hasGlobalCrop
+                            ? (manifest.clean_cut?.output_file ? "重渲裁剪成片" : "渲染裁剪成片")
+                            : (manifest.clean_cut?.output_file ? "重渲全片净版" : "渲染全片净版")}
                       </button>
                       <button
                         type="button"
@@ -4884,6 +5653,7 @@ export default function App() {
                       const isEffective = seg.enabled && categoryActive && matchesProfile;
                       const segEffAction = resolveSegActionFrontend(seg, manifest.clean_cut, canMask);
                       const isPreciseSeg = segEffAction === "precise_mask";
+                      const segFullQuote = resolveCutSegmentQuote(seg, manifest?.utterances || []);
                       const segActionLabel =
                         segEffAction === "precise_mask"
                           ? "精准遮蔽"
@@ -5051,9 +5821,18 @@ export default function App() {
                             <div style={{ marginTop: 4, color: "var(--text-0)", fontSize: 12 }}>
                               说明：{seg.reason || "命中合规/广告规则"}
                             </div>
-                            {seg.quote && (
-                              <div style={{ marginTop: 3, color: "var(--text-2)", fontSize: 12 }}>
-                                原文：{seg.quote}
+                            {segFullQuote && (
+                              <div
+                                style={{
+                                  marginTop: 3,
+                                  color: "var(--text-2)",
+                                  fontSize: 12,
+                                  lineHeight: 1.5,
+                                  whiteSpace: "pre-wrap",
+                                  wordBreak: "break-word",
+                                }}
+                              >
+                                原文：{segFullQuote}
                               </div>
                             )}
                             {seg.kind === "political_sensitive" && (
@@ -5530,24 +6309,49 @@ export default function App() {
                         }
                       />
                     </div>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56 }}>封面标题</span>
-                      <input
-                        type="text"
-                        style={{ flex: 1 }}
-                        placeholder={`留空则跟随混剪标题（${titleDraft || manifest.remix.title || "高光混剪"}）`}
-                        value={coverTitleDraft}
-                        onChange={(e) => setCoverTitleDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
-                      />
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={coverRefreshing || jobRunning}
-                        onClick={handleSaveCoverTitleAndRefresh}
-                      >
-                        {coverRefreshing ? "生成中..." : "更新封面"}
-                      </button>
+                    <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
+                      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                        <input
+                          type="text"
+                          style={{ width: "100%" }}
+                          placeholder={`留空则跟随混剪标题（${titleDraft || manifest.remix.title || "高光混剪"}）`}
+                          value={coverTitleDraft}
+                          onChange={(e) => setCoverTitleDraft(e.target.value)}
+                          onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
+                        />
+                        {coverReuploadMsg && (
+                          <span style={{ fontSize: 11, color: "var(--text-2)" }}>{coverReuploadMsg}</span>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={coverRefreshing || coverReuploading || jobRunning}
+                          onClick={handleSaveCoverTitleAndRefresh}
+                        >
+                          {coverRefreshing ? "生成中..." : "更新封面"}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={
+                            coverReuploading ||
+                            coverRefreshing ||
+                            jobRunning ||
+                            currentUploadedPlatforms.length === 0
+                          }
+                          onClick={handleReuploadCovers}
+                          title={
+                            currentUploadedPlatforms.length === 0
+                              ? "仅在视频号 / B站 / 小红书任一平台有上传记录时可用"
+                              : `将最新封面重新上传到已上传平台 (${currentUploadedPlatforms.join(", ")})`
+                          }
+                        >
+                          {coverReuploading ? "重传中..." : "重传封面"}
+                        </button>
+                      </div>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                       <button
@@ -5787,24 +6591,50 @@ export default function App() {
                         {compTitleSuggesting ? "提炼中..." : "AI提炼标题"}
                       </button>
                     </div>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56 }}>封面标题</span>
-                      <input
-                        type="text"
-                        style={{ flex: 1 }}
-                        placeholder={`留空则跟随精选集名（${titleDraft || manifest.compilation?.title || "切片精选集"}）`}
-                        value={coverTitleDraft}
-                        onChange={(e) => setCoverTitleDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
-                      />
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={coverRefreshing || jobRunning || compilationClips.length === 0}
-                        onClick={handleSaveCoverTitleAndRefresh}
-                      >
-                        {coverRefreshing ? "生成中..." : "更新封面"}
-                      </button>
+                    <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
+                      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                        <input
+                          type="text"
+                          style={{ width: "100%" }}
+                          placeholder={`留空则跟随精选集名（${titleDraft || manifest.compilation?.title || "切片精选集"}）`}
+                          value={coverTitleDraft}
+                          onChange={(e) => setCoverTitleDraft(e.target.value)}
+                          onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
+                        />
+                        {coverReuploadMsg && (
+                          <span style={{ fontSize: 11, color: "var(--text-2)" }}>{coverReuploadMsg}</span>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={coverRefreshing || coverReuploading || jobRunning || compilationClips.length === 0}
+                          onClick={handleSaveCoverTitleAndRefresh}
+                        >
+                          {coverRefreshing ? "生成中..." : "更新封面"}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={
+                            coverReuploading ||
+                            coverRefreshing ||
+                            jobRunning ||
+                            compilationClips.length === 0 ||
+                            currentUploadedPlatforms.length === 0
+                          }
+                          onClick={handleReuploadCovers}
+                          title={
+                            currentUploadedPlatforms.length === 0
+                              ? "仅在视频号 / B站 / 小红书任一平台有上传记录时可用"
+                              : `将最新封面重新上传到已上传平台 (${currentUploadedPlatforms.join(", ")})`
+                          }
+                        >
+                          {coverReuploading ? "重传中..." : "重传封面"}
+                        </button>
+                      </div>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                       <button
@@ -6110,24 +6940,49 @@ export default function App() {
                         }
                       />
                     </div>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56 }}>封面标题</span>
-                      <input
-                        type="text"
-                        style={{ flex: 1 }}
-                        placeholder={`留空则跟随切片标题（${titleDraft || activeClip.title}）`}
-                        value={coverTitleDraft}
-                        onChange={(e) => setCoverTitleDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
-                      />
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={coverRefreshing || jobRunning}
-                        onClick={handleSaveCoverTitleAndRefresh}
-                      >
-                        {coverRefreshing ? "生成中..." : "更新封面"}
-                      </button>
+                    <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                      <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
+                      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                        <input
+                          type="text"
+                          style={{ width: "100%" }}
+                          placeholder={`留空则跟随切片标题（${titleDraft || activeClip.title}）`}
+                          value={coverTitleDraft}
+                          onChange={(e) => setCoverTitleDraft(e.target.value)}
+                          onKeyDown={(e) => e.key === "Enter" && handleSaveCoverTitleAndRefresh()}
+                        />
+                        {coverReuploadMsg && (
+                          <span style={{ fontSize: 11, color: "var(--text-2)" }}>{coverReuploadMsg}</span>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={coverRefreshing || coverReuploading || jobRunning}
+                          onClick={handleSaveCoverTitleAndRefresh}
+                        >
+                          {coverRefreshing ? "生成中..." : "更新封面"}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={
+                            coverReuploading ||
+                            coverRefreshing ||
+                            jobRunning ||
+                            currentUploadedPlatforms.length === 0
+                          }
+                          onClick={handleReuploadCovers}
+                          title={
+                            currentUploadedPlatforms.length === 0
+                              ? "仅在视频号 / B站 / 小红书任一平台有上传记录时可用"
+                              : `将最新封面重新上传到已上传平台 (${currentUploadedPlatforms.join(", ")})`
+                          }
+                        >
+                          {coverReuploading ? "重传中..." : "重传封面"}
+                        </button>
+                      </div>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                       <button
@@ -7055,7 +7910,7 @@ export default function App() {
         {...({ closedby: "any" } as Record<string, string>)}
       >
         <div className="dialog-head">
-          <h2 id="publish-title">多平台一键分发（复用 AutoSub 登录态与脚本）</h2>
+          <h2 id="publish-title">多平台一键分发</h2>
           <form method="dialog">
             <button type="submit" className="sm">
               关闭
@@ -7157,15 +8012,39 @@ export default function App() {
           </div>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--text-2)" }}>
-              发布标题（视频标题；视频号限30字 · 小红书限20字自动截断）
-            </span>
-            <input type="text" value={pubTitle} onChange={(e) => setPubTitle(e.target.value)} />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                发布标题（视频标题；视频号限16字 · 小红书限20字自动截断）
+              </span>
+              <span
+                style={{
+                  fontSize: 11,
+                  color: pubPlatforms.wechat && pubTitle.trim().length > 16 ? "#fcd34d" : "var(--text-2)",
+                }}
+              >
+                {pubTitle.trim().length} 字
+              </span>
+            </div>
+            <input
+              type="text"
+              value={pubTitle}
+              onChange={(e) => {
+                setPubTitle(e.target.value);
+                persistCurrentPubForm({ title: e.target.value });
+              }}
+            />
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-2)" }}>封面标题（仅渲染在封面图上，可与发布标题不同）</span>
-            <input type="text" value={pubCoverTitle} onChange={(e) => setPubCoverTitle(e.target.value)} />
+            <input
+              type="text"
+              value={pubCoverTitle}
+              onChange={(e) => {
+                setPubCoverTitle(e.target.value);
+                persistCurrentPubForm({ cover_title: e.target.value });
+              }}
+            />
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -7181,28 +8060,62 @@ export default function App() {
                 {pubDescSuggesting ? "提炼中..." : "AI 提炼简介"}
               </button>
             </div>
-            <textarea rows={5} value={pubDesc} onChange={(e) => setPubDesc(e.target.value)} />
+            <textarea
+              rows={5}
+              value={pubDesc}
+              onChange={(e) => {
+                setPubDesc(e.target.value);
+                persistCurrentPubForm({ desc: e.target.value });
+              }}
+            />
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-2)" }}>标签（逗号分隔）</span>
-            <input type="text" value={pubTags} onChange={(e) => setPubTags(e.target.value)} />
+            <input
+              type="text"
+              value={pubTags}
+              onChange={(e) => {
+                setPubTags(e.target.value);
+                persistCurrentPubForm({ tags: e.target.value });
+              }}
+            />
           </label>
 
           {renderCollectionField({
             value: pubCollection,
-            onChange: setPubCollection,
+            onChange: (nextCol) => {
+              setPubCollection(nextCol);
+              persistCurrentPubForm({ collection: nextCol });
+            },
+            isNewMode: pubCollectionNewMode,
+            onNewModeChange: setPubCollectionNewMode,
             label: "合集名称",
-            placeholder: "可选已有合集，或直接输入新合集名（默认取本片核心中文主题题眼）",
             helperText: "视频号自动选择/创建（限10字自动截断）；B站按名匹配已有合集；小红书自动加入/创建。",
           })}
 
           <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-            <input type="checkbox" checked={pubPublic} onChange={(e) => setPubPublic(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={pubPublic}
+              onChange={(e) => {
+                setPubPublic(e.target.checked);
+                persistCurrentPubForm({ is_public: e.target.checked });
+              }}
+            />
             <span>公开发布（不勾选则安全模式：存草稿 / 仅自己可见）</span>
           </label>
         </div>
         <div className="dialog-foot">
+          <button
+            type="button"
+            className="sm"
+            style={{ marginRight: "auto" }}
+            onClick={handleResetPublishFormToDefault}
+            title="清除当前草稿缓存并恢复为此条目的默认标题/简介/合集"
+          >
+            恢复默认
+          </button>
           <form method="dialog">
             <button type="submit">取消</button>
           </form>
@@ -7233,8 +8146,9 @@ export default function App() {
               {renderCollectionField({
                 value: batchCollection,
                 onChange: setBatchCollection,
+                isNewMode: batchCollectionNewMode,
+                onNewModeChange: setBatchCollectionNewMode,
                 label: "合集名称（本次选中切片统一加入此合集）",
-                placeholder: "留空则不指定合集，或从上方列表选择/手动输入",
                 helperText: "视频号/小红书不存在同名合集时将自动新建；B站按名称匹配已有合集。",
                 showCharCount: true,
               })}

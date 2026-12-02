@@ -87,7 +87,7 @@ def _generate_ass(bi_srt: Path, ass_path: Path, width: int, height: int) -> None
 
 def _escape_filter_path(path: Path) -> str:
     value = str(path)
-    value = value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    value = value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "'\\\\\\''")
     return value
 
 

@@ -5,6 +5,7 @@ from .publishers import (
     publish_batch_targets,
     publish_to_platforms,
     reset_publish_records,
+    reupload_covers_to_platforms,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "publish_batch_targets",
     "publish_to_platforms",
     "reset_publish_records",
+    "reupload_covers_to_platforms",
 ]

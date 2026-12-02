@@ -1675,6 +1675,120 @@ def test_wechat_collections_api_cache_refresh_busy_and_expired(tmp_path: Path, m
     assert "失效" in (d_exp["error"] or "")
 
 
+def test_publish_persists_draft_on_failure_and_safe_collection_fallback(tmp_path: Path, monkeypatch):
+    from clipcut.models import CleanCutConfig, MediaSource, ProjectManifest, VideoMetadata
+    from clipcut.publish import publishers as pub_mod
+    from clipcut.receipts import ProjectStore
+
+    out_dir = tmp_path / "clips"
+    out_dir.mkdir(parents=True)
+    cc_mp4 = out_dir / "clean_cut.mp4"
+    cc_mp4.write_bytes(b"clean_cut_mp4")
+
+    wx_script = tmp_path / "wechat_upload.py"
+    wx_script.write_text("# stub", encoding="utf-8")
+    prof_dir = tmp_path / "browser_data"
+    prof_dir.mkdir()
+
+    m = ProjectManifest(
+        project_id="test-pub-draft-01",
+        source=MediaSource(
+            work_dir=str(tmp_path),
+            render_video="fake.mp4",
+            analysis_video="fake.mp4",
+            output_dir=str(out_dir),
+            duration_s=120.0,
+        ),
+        metadata=VideoMetadata(
+            original_title="【夯韓綜】黃仁勳喜歡華莎連新歌都follow｜劉QUIZ",
+            original_theme_zh="",
+            metadata_source="filename_fallback",
+        ),
+        clean_cut=CleanCutConfig(
+            enabled=True,
+            title="黄仁勋真情流露",
+            output_file=str(cc_mp4),
+        ),
+    )
+    store = ProjectStore(tmp_path)
+    store.save(m)
+
+    monkeypatch.setattr(pub_mod, "sync_platform_covers_for_target", lambda **_kw: [])
+    monkeypatch.setattr(
+        pub_mod,
+        "_get_paths",
+        lambda: {
+            "wechat": {
+                "label": "微信视频号",
+                "python": "/usr/bin/python3",
+                "script": wx_script,
+                "profile_dir": prof_dir,
+            }
+        },
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    def _fail_first(cmd, env, timeout_s, on_line):
+        seen_cmds.append(cmd)
+        return 1, [">>> 请先执行一次可见登录命令，扫码后再重试上传"]
+
+    monkeypatch.setattr(pub_mod, "_run_publish_process", _fail_first)
+    pub_mod.publish_to_platforms(
+        store=store,
+        target="clean_cut",
+        platforms=["wechat"],
+        title="用户标题",
+        cover_title="用户封面",
+        desc="用户编辑的简介文案",
+        tags=["黄仁勋", "AI"],
+        is_public=False,
+        collection="英伟达",
+        ui_schema=2,
+    )
+    m_after_fail = store.load()
+    assert m_after_fail.clean_cut.publish_desc == "用户编辑的简介文案"
+    assert m_after_fail.clean_cut.publish_draft is not None
+    assert m_after_fail.clean_cut.publish_draft.desc == "用户编辑的简介文案"
+    assert m_after_fail.clean_cut.publish_draft.collection == "英伟达"
+    assert m_after_fail.clean_cut.publish_draft.tags == ["黄仁勋", "AI"]
+    assert "--collection" in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index("--collection") + 1] == "英伟达"
+
+    # Empty or None collection on filename_fallback subtitle-less video must NOT fall back to raw filename
+    seen_cmds.clear()
+
+    def _ok_upload(cmd, env, timeout_s, on_line):
+        seen_cmds.append(cmd)
+        return 0, [">>> 存草稿完成！"]
+
+    monkeypatch.setattr(pub_mod, "_run_publish_process", _ok_upload)
+    pub_mod.publish_to_platforms(
+        store=store,
+        target="clean_cut",
+        platforms=["wechat"],
+        title="用户标题",
+        desc="留空合集测试",
+        collection="",
+        ui_schema=2,
+    )
+    assert "--collection" not in seen_cmds[0]
+
+    seen_cmds.clear()
+    pub_mod.publish_to_platforms(
+        store=store,
+        target="clean_cut",
+        platforms=["wechat"],
+        title="一二三四五六七八九十甲乙丙丁戊己庚辛壬癸",
+        desc="None合集测试",
+        collection=None,
+        ui_schema=2,
+    )
+    assert "--collection" not in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index(str(cc_mp4)) + 1] == "一二三四五六七八九十甲乙丙丁戊己"
+
+
+
 
 
 

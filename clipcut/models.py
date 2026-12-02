@@ -171,6 +171,16 @@ class PublishRecord(BaseModel):
     solution: str = ""
 
 
+class PublishDraft(BaseModel):
+    title: str = ""
+    cover_title: str = ""
+    desc: str = ""
+    tags: list[str] = Field(default_factory=list)
+    collection: str = ""
+    is_public: bool = False
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
 class SubtitleRepairItem(BaseModel):
     utterance_id: int
     zh: str | None = None
@@ -250,6 +260,19 @@ class ClipBlurOverride(BaseModel):
     regions: list[BlurRegion] = Field(default_factory=list)
 
 
+class SpliceSegment(BaseModel):
+    seg_id: str = ""
+    start_s: float
+    end_s: float
+    enabled: bool = True
+    label: str = ""
+
+
+class SpliceConfig(BaseModel):
+    enabled: bool = False
+    segments: list[SpliceSegment] = Field(default_factory=list)
+
+
 class ClipItem(BaseModel):
     clip_id: str
     index: int
@@ -283,7 +306,9 @@ class ClipItem(BaseModel):
     rendered_filter_tag: str = ""
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
+    splice_edit: SpliceConfig | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
+    publish_draft: PublishDraft | None = None
 
 
 class RemixItem(BaseModel):
@@ -335,6 +360,7 @@ class RemixConfig(BaseModel):
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
+    publish_draft: PublishDraft | None = None
 
 
 class CompilationConfig(BaseModel):
@@ -354,6 +380,7 @@ class CompilationConfig(BaseModel):
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
+    publish_draft: PublishDraft | None = None
 
 
 class VisualMaskBox(BaseModel):
@@ -409,6 +436,7 @@ class CleanCutConfig(BaseModel):
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
+    publish_draft: PublishDraft | None = None
 
 
 class StageStatus(BaseModel):
@@ -451,6 +479,7 @@ class ProjectManifest(BaseModel):
     clean_cut: CleanCutConfig = Field(default_factory=CleanCutConfig)
     crop: CropConfig = Field(default_factory=CropConfig)
     blur_mask: BlurMaskConfig = Field(default_factory=BlurMaskConfig)
+    splice_edit: SpliceConfig = Field(default_factory=SpliceConfig)
 
 
 class Receipt(BaseModel):

@@ -19,6 +19,12 @@ from ..crop import crop_hash_payload, resolve_effective_crop
 from ..llm import ClipCutLLM, DEFAULT_TEXT_FALLBACK_MODELS, parse_provider_model
 from ..models import CutSegment, ProjectManifest, Utterance, VisualMaskBox, utc_now_iso
 from ..receipts import ProjectStore
+from ..splice import (
+    has_active_project_splice,
+    resolve_clip_splice_spans,
+    resolve_project_splice_spans,
+    splice_hash_payload,
+)
 from .visual_ocr import detect_visual_ocr_redline_segments, match_hard_redline_text
 
 
@@ -77,17 +83,55 @@ _DEFAULT_ZH_TO_EN_TERMS: dict[str, list[str]] = {
     "洗脑": ["brainwash", "brainwashed"],
 }
 
-PRECISE_MASK_RULES_PROMPT = """【精准遮蔽/消音关键词（`precise_terms_zh` / `precise_terms_en`）提取铁律】：
-目标：只给**真正构成政治红线、不规范主权称谓或明确贬损定性的极少数关键词**打码与消音，**最大限度保留前后正常对话与上下文语流，禁止将整句或中性国家名词（如“俄罗斯/乌克兰/美国/伊朗”）打包列入精准词表**。
-每段 `political_sensitive`（无论 `recommended_action` 是 `"delete"` 还是 `"mask"`）都**必须**尽量精确提取以下 3 类词；若某句确实只是一般背景叙述、不包含下列 3 类词，则该段精准词表返回 `[]`（表示精准模式下不触发整段消音）：
-1. **不妥当的政治体或政治人物称谓**：我国国家领导人、政治人物及敏感党政/政权称谓（如 `习主席` / `习近平` / `Xi Jinping`、`政权` / `regime`、`独裁者` / `dictator`、`特朗普` / `Trump` 等若触发人物政治审查）。
-2. **按网信办、外交部与平台规范对中港台地区、国家形象及法定表述的不规范称谓/用语**：如将台湾/香港与中国并列或称“台湾总统 / 中华民国 / 台湾国 / 两个中国 / 一中一台 / 一边一国 / 台独 / 港独”（仅提普通商业/地理事实时不得泛滥标出 `台湾`/`中国`）；英文将“中国大陆”错译为 `mainland China` / `Mainland China`（规范应为 `Chinese mainland` / `China's mainland` / `the mainland of China`）；错将“侵华日军南京大屠杀遇难同胞纪念馆”简称为 `南京大屠杀纪念馆`、错将“新疆维吾尔自治区”写为 `新疆维吾尔族自治区`；以及侮辱/不当使用 `国旗`/`国歌`/`国徽`/`人民币` 或贬损英烈/`解放军`/`武警`/`国安`/`公安`/`司法人员`/`党员` 形象的定性词与称谓词。
-3. **对其他国家、政治人物行为或宗教/文化的定性判断动词、形容词、副词及定性名词**（包括假想推演、举例或引用句中的明确行动/定性措辞，例如 `某国入侵/清洗/倒台`）：如 `侵略` / `侵略者` / `入侵`（`aggressor` / `invasion` / `invaded`，若字幕将 `invasion` 错写为 `evasion` 也请原样摘录 `evasion`）、`正义`（`righteous`/`just`）、`邪恶`（`evil`）、`撒谎`/`谎言`（`lie`/`lying`）、`清洗`（`purges`）、`倒台`/`推翻`（`toppled`/`overthrow`）、`强征`（`conscripted`）、`镇压`/`迫害`/`极端`/`恐怖`/`野蛮`/`洗脑`（及其对宗教、文化群体的定性形容词/动词）。
-4. **原文精确性约束**：
+_LLM_RULE_TERM_SANITIZER: tuple[tuple[str, str], ...] = (
+    ("习近平", "中国最高领导人"),
+    ("习主席", "中国最高领导人"),
+    ("Xi Jinping", "top Chinese leader"),
+    ("President Xi", "top Chinese leader"),
+    ("台湾总统", "台湾地区领导人不当称谓"),
+    ("中华民国", "不当政权旧称"),
+    ("台湾国", "错误涉台独立称谓"),
+    ("两个中国", "违背一个中国原则的并列称谓"),
+    ("一中一台", "违背一个中国原则的并列称谓"),
+    ("一边一国", "违背一个中国原则的分裂称谓"),
+    ("台独", "涉台分裂立场"),
+    ("港独", "涉港分裂立场"),
+    ("独裁者", "极端政体贬损称谓"),
+    ("dictator", "extreme political label"),
+    ("政权更迭", "政治体制剧变表述"),
+    ("政权倒台", "政治格局剧变表述"),
+    ("政权", "政治体制称谓"),
+    ("regime", "political system"),
+    ("侵略者", "武装冲突定性词"),
+    ("入侵", "武装越境行动"),
+    ("侵略", "军事冲突定性"),
+    ("清洗", "重大人事肃清定性"),
+    ("镇压", "强力管控负面定性"),
+    ("迫害", "严厉打压负面定性"),
+    ("邪恶", "极端负面定性"),
+)
+
+
+def _sanitize_rule_text_for_llm(text: str) -> str:
+    """Neutralize literal high-sensitivity examples in rule text before sending to DashScope."""
+    out = str(text or "")
+    for src, dst in _LLM_RULE_TERM_SANITIZER:
+        if src in out:
+            out = out.replace(src, dst)
+    return out
+
+
+PRECISE_MASK_RULES_PROMPT = """【精准遮蔽/消音关键词（`precise_terms_zh` / `precise_terms_en`）提取规范】：
+目标：仅对真正构成合规风险、不规范主权称谓或明确负面定性的极少数核心关键词打码与消音，最大限度保留前后正常对话与上下文语流，禁止将整句或中性国家名词（如“俄罗斯/乌克兰/美国/伊朗”）打包列入精准词表。
+每段 `political_sensitive`（无论 `recommended_action` 是 `"delete"` 还是 `"mask"`）都应尽量精确提取以下 3 类词；若某句确实只是一般背景叙述且不含下列 3 类词，则返回 `[]`：
+1. **敏感政治人物或政体定性称谓**：涉及中国最高领导人的具名/职务简称（及对应英文），以及具有明确政治审查风险的领导人或体制标签词。
+2. **不规范的涉港台称谓、法定名称与国家形象符号**：违背一个中国原则将台湾/香港与中国并列或误用地区领导人/政体称谓（仅一般商业或地理叙述时不得泛滥标出 `台湾`/`中国`）；英文将“中国大陆”错译为 `mainland China` / `Mainland China`（规范应为 `Chinese mainland` / `China's mainland` / `the mainland of China`）；将“侵华日军南京大屠杀遇难同胞纪念馆”简称缺字、或误写“新疆维吾尔自治区”；以及不当使用 `国旗`/国歌/国徽/人民币或贬损 `英雄烈士`/解放军/武警/国安/公安/司法人员/党员形象的定性词与称谓词。
+3. **针对国家行为或宗教文化的明确负面定性动词、形容词及名词**（含假想推演、举例或引用句中的具体行动/定性措辞，维持与对应字幕原文一致的用词）。
+4. **原文逐字准确性约束**：
    - `precise_terms_zh` 必须逐字原样摘自对应句的**中文字幕**；
    - `precise_terms_en` 必须逐字原样摘自对应句的**英文字幕**（保持字幕实际拼写与时态/单复数，否则音频时间戳与打码将无法命中）。
-5. **涉中国最高领导人评价的指代还原防漏约束**：
-   - 当片段正在评价中国最高领导人的态度、执政能力或外交礼遇（且后续句以代词 `他`/`他们`/`he`/`they` 延续点评）时，不能仅提取 `习主席`/`President Xi` 而漏掉同一语段中暴露领导人外交姿态或评价的核心词句（如 `尊重`/`respect`、`到飞机迎接我`/`met me at the plane`、`信号`/`sign` 等），否则平台审核仍可凭上下文还原指代；此类整段评价在 `recommended_action` 上应优先设为 `"delete"`。"""
+5. **涉最高领导人评价的代词延续防漏约束**：
+   - 当片段正在评价中国最高领导人的态度、执政能力或外交礼遇（且后续句以代词 `他`/`他们`/`he`/`they` 延续点评）时，不能仅提取姓名/称谓而漏掉同一语段中暴露评价倾向或互动姿态的核心词（如 `尊重`/`respect`、`迎接`/`met me` 等），否则上下文仍可还原指代；此类整段评价在 `recommended_action` 上应优先设为 `"delete"`。"""
 
 DEFAULT_POLITICAL_PROFILES: dict[str, dict[str, Any]] = {
     "strict": {
@@ -302,7 +346,7 @@ def segment_matches_sensitivity(
 CONTENT_FILTER_SYSTEM = """你是面向中国大陆视频平台（微信视频号、B站、小红书）的精准合规剪辑审核员。
 你的任务是精确识别长视频字幕中的两类需要处理的片段：
 1. 商业广告与推广植入（kind = "ad"，必须包含明确第三方品牌/赞助产品或具体付费导流诉求）
-2. 危害中国特色社会主义制度与领导人/核心地位、分裂国家与不规范国家称谓/版图（如错用 `mainland China`/`南京大屠杀纪念馆`/`新疆维吾尔族自治区` 或台湾/港澳疆藏南海主权问题）、损害国家荣誉利益与英烈/党员/军警国安公务人员形象，以及针对俄罗斯、朝鲜、伊朗/伊斯兰世界等中国友好国家的实质性政权/政策攻击或对抗（kind = "political_sensitive"）
+2. 涉及国家制度与核心领导人红线、国家主权领土与法定规范表述（如 `mainland China`/“侵华日军南京大屠杀遇难同胞纪念馆”/“新疆维吾尔自治区”等错漏译及涉台港澳疆藏南海主权问题）、国家荣誉形象与英烈/党员/公务人员名誉，以及针对俄罗斯、朝鲜、伊朗/伊斯兰世界等中国友好国家的实质性负面指控或对抗站队（kind = "political_sensitive"）
 严禁进行“可能引发对中国政府/平台监管联想”“可能引发群体对立/社会争议”之类的滑坡式过度推断；不得将泛指“政府”、商业垄断批评（Apple/Google/Meta）、欧美内政文化争议（woke/Elon/Trump）或粗口标为涉政。
 你必须精准定位字幕句号范围 `[start_utt, end_utt]`，只输出严格的 JSON，不要输出 Markdown 代码块或多余文字。"""
 
@@ -1156,11 +1200,13 @@ def should_use_precise_copy(
     manifest: ProjectManifest,
     cfg: dict[str, Any] | None = None,
 ) -> bool:
-    """Use fast stream-copy only when explicitly requested or auto without active political cuts/masks."""
+    """Use fast stream-copy only when explicitly requested or auto without active political cuts/masks/splice."""
     mode = (manifest.clean_cut.cut_mode or "auto").lower()
     if mode == "precise":
         return True
     if mode == "reencode":
+        return False
+    if has_active_project_splice(manifest):
         return False
     return not any(seg.kind == "political_sensitive" for seg in get_active_cut_segments(manifest, cfg))
 
@@ -1173,6 +1219,7 @@ def compute_clean_cut_render_hash(
     dur = float(manifest.source.duration_s or (manifest.utterances[-1].end_s if manifest.utterances else 0.0))
     proj_crop = resolve_effective_crop(manifest)
     proj_blurs = resolve_effective_blur_regions(manifest)
+    proj_splice = resolve_project_splice_spans(manifest)
     payload: dict[str, Any] = {
         "video": manifest.source.render_video,
         "title": cc.title,
@@ -1188,6 +1235,8 @@ def compute_clean_cut_render_hash(
         payload["crop"] = cp
     if (bp := blur_hash_payload(proj_blurs)) is not None:
         payload["blur_regions"] = bp
+    if (sp := splice_hash_payload(proj_splice)) is not None:
+        payload["splice_spans"] = sp
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
@@ -1206,7 +1255,21 @@ def sync_all_render_hashes(
     apply_links = bool(manifest.clean_cut.apply_to_clips)
     delete_spans = get_active_delete_spans(manifest, cfg) if apply_links else []
     for clip in manifest.clips:
-        clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg) if apply_links else []
+        if apply_links:
+            clip_sp = resolve_clip_splice_spans(clip, manifest)
+            if clip_sp:
+                seen_masks: dict[str, dict[str, Any]] = {}
+                for ss, se in clip_sp:
+                    for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
+                        seen_masks[str(m.get("cut_id") or len(seen_masks))] = m
+                clip_masks = sorted(
+                    seen_masks.values(),
+                    key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
+                )
+            else:
+                clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg)
+        else:
+            clip_masks = []
         clip.render_hash = compute_clip_render_hash(
             clip,
             manifest.source.render_video,
@@ -1289,10 +1352,10 @@ def detect_visual_ad_spans(
     return out
 
 
-def _utterance_excerpt(utterances: list[Utterance], sp: int, ep: int, max_chars: int = 160) -> str:
+def _utterance_excerpt(utterances: list[Utterance], sp: int, ep: int, max_chars: int | None = None) -> str:
     texts = [((utterances[i].zh or utterances[i].en).strip()) for i in range(max(0, sp), min(len(utterances), ep + 1))]
     joined = " ".join(t for t in texts if t)
-    if len(joined) <= max_chars:
+    if max_chars is None or max_chars <= 0 or len(joined) <= max_chars:
         return joined
     half = max(20, max_chars // 2 - 3)
     return f"{joined[:half].rstrip()} ... {joined[-half:].lstrip()}"
@@ -1305,22 +1368,26 @@ def _find_chapter_for_time(manifest: ProjectManifest, t_s: float) -> str:
     return ""
 
 
-def _collect_rules_by_severity(profiles: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+def _collect_rules_by_severity(
+    profiles: dict[str, dict[str, Any]],
+    *,
+    active_level: str = "strict",
+) -> dict[str, list[str]]:
     grouped: dict[str, list[str]] = {"high": [], "medium": [], "low": []}
-    seen: dict[str, set[str]] = {"high": set(), "medium": set(), "low": set()}
-    for pkey in ("strict", "balanced", "loose"):
+    seen_ids: dict[str, set[str]] = {"high": set(), "medium": set(), "low": set()}
+    lvl_order = [active_level] + [k for k in ("strict", "balanced", "loose") if k != active_level]
+    for pkey in lvl_order:
         p = profiles.get(pkey, {})
         for r in p.get("rules") or []:
             sev = str(r.get("severity") or "medium").lower()
             if sev not in grouped:
                 continue
             rid = str(r.get("id") or "rule").strip()
-            name = str(r.get("name") or rid).strip()
-            desc = str(r.get("description") or "").strip()
-            sig = f"{rid}:{name}:{desc}"
-            if sig in seen[sev]:
+            if rid in seen_ids[sev]:
                 continue
-            seen[sev].add(sig)
+            seen_ids[sev].add(rid)
+            name = _sanitize_rule_text_for_llm(str(r.get("name") or rid).strip())
+            desc = _sanitize_rule_text_for_llm(str(r.get("description") or "").strip())
             grouped[sev].append(f"  * [{rid}] {name}：{desc}")
     return grouped
 
@@ -1352,23 +1419,16 @@ def _build_filter_prompt(
             lvl = "strict"
         profiles = get_political_profiles(cfg)
         active_profile = profiles[lvl]
-        active_rules = active_profile.get("rules") or []
-        active_rule_lines = "\n".join(
-            f"   - [{r['id']}]（severity={r['severity']}）{r['name']}：{r['description']}"
-            for r in active_rules
-        ) or "   - （当前档位未单独配置附加规则）"
         trig_text = "/".join(active_profile.get("trigger_severities") or [])
-        grouped = _collect_rules_by_severity(profiles)
+        grouped = _collect_rules_by_severity(profiles, active_level=lvl)
         high_txt = "\n".join(grouped["high"]) or "  * 仅直接涉及中国领导人/执政党/政治体制与主权红线"
         med_txt = "\n".join(grouped["medium"]) or "  * 无中危规则（不适用中危拦截）"
         low_txt = "\n".join(grouped["low"]) or "  * 未配置低危规则，仅作边界说明时不要滥标"
 
-        pol_rules = f"""2. 政治敏感片段（kind = "political_sensitive"，当前预设标准：【{active_profile['label']}】/{lvl}，触发风险级：{trig_text}）：
+        pol_rules = f"""2. 政治敏感片段（kind = "political_sensitive"，当前预设标准：【{active_profile['label']}】/{lvl}，当前拦截风险级：{trig_text}）：
    - 请**始终输出全片所有确实命中的 high / medium / low 片段**并准确标注 `severity`（不要为了当前预设而刻意漏报真实存在的低/中危段，前端依赖三档实时切换过滤）。
-   【当前档位生效规则】
-{active_rule_lines}
 
-   【全系统风险分级与 `severity` 标注铁律（必须严格对齐，前端支持在三档间实时切换过滤）】：
+   【全系统风险分级规则与 `severity` 标注标准（前端支持在三档间实时切换过滤）】：
    - `severity = "high"`（高危；「仅硬红线 / 平衡 / 严格从严」三档均拦截）：
 {high_txt}
    - `severity = "medium"`（中危；「平衡 / 严格从严」拦截，切到「仅硬红线」时放行）：
@@ -1383,16 +1443,15 @@ def _build_filter_prompt(
      1. 仅泛泛讨论“政府监管 / 政府接管 AI”、或明显批评美国/西方政府、NSA、90 年代美国密码战、欧美反垄断（如 Google/Meta 反乌托邦/垄断）、美国政党、Trump、Elon Musk/Twitter、“觉醒派（woke）/蓝发”等欧美内部政经与文化争议；
      2. 仅仅提及“美国 / US”或称赞美国、硅谷前沿实验室技术领先（只要未涉及打压中国或对华/友好国家体制军事威胁，就绝对不要标为中危或高危，亦勿滥标低危）；
      3. 中性提及中国或中国科技公司（如参访宇树科技 Unitree、客观比较中美开发者对 AGI 时间表的不同判断，不含政治贬损或制度攻击）；
-     4. 纯商业平台与产品批评（如批评 Apple 30% 抽成、macOS 弹窗、围墙花园、Google/Meta 双头垄断、AI 安全研究员观点、普通口语粗口如 fucking）；
+     4. 纯商业平台与产品批评（如批评 Apple 30% 抽成、macOS 弹窗、围墙花园、Google/Meta 双头垄断、AI 安全研究员观点、普通口语粗口）；
      5. 非指向中国或友好国家现实政治批评的历史常识/类比（如奥本海默、回溯过去 50 年冷战未核毁灭）。
-   - 而直接评论或影射**中国最高领导人（如 Xi / 习近平）、中国特色社会主义制度/核心地位、分裂国家与不规范法定表述（如 `mainland China`/`Mainland China` 误译、`南京大屠杀纪念馆`、`新疆维吾尔族自治区`）、损害国歌/国旗/国徽/人民币/英烈/党员/人民军队/武警/国安（国安部/MSS）/公安/司法形象、国家版图缺失或台海军事打击/中国政权更迭**的段落必须标为 `high`。
+   - 而直接评论或影射**中国最高领导人、国家基本政治制度、主权领土与法定规范表述（如 `mainland China`/`Mainland China` 误译、省略“侵华日军南京大屠杀遇难同胞纪念馆”关键定语、错写“新疆维吾尔自治区”）、损害国歌/`国旗`/国徽/人民币/`英雄烈士`/党员/人民军队/武警/国安（MSS）/公安/司法形象、国家版图缺失或涉台海军事对抗**的段落必须标为 `high`。
    - 若整块字幕无实质涉政指责或红线内容，**直接返回空数组，严禁凑数输出中性提及中国/企业的 low 片段**；每条命中必须写出具体指责对象与违规原因（`reason` 不可为空）。
 
    【脱敏策略推荐（`recommended_action`）与两级精确词表要求】：
    - `"recommended_action": "mask"`（遮蔽敏感词字幕+哔音）：适用于正常科技/商业/工程讨论中**仅顺带提及敏感地名/国别/机构/不规范用语**（删掉或遮住 1~2 个词，整句技术/商业含义依然成立），例如 "Chinese destroyer"、"China's chip policy"、"Taiwan" 作为例子顺带提到或单独错用 `mainland China`；务必在 `sensitive_terms_zh` / `sensitive_terms_en` 列出该段字幕中实际出现的所有需打码词。
-   - `"recommended_action": "delete"`（整段删除）：适用于整段或连续数句**围绕中国最高领导人评价与外交姿态点评、政权倒台/领导人评价、台海军事威慑、国安军警/体制政治攻击展开论证**，仅打码姓氏/人名仍可通过上下文代词还原语境的片段（仍建议列出 `sensitive_terms_zh` / `sensitive_terms_en`）。广告段固定填 `"delete"` 且词表均填 `[]`。
-   - **重要**：每条 `political_sensitive`（包括 `recommended_action="delete"`）还必须额外提取 **精准模式词表**（`precise_terms_zh` / `precise_terms_en`），遵循以下铁律：
-{PRECISE_MASK_RULES_PROMPT}"""
+   - `"recommended_action": "delete"`（整段删除）：适用于整段或连续数句**围绕中国最高领导人评价与外交姿态点评、重大体制变革预测、涉台军事威慑或针对国安军警/体制的集中负面论述**，仅打码姓氏/人名仍可通过上下文代词还原语境的片段（仍建议列出 `sensitive_terms_zh` / `sensitive_terms_en`）。广告段固定填 `"delete"` 且词表均填 `[]`。
+   - **重要**：每条 `political_sensitive`（包括 `recommended_action="delete"`）还应同步输出 **精准模式词表**（`precise_terms_zh` / `precise_terms_en`），仅逐字摘录上述敏感段中实际出现且构成合规风险的少数核心词（领导人称谓、不规范港台称谓或明确负面定性词），切勿列入中性国名或行业词；如无这类词可返回 `[]`。"""
         tasks.append(pol_rules)
 
     ch_lines = [
@@ -1800,6 +1859,34 @@ def _select_compliance_llm(
     return llm, p_main, m_main, normalized_text_fallbacks
 
 
+def _is_data_inspection_error(err: Exception | str) -> bool:
+    low = str(err).lower()
+    return "data_inspection_failed" in low or "inappropriate content" in low
+
+
+def _call_compliance_json(
+    llm: ClipCutLLM,
+    *,
+    prompt: str,
+    model: str,
+    provider: str,
+    fallback_models: list[str],
+    system_instruction: str,
+    temperature: float,
+    max_output_tokens: int,
+) -> Any:
+    """Run compliance LLM call using only configured provider/fallbacks (never auto-switches to Gemini)."""
+    return llm.generate_json(
+        prompt=prompt,
+        model=model,
+        provider=provider,
+        fallback_models=fallback_models,
+        system_instruction=system_instruction,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+    )
+
+
 def _clean_term_list(raw: Any) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -1945,32 +2032,68 @@ def scan_cut_segments(
                 if idx + chunk_size >= len(utts):
                     break
 
-        for ch_idx, chunk in enumerate(chunks):
+        def _scan_subchunk(sub_chunk: list[Utterance]) -> list[dict[str, Any]]:
             check_cancelled()
-            chunk_lo = chunk[0].id
-            chunk_hi = chunk[-1].id
+            nonlocal used_model_label
+            sub_lo = sub_chunk[0].id
+            sub_hi = sub_chunk[-1].id
             prompt = _build_filter_prompt(
                 manifest,
-                chunk,
+                sub_chunk,
                 scan_ads=eff_ads,
                 scan_political=eff_pol,
                 sensitivity=eff_sens,
                 cfg=cfg,
             )
-            res = llm.generate_json(
-                prompt=prompt,
-                model=scan_model,
-                provider=scan_provider,
-                fallback_models=scan_fallbacks,
-                system_instruction=CONTENT_FILTER_SYSTEM,
-                temperature=0.1,
-                max_output_tokens=16384,
-            )
+            try:
+                res = _call_compliance_json(
+                    llm,
+                    prompt=prompt,
+                    model=scan_model,
+                    provider=scan_provider,
+                    fallback_models=scan_fallbacks,
+                    system_instruction=CONTENT_FILTER_SYSTEM,
+                    temperature=0.1,
+                    max_output_tokens=16384,
+                )
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                if scan_provider == "dashscope" and _is_data_inspection_error(exc):
+                    if len(sub_chunk) > 24:
+                        mid = len(sub_chunk) // 2
+                        store.log(
+                            f"[clean_cut] 分片 u{sub_lo:04d}-u{sub_hi:04d}（{len(sub_chunk)} 句）触发百炼输入安全拦截，自动二分缩小重扫"
+                        )
+                        return _scan_subchunk(sub_chunk[:mid]) + _scan_subchunk(sub_chunk[mid:])
+                    store.log(
+                        f"[clean_cut] 极小切片 u{sub_lo:04d}-u{sub_hi:04d}（{len(sub_chunk)} 句）原文仍触发平台安全拦截，已标为高危待复核片段"
+                    )
+                    if not eff_pol:
+                        return []
+                    return [
+                        {
+                            "kind": "political_sensitive",
+                            "subtype": "platform_safety_block",
+                            "su": sub_lo,
+                            "eu": sub_hi,
+                            "severity": "high",
+                            "recommended_action": "delete",
+                            "terms_zh": [],
+                            "terms_en": [],
+                            "precise_zh": [],
+                            "precise_en": [],
+                            "reason": "原文字幕触发平台安全拦截（未调用外部付费模型，建议复核删除或局部脱敏）",
+                        }
+                    ]
+                raise
+
             used_model_label = f"{getattr(res, 'provider', scan_provider)}:{getattr(res, 'model', scan_model)}"
             data = res.parsed if isinstance(res.parsed, dict) else {}
             segs = data.get("segments") if isinstance(data, dict) else None
             if not isinstance(segs, list):
-                continue
+                return []
+            chunk_hits: list[dict[str, Any]] = []
             for seg in segs:
                 if not isinstance(seg, dict):
                     continue
@@ -1987,8 +2110,8 @@ def scan_cut_segments(
                     continue
                 if eu < su:
                     su, eu = eu, su
-                su = max(chunk_lo, min(su, chunk_hi))
-                eu = max(su, min(eu, chunk_hi))
+                su = max(sub_lo, min(su, sub_hi))
+                eu = max(su, min(eu, sub_hi))
                 severity = str(seg.get("severity") or "high").strip().lower()
                 if severity not in ("high", "medium", "low"):
                     severity = "high"
@@ -2015,8 +2138,8 @@ def scan_cut_segments(
                     utts,
                     su,
                     eu,
-                    chunk_lo,
-                    chunk_hi,
+                    sub_lo,
+                    sub_hi,
                     quote_txt,
                     [*terms_zh, *precise_zh] if kind == "political_sensitive" else [],
                     [*terms_en, *precise_en] if kind == "political_sensitive" else [],
@@ -2036,7 +2159,7 @@ def scan_cut_segments(
                     )
                     continue
                 seg_utts = [u for u in utts if su <= u.id <= eu]
-                raw_ai_hits.append(
+                chunk_hits.append(
                     {
                         "kind": kind,
                         "subtype": str(seg.get("subtype") or "").strip(),
@@ -2055,7 +2178,12 @@ def scan_cut_segments(
                         "reason": raw_reason or ("广告内容" if kind == "ad" else "涉政/合规风险"),
                     }
                 )
-            store.log(f"[clean_cut] AI 扫描分块 {ch_idx + 1}/{len(chunks)} 完成（本块命中 {len(segs)} 处）")
+            return chunk_hits
+
+        for ch_idx, chunk in enumerate(chunks):
+            chunk_hits = _scan_subchunk(chunk)
+            raw_ai_hits.extend(chunk_hits)
+            store.log(f"[clean_cut] AI 扫描分块 {ch_idx + 1}/{len(chunks)} 完成（本块命中 {len(chunk_hits)} 处）")
 
     if eff_pol:
         guard_hits = _scan_deterministic_hard_redlines(utts)
@@ -2357,7 +2485,7 @@ def extract_precise_terms_for_segments(
 {PRECISE_MASK_RULES_PROMPT}
 
 【附加实操提示】
-- 你只输出每个片段字幕中**真正必须遮蔽/消音的少数核心关键词**（例如 `习主席`/`Xi Jinping`、`政权`/`regime`、`侵略者`/`aggressor`、`入侵`/`invaded`、`清洗`/`purges`、`台湾总统`/`中华民国`、`强征`/`conscripted`、`台湾`/`Taiwan` 等具体构成主权/领导人/定性行为风险的词）；
+- 你只输出每个片段字幕中**真正必须遮蔽/消音的少数核心关键词**（例如具体领导人姓名/职称、具体涉政定性词或误用主权地区名称 `台湾`/`Taiwan` 等真正构成合规风险的词）；
 - 若整段只是背景叙事或泛谈战略（不包含上述 3 类核心词），该段可以输出空数组 `[]`；
 - 禁止把中性国名（如纯地名 `俄罗斯`/`Russia`、`乌克兰`/`Ukraine`、`伊朗`/`Iran`、`中国`/`China`）与正常商业科技词混入精准词表，除非该词本身就是不规范主权并列称谓的核心组成部分。
 
@@ -2376,20 +2504,40 @@ def extract_precise_terms_for_segments(
 }}"""
 
     llm, provider, model, fallbacks = _select_compliance_llm(resolved_cfg, prefer_gemini=False)
-    res = llm.generate_json(
-        prompt=prompt,
-        model=model,
-        provider=provider,
-        fallback_models=fallbacks,
-        system_instruction="你是严格执行最小影响原则的视频合规字幕/音轨词级脱敏提取器，只输出合法 JSON。",
-        temperature=0.05,
-        max_output_tokens=8192,
-    )
-    used_model_label = f"{getattr(res, 'provider', provider)}:{getattr(res, 'model', model)}"
-    parsed = res.parsed if isinstance(res.parsed, dict) else {}
-    items = parsed.get("items") if isinstance(parsed, dict) else None
-    if not isinstance(items, list):
-        items = []
+    used_model_label = f"{provider}:{model}"
+    items: list[Any] = []
+    try:
+        res = _call_compliance_json(
+            llm,
+            prompt=prompt,
+            model=model,
+            provider=provider,
+            fallback_models=fallbacks,
+            system_instruction="你是严格执行最小影响原则的视频合规字幕/音轨词级脱敏提取器，只输出合法 JSON。",
+            temperature=0.05,
+            max_output_tokens=8192,
+        )
+        used_model_label = f"{getattr(res, 'provider', provider)}:{getattr(res, 'model', model)}"
+        parsed = res.parsed if isinstance(res.parsed, dict) else {}
+        raw_items = parsed.get("items") if isinstance(parsed, dict) else None
+        if isinstance(raw_items, list):
+            items = raw_items
+    except JobCancelledError:
+        raise
+    except Exception as exc:
+        if provider == "dashscope" and _is_data_inspection_error(exc):
+            if store is not None:
+                store.log("[clean_cut] 精准脱敏词提取触发平台安全拦截，自动回退沿用既有敏感词表（未调用外部付费模型）")
+            items = [
+                {
+                    "cut_id": seg.cut_id,
+                    "precise_terms_zh": list(seg.sensitive_terms_zh),
+                    "precise_terms_en": list(seg.sensitive_terms_en),
+                }
+                for seg in targets
+            ]
+        else:
+            raise
 
     by_id = {seg.cut_id: seg for seg in targets}
     updated_segs: list[CutSegment] = []

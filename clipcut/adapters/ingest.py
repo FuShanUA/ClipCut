@@ -280,6 +280,80 @@ def fetch_ytdlp_metadata(url_or_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _norm_title_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", (text or "").lower())
+
+
+def search_ytdlp_metadata_by_title(title: str, duration_s: float) -> dict[str, Any] | None:
+    """Search YouTube via yt-dlp when a local video lacks an ID/info.json and verify title + duration."""
+    clean_title = _strip_hardsub_suffix(str(title or "")).replace("_", " ").strip()
+    if len(clean_title) < 6:
+        return None
+    try:
+        res = subprocess.run(
+            ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", f"ytsearch5:{clean_title}"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        data = json.loads(res.stdout)
+    except Exception:
+        return None
+
+    target_tokens = _norm_title_tokens(clean_title)
+    if not target_tokens:
+        return None
+    target_set = set(target_tokens)
+    target_norm = "".join(target_tokens)
+
+    best_entry: dict[str, Any] | None = None
+    best_score = -1.0
+    for entry in data.get("entries") or []:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        cand_title = str(entry.get("title") or "").strip()
+        cand_tokens = _norm_title_tokens(cand_title)
+        if not cand_tokens:
+            continue
+        cand_set = set(cand_tokens)
+        cand_norm = "".join(cand_tokens)
+        exact = cand_norm == target_norm
+        union = len(target_set | cand_set)
+        jaccard = (len(target_set & cand_set) / union) if union else 0.0
+        if not exact and jaccard < 0.85:
+            continue
+
+        entry_dur = entry.get("duration")
+        if duration_s > 0:
+            if not entry_dur:
+                continue
+            diff_s = abs(float(entry_dur) - float(duration_s))
+            tol_s = max(20.0, float(duration_s) * 0.02)
+            if diff_s > tol_s:
+                continue
+        else:
+            diff_s = 0.0
+
+        score = (2.0 if exact else jaccard) - (diff_s / 1000.0)
+        if score > best_score:
+            best_score = score
+            best_entry = entry
+
+    if best_entry is None:
+        return None
+
+    entry_id = str(best_entry["id"])
+    full_meta = fetch_ytdlp_metadata(entry_id)
+    if isinstance(full_meta, dict):
+        return full_meta
+
+    fallback_meta = dict(best_entry)
+    fallback_meta.setdefault("webpage_url", f"https://www.youtube.com/watch?v={entry_id}")
+    return fallback_meta
+
+
 def _has_cjk(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text))
 
@@ -450,6 +524,14 @@ def ingest_source(
             raw_meta = fetched
             meta_source = "yt_dlp"
             (work_dir / "fetched_info.json").write_text(json.dumps(fetched, ensure_ascii=False, indent=2), encoding="utf-8")
+    elif raw_meta is None and fetch_online:
+        fallback_title = _strip_hardsub_suffix(vpath.stem).replace("_", " ")
+        found = search_ytdlp_metadata_by_title(fallback_title, probe["duration_s"])
+        if found:
+            raw_meta = found
+            vid_id = vid_id or str(found.get("id") or "") or None
+            meta_source = "yt_dlp"
+            (work_dir / "fetched_info.json").write_text(json.dumps(found, ensure_ascii=False, indent=2), encoding="utf-8")
 
     chapters: list[Chapter] = []
     if raw_meta:

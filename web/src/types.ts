@@ -87,6 +87,16 @@ export interface PublishRecord {
   solution?: string;
 }
 
+export interface PublishDraft {
+  title: string;
+  cover_title: string;
+  desc: string;
+  tags: string[];
+  collection: string;
+  is_public: boolean;
+  updated_at?: string;
+}
+
 export interface PublishJobInfo {
   job_id: string;
   kind: "single" | "batch";
@@ -222,6 +232,19 @@ export interface ClipBlurOverride {
   regions: BlurRegion[];
 }
 
+export interface SpliceSegment {
+  seg_id: string;
+  start_s: number;
+  end_s: number;
+  enabled: boolean;
+  label?: string;
+}
+
+export interface SpliceConfig {
+  enabled: boolean;
+  segments: SpliceSegment[];
+}
+
 export interface ClipItem {
   clip_id: string;
   index: number;
@@ -255,7 +278,9 @@ export interface ClipItem {
   rendered_filter_tag?: string;
   crop_override?: ClipCropOverride | null;
   blur_override?: ClipBlurOverride | null;
+  splice_edit?: SpliceConfig | null;
   publish_records?: PublishRecord[];
+  publish_draft?: PublishDraft | null;
 }
 
 export interface RemixItem {
@@ -304,6 +329,7 @@ export interface RemixConfig {
   cover_hash?: string;
   rendered_filter_tag?: string;
   publish_records?: PublishRecord[];
+  publish_draft?: PublishDraft | null;
 }
 
 export interface CompilationConfig {
@@ -321,6 +347,7 @@ export interface CompilationConfig {
   cover_hash?: string;
   rendered_filter_tag?: string;
   publish_records?: PublishRecord[];
+  publish_draft?: PublishDraft | null;
 }
 
 export type PoliticalAction = "auto" | "delete" | "mask" | "precise_mask";
@@ -376,6 +403,7 @@ export interface CleanCutConfig {
   cover_hash?: string;
   rendered_filter_tag?: string;
   publish_records?: PublishRecord[];
+  publish_draft?: PublishDraft | null;
 }
 
 export interface ProjectManifest {
@@ -418,6 +446,7 @@ export interface ProjectManifest {
   clean_cut?: CleanCutConfig;
   crop?: CropConfig;
   blur_mask?: BlurMaskConfig;
+  splice_edit?: SpliceConfig;
 }
 
 export interface Receipt {

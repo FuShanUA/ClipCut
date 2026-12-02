@@ -1957,6 +1957,354 @@ def test_visual_ocr_keyframe_csv_parsing_and_timeout_handling(tmp_path: Path, mo
     assert any("超时" in line for line in logs)
 
 
+def test_scan_cut_segments_bisects_on_dashscope_data_inspection_without_gemini(tmp_path: Path, monkeypatch):
+    from clipcut.llm import ClipCutLLM, LLMCallResult
+    from clipcut.models import MediaSource, ProjectManifest, Utterance, VideoMetadata
+    from clipcut.pipeline import content_filter as cf
+    from clipcut.receipts import ProjectStore
+
+    # 80 utterances -> single chunk initially; utterances 60..79 contain a mock sensitive phrase
+    utts = [
+        Utterance(
+            id=i,
+            start_s=i * 2.0,
+            end_s=i * 2.0 + 1.8,
+            zh=f"安全内容第{i}句" if i < 65 else f"BLOCKED_SLICE_TRIGGER 第{i}句",
+            en=f"Safe line {i}" if i < 65 else f"Blocked trigger {i}",
+        )
+        for i in range(80)
+    ]
+    store = ProjectStore(tmp_path)
+    m = ProjectManifest(
+        project_id="cf-bisect-01",
+        source=MediaSource(
+            work_dir=str(tmp_path),
+            render_video="fake.mp4",
+            analysis_video="fake.mp4",
+            output_dir=str(tmp_path / "out"),
+            duration_s=160.0,
+        ),
+        metadata=VideoMetadata(original_title="Bisect Fallback Test"),
+        utterances=utts,
+    )
+    store.save(m)
+
+    llm = ClipCutLLM({})
+    calls: list[tuple[str, str, int]] = []
+
+    def fake_gen_json(*, provider: str | None = None, model: str = "", prompt: str = "", **_kw):
+        prov = str(provider or "")
+        if prov == "gemini":
+            raise AssertionError("Gemini must NEVER be auto-called during DashScope compliance scan")
+        sub_count = prompt.count("[u0")
+        calls.append((prov, model, sub_count))
+        if "BLOCKED_SLICE_TRIGGER" in prompt:
+            raise RuntimeError(
+                'LLM 调用失败（所有配置模型均不可用）:\ndashscope:qwen3.8-max -> HTTP 400: '
+                '{"error":{"code":"data_inspection_failed","message":"Input text data may contain inappropriate content."}}'
+            )
+        return LLMCallResult(
+            text='{"segments": []}',
+            parsed={"segments": []},
+            model=model,
+            provider=prov,
+            prompt_tokens=10,
+            output_tokens=5,
+            elapsed_ms=10,
+        )
+
+    monkeypatch.setattr(llm, "generate_json", fake_gen_json)
+    monkeypatch.setattr(
+        llm,
+        "_get_gemini_client",
+        lambda: (_ for _ in ()).throw(AssertionError("Gemini client must not be touched")),
+    )
+    monkeypatch.setattr(
+        cf,
+        "_select_compliance_llm",
+        lambda _cfg, prefer_gemini=False: (llm, "dashscope", "qwen3.8-max", ["dashscope:qwen4-max"]),
+    )
+
+    out = cf.scan_cut_segments(
+        m,
+        store,
+        {"models": {"text_provider": "dashscope", "text_model": "qwen3.8-max"}, "content_filter": {}},
+        run_id="run_bisect",
+    )
+    assert out.clean_cut.scanned_at is not None
+    assert all(prov == "dashscope" for prov, _, _ in calls)
+    # 80 -> split into 40 (clean) + 40 (blocked -> split into 20 [u0040..u0059 clean] + 20 [u0060..u0079 flagged])
+    assert any(c.subtype == "platform_safety_block" and c.start_utt <= 65 <= c.end_utt for c in out.cut_segments)
+    log_text = store.log_path.read_text(encoding="utf-8")
+    assert "自动二分缩小重扫" in log_text and "gemini" not in log_text.lower()
+
+
+def test_cut_segment_quote_has_no_char_limit_on_expand(tmp_path: Path, monkeypatch):
+    from clipcut.pipeline import content_filter as cf
+
+    m, store = _make_manifest(tmp_path, duration_s=30.0)
+    long_utts = [
+        Utterance(id=0, start_s=0.0, end_s=5.0, zh="第一句较长测试文本：" + ("甲" * 110), en="First long line"),
+        Utterance(id=1, start_s=5.0, end_s=10.0, zh="第二句较长测试文本：" + ("乙" * 110), en="Second long line"),
+        Utterance(id=2, start_s=10.0, end_s=15.0, zh="第三句新增末尾字幕TAIL_END_MARKER", en="Third trailing sentence"),
+    ]
+    m.utterances = long_utts
+    m.cut_segments = [
+        CutSegment(
+            cut_id="cut_expand_01",
+            kind="political_sensitive",
+            subtype="hard_redline",
+            enabled=True,
+            detector="llm",
+            start_utt=0,
+            end_utt=1,
+            start_s=0.0,
+            end_s=10.0,
+            quote=cf._utterance_excerpt(long_utts, 0, 1),
+            reason="测试",
+            severity="high",
+        )
+    ]
+    store.save(m)
+
+    excerpt = cf._utterance_excerpt(long_utts, 0, 2)
+    assert "..." not in excerpt
+    assert "甲" * 110 in excerpt and "TAIL_END_MARKER" in excerpt
+
+    monkeypatch.setattr(srv, "_get_store", lambda pid: store)
+    client = TestClient(app)
+    resp = client.patch(
+        f"/api/projects/{m.project_id}/clean-cut",
+        json={"segments": [{"cut_id": "cut_expand_01", "end_utt": 2}]},
+    )
+    assert resp.status_code == 200
+    updated_seg = resp.json()["manifest"]["cut_segments"][0]
+    assert updated_seg["end_utt"] == 2
+    assert "甲" * 110 in updated_seg["quote"]
+    assert "TAIL_END_MARKER" in updated_seg["quote"]
+
+
+def test_ffmpeg_filter_path_escaping_with_apostrophe_and_brackets(tmp_path: Path):
+    from clipcut.blur_mask import _escape_movie_filter_path
+    from clipcut.render.renderer import _escape_ass_filter_path
+    from clipcut.subtitle_repair import _escape_filter_path
+
+    folder = tmp_path / "[01] - An honest conversation about what's happening in AI [local]"
+    folder.mkdir(parents=True)
+    ass_path = folder / "masked_test.ass"
+    ass_path.write_text(
+        "[Script Info]\nScriptType: v4.00+\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello\n",
+        encoding="utf-8",
+    )
+    png_path = folder / "mask.png"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=white:s=32x32:d=0.04", "-frames:v", "1", str(png_path)],
+        check=True,
+    )
+
+    for filt in (
+        f"[0:v]subtitles=filename='{_escape_ass_filter_path(ass_path)}',format=yuv420p[vout]",
+        f"[0:v]subtitles=filename='{_escape_filter_path(ass_path)}',format=yuv420p[vout]",
+        f"movie='{_escape_movie_filter_path(png_path)}',format=gray[vout]",
+    ):
+        res = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.1",
+                "-filter_complex",
+                filt,
+                "-map",
+                "[vout]",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"FFmpeg failed for filter {filt}: {res.stderr}"
+
+
+def test_search_ytdlp_metadata_by_title_matches_title_and_duration(monkeypatch):
+    from types import SimpleNamespace
+    from clipcut.adapters import ingest
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if "--flat-playlist" in cmd:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "id": "wrong_dur",
+                                "title": "An honest conversation about what's happening in AI",
+                                "duration": 2100,
+                                "channel": "Wrong Channel",
+                            },
+                            {
+                                "id": "TbKkN1cesTo",
+                                "title": "An honest conversation about what's happening in AI",
+                                "duration": 5762,
+                                "channel": "Dwarkesh Patel",
+                                "uploader": "Dwarkesh Patel",
+                            },
+                        ]
+                    }
+                ),
+            )
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(ingest.subprocess, "run", fake_run)
+    meta = ingest.search_ytdlp_metadata_by_title("An honest conversation about what's happening in AI_hardsub", 5761.7)
+    assert meta is not None
+    assert meta["id"] == "TbKkN1cesTo"
+    assert meta["channel"] == "Dwarkesh Patel"
+    assert meta["webpage_url"] == "https://www.youtube.com/watch?v=TbKkN1cesTo"
+    assert any("--flat-playlist" in c for c in calls)
+
+
+def test_reupload_covers_endpoint_and_platform_dispatch(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from clipcut.models import PublishDraft, PublishRecord
+    import clipcut.publish.publishers as pub_mod
+
+    m, store = _make_manifest(tmp_path, duration_s=30.0)
+    cc_mp4 = tmp_path / "out" / "clean_cut.mp4"
+    cc_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cc_mp4.write_bytes(b"mp4bytes")
+    cover_jpg = cc_mp4.with_suffix(".jpg")
+    cover_jpg.write_bytes(b"jpgbytes")
+    bili_16 = cc_mp4.with_name(f"{cc_mp4.stem}.cover.bili.jpg")
+    bili_43 = cc_mp4.with_name(f"{cc_mp4.stem}.cover.bili.4x3.jpg")
+    bili_16.write_bytes(b"bili16")
+    bili_43.write_bytes(b"bili43")
+
+    m.clean_cut.output_file = str(cc_mp4)
+    m.clean_cut.cover_file = str(cover_jpg)
+    m.clean_cut.title = "深度对话完整版"
+    m.clean_cut.cover_title = "新改封面标题"
+    m.clean_cut.publish_records = []
+    store.save(m)
+
+    monkeypatch.setattr(srv, "_get_store", lambda pid: store)
+    client = TestClient(app)
+
+    # 1. No uploaded platforms -> 400
+    r0 = client.post(
+        f"/api/projects/{m.project_id}/publish/reupload-covers",
+        json={"target": "clean_cut"},
+    )
+    assert r0.status_code == 400
+
+    # 2. Seed draft records for all 3 platforms & mock script execution
+    m = store.load()
+    m.clean_cut.publish_records = [
+        PublishRecord(platform="bilibili", status="draft", mode="draft", title="B站标题", url_or_id="https://www.bilibili.com/video/BV1fW1mzcEQF"),
+        PublishRecord(platform="wechat", status="draft", mode="draft", title="微信标题"),
+        PublishRecord(platform="xiaohongshu", status="draft", mode="draft", title="小红书标题"),
+    ]
+    m.clean_cut.publish_draft = PublishDraft(title="微信标题", cover_title="旧封面", desc="完整简介")
+    store.save(m)
+
+    fake_py = "/usr/bin/python3"
+    bili_script = tmp_path / "bili_upload.py"
+    wx_script = tmp_path / "wechat_upload.py"
+    xhs_script = tmp_path / "upload_xhs.py"
+    for sp in (bili_script, wx_script, xhs_script):
+        sp.write_text("# stub\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        pub_mod,
+        "_get_paths",
+        lambda: {
+            "bilibili": {"label": "B站", "python": fake_py, "script": bili_script},
+            "wechat": {"label": "微信视频号", "python": fake_py, "script": wx_script},
+            "xiaohongshu": {"label": "小红书", "python": fake_py, "script": xhs_script},
+        },
+    )
+    monkeypatch.setattr(pub_mod, "refresh_single_cover", lambda *a, **kw: cover_jpg)
+    monkeypatch.setattr(pub_mod, "sync_platform_covers_for_target", lambda **kw: [bili_16, bili_43])
+
+    cmds: list[list[str]] = []
+
+    def fake_subproc(cmd, **kw):
+        cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout=">>> ok\n", stderr="")
+
+    monkeypatch.setattr(pub_mod.subprocess, "run", fake_subproc)
+
+    r1 = client.post(
+        f"/api/projects/{m.project_id}/publish/reupload-covers",
+        json={"target": "clean_cut", "cover_title": "更新后的封面大字"},
+    )
+    assert r1.status_code == 200
+    body = r1.json()
+    assert body["ok"] is True
+    by_plat = {r["platform"]: r for r in body["results"]}
+    assert by_plat["bilibili"]["ok"] is True and "BV1fW1mzcEQF" in by_plat["bilibili"]["message"]
+    assert by_plat["wechat"]["ok"] is True
+    assert by_plat["xiaohongshu"]["skipped"] is True
+
+    assert any("--update-cover" in c and "BV1fW1mzcEQF" in c and "--cover-file" in c for c in cmds)
+    assert any("--repair-covers" in c and "更新后的封面大字" in c for c in cmds)
+    reloaded = store.load()
+    assert all(rec.status == "draft" for rec in reloaded.clean_cut.publish_records)
+
+
+def test_portrait_and_cover_metadata_adaptive_layout_avoids_truncation():
+    from PIL import Image
+    from clipcut.render.renderer import compose_portrait_frame_overlay_image, render_natural_cover_image
+
+    ov, vy, vh = compose_portrait_frame_overlay_image(
+        width=1080,
+        height=1920,
+        title="AI奇点、对齐与算力验证",
+        badge_text="速览混剪",
+        labels=["奇点分歧", "地缘算力"],
+        active_index=0,
+        show_nav=True,
+        active_meta_title="纯软件奇点的时间线赌局",
+        active_meta_summary="测试摘要文本",
+        meta_channel="Dwarkesh Patel",
+        meta_guest="埃格·埃迪尔 (Ege Erdil)、丹尼尔·科库泰洛 (Daniel Cocutello)",
+        meta_date="2026-11-27",
+        source_duration_text="1:36:01",
+        total_duration_text="09:15",
+    )
+    assert ov.size == (1080, 1920)
+    assert vh > 0 and vy > 0
+
+    bg = Image.new("RGB", (1920, 1080), (20, 28, 38))
+    cov34 = render_natural_cover_image(
+        frame_img=bg,
+        faces=[],
+        width=900,
+        height=1200,
+        badge_text="#01  重点对话",
+        dur_text="03:08",
+        title="AI快速失控与纯软件奇点分歧",
+        meta_parts=["埃格·埃迪尔 (Ege Erdil)、丹尼尔·科库泰洛 (Daniel Cocutello)", "Dwarkesh Patel", "2026-11-27"],
+    )
+    assert cov34.size == (900, 1200)
+
+
+
 
 
 

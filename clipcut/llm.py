@@ -334,6 +334,8 @@ class ClipCutLLM:
             payload["modalities"] = ["text"]
         elif media_bytes is None:
             payload["response_format"] = {"type": "json_object"}
+            if any(x in _mn for x in ("qwen3", "qwen4", "glm-")):
+                payload["enable_thinking"] = False
 
         raw_chunks: list[str] = []
         usage: dict[str, Any] = {}
@@ -351,13 +353,20 @@ class ClipCutLLM:
                     usage = {}
                     direct_data = None
                     with client.stream("POST", url, headers=headers, json=payload) as resp:
-                        if resp.status_code == 400 and attempt == 0 and "response_format" in payload:
-                            # Some reasoning/multimodal models disallow response_format=json_object
-                            resp.read()
-                            payload.pop("response_format", None)
-                            continue
                         if resp.status_code != 200:
                             err_body = resp.read().decode("utf-8", errors="replace")
+                            low_err = err_body.lower()
+                            if (
+                                resp.status_code == 400
+                                and attempt == 0
+                                and "data_inspection_failed" not in low_err
+                                and "inappropriate content" not in low_err
+                                and ("response_format" in payload or "enable_thinking" in payload)
+                            ):
+                                # Some reasoning/multimodal models disallow response_format or enable_thinking
+                                payload.pop("response_format", None)
+                                payload.pop("enable_thinking", None)
+                                continue
                             raise RuntimeError(f"HTTP {resp.status_code}: {err_body[:300]}")
 
                         ctype = (resp.headers.get("content-type") or "").lower()

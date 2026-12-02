@@ -28,10 +28,13 @@ from ..models import (
     BlurRegion,
     ClipBlurOverride,
     ClipCropOverride,
+    ClipItem,
     CutSegment,
     ProjectManifest,
     PublishRecord,
     RemixItem,
+    SpliceConfig,
+    SpliceSegment,
     SubtitleRepairItem,
     utc_now_iso,
 )
@@ -83,6 +86,7 @@ from ..publish import (
     publish_batch_targets,
     publish_to_platforms,
     reset_publish_records,
+    reupload_covers_to_platforms,
 )
 from ..publish.publishers import _default_target_metadata
 from ..receipts import ProjectStore
@@ -92,6 +96,13 @@ from ..render.renderer import (
     render_compilation_and_cover,
     render_remix_and_cover,
     render_single_clip_and_cover,
+)
+from ..splice import (
+    has_active_project_splice,
+    is_identity_splice,
+    manifest_duration_s,
+    resolve_clip_splice_spans,
+    sanitize_splice_segments,
 )
 from ..subtitle_repair import apply_subtitle_repairs
 
@@ -426,6 +437,19 @@ class PatchClipRequest(BaseModel):
     end_utt: int | None = None
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
+    splice_edit: SpliceConfig | None = None
+    clear_splice: bool = False
+
+
+class PatchSpliceRequest(BaseModel):
+    enabled: bool | None = None
+    segments: list[SpliceSegment] | None = None
+
+
+class CreateClipFromSpliceRequest(BaseModel):
+    title: str = ""
+    segments: list[SpliceSegment]
+    source_clip_id: str | None = None
 
 
 class PatchCropRequest(BaseModel):
@@ -601,6 +625,12 @@ class ResetPublishRequest(BaseModel):
     target: str
     platform: str | None = None
     only_errors: bool | None = None
+
+
+class ReuploadCoversRequest(BaseModel):
+    target: str
+    platforms: list[str] | None = None
+    cover_title: str | None = None
 
 
 class UpdateEditorialRequest(BaseModel):
@@ -1085,6 +1115,127 @@ def reset_clip_order(project_id: str):
     return {"manifest": manifest.model_dump()}
 
 
+@app.post("/api/projects/{project_id}/clips/from-splice")
+def create_clip_from_splice(project_id: str, req: CreateClipFromSpliceRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    cfg = load_editorial_config()
+    total_dur = manifest_duration_s(manifest)
+    sanitized = sanitize_splice_segments(req.segments, 0.0, total_dur)
+    enabled_segs = [s for s in sanitized if s.enabled]
+    if not enabled_segs:
+        raise HTTPException(status_code=400, detail="至少保留 1 个有效剪接片段")
+
+    store.save_undo_snapshot(manifest, "剪接另存为新切片")
+
+    min_s = min(s.start_s for s in enabled_segs)
+    max_s = max(s.end_s for s in enabled_segs)
+    if manifest.utterances:
+        su = next((u.id for u in manifest.utterances if u.end_s > min_s), manifest.utterances[-1].id)
+        eu = next((u.id for u in reversed(manifest.utterances) if u.start_s < max_s), manifest.utterances[0].id)
+        if eu < su:
+            su, eu = max(0, min(su, eu)), max(0, min(su, eu))
+    else:
+        su, eu = 0, 0
+
+    existing_ids = {c.clip_id for c in manifest.clips}
+    next_index = max((c.index for c in manifest.clips), default=0) + 1
+    cand_num = next_index
+    while f"clip_{cand_num:02d}" in existing_ids:
+        cand_num += 1
+    new_clip_id = f"clip_{cand_num:02d}"
+
+    src_clip = (
+        next((c for c in manifest.clips if c.clip_id == req.source_clip_id), None)
+        if req.source_clip_id
+        else None
+    )
+    title = req.title.strip()
+    if not title:
+        if src_clip is not None:
+            title = f"{src_clip.title}（剪接版）"
+        else:
+            first_utt_txt = next(
+                (
+                    (u.zh or u.en).strip()
+                    for u in manifest.utterances
+                    if u.end_s > enabled_segs[0].start_s and u.start_s < enabled_segs[0].end_s and (u.zh or u.en).strip()
+                ),
+                "",
+            )
+            title = first_utt_txt[:22].strip() if first_utt_txt else f"自定义剪接 {next_index:02d}"
+
+    is_single_contiguous = len(enabled_segs) == 1 and len(sanitized) == 1
+    clip_start_s = enabled_segs[0].start_s if is_single_contiguous else round(min_s, 3)
+    clip_end_s = enabled_segs[0].end_s if is_single_contiguous else round(max_s, 3)
+    clip_splice = None if is_single_contiguous else SpliceConfig(enabled=True, segments=sanitized)
+
+    hook_txt = ""
+    if manifest.utterances:
+        hook_txt = manifest.utterances[su].zh or manifest.utterances[su].en or ""
+
+    new_clip = ClipItem(
+        clip_id=new_clip_id,
+        index=next_index,
+        enabled=True,
+        categories=["key_dialogue"],
+        chapter_title=src_clip.chapter_title if src_clip else "",
+        title=title,
+        slug=f"splice-{cand_num:02d}",
+        hook=hook_txt,
+        reason="人工剪接生成的新切片",
+        key_quote=hook_txt,
+        start_utt=su,
+        end_utt=eu,
+        start_s=clip_start_s,
+        end_s=clip_end_s,
+        curation_tag="手工剪接",
+        crop_override=src_clip.crop_override.model_copy(deep=True) if src_clip and src_clip.crop_override else None,
+        blur_override=src_clip.blur_override.model_copy(deep=True) if src_clip and src_clip.blur_override else None,
+        splice_edit=clip_splice,
+    )
+
+    apply_links = bool(manifest.clean_cut.apply_to_clips)
+    active_cuts = get_active_delete_spans(manifest, cfg) if apply_links else []
+    clip_sp = resolve_clip_splice_spans(new_clip, manifest)
+    if apply_links:
+        if clip_sp:
+            seen_cm: dict[str, dict[str, Any]] = {}
+            for ss, se in clip_sp:
+                for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
+                    seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
+            clip_masks = sorted(
+                seen_cm.values(),
+                key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
+            )
+        else:
+            clip_masks = get_overlapping_mask_payload(new_clip.start_s, new_clip.end_s, manifest, cfg)
+    else:
+        clip_masks = []
+    new_clip.render_hash = compute_clip_render_hash(
+        new_clip,
+        manifest.source.render_video,
+        active_cuts,
+        manifest.source.subtitle_sha256,
+        mask_payload=clip_masks,
+        crop_rect=resolve_effective_crop(manifest, new_clip),
+        blur_regions=resolve_effective_blur_regions(manifest, new_clip),
+    )
+
+    manifest.clips.append(new_clip)
+    _sync_derived_hashes_after_clip_change(manifest, mark_remix_stale=True)
+    store.save(manifest)
+    store.append_receipt(
+        run_id=f"human_{uuid.uuid4().hex[:6]}",
+        stage="human_edit",
+        actor="human",
+        action="create_clip_from_splice",
+        summary=f"剪接另存为新切片 {new_clip.clip_id} ({new_clip.title})：保留 {len(enabled_segs)} 段",
+        details={"clip_id": new_clip.clip_id, "segment_count": len(enabled_segs)},
+    )
+    return {"clip": new_clip.model_dump(), "manifest": manifest.model_dump()}
+
+
 @app.patch("/api/projects/{project_id}/clips/{clip_id}")
 def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
     store = _get_store(project_id)
@@ -1104,7 +1255,9 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         "end_s": target.end_s,
         "crop_override": target.crop_override.model_dump() if target.crop_override else None,
         "blur_override": target.blur_override.model_dump() if target.blur_override else None,
+        "splice_edit": target.splice_edit.model_dump() if target.splice_edit else None,
     }
+    before_splice = target.splice_edit.model_copy(deep=True) if target.splice_edit else None
     store.save_undo_snapshot(manifest, f"修改切片 {clip_id}")
 
     n_utts = len(manifest.utterances)
@@ -1176,8 +1329,40 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         target.snap_delta_end_ms = de
         target.hook = manifest.utterances[target.start_utt].zh or manifest.utterances[target.start_utt].en
 
+    if req.clear_splice:
+        target.splice_edit = None
+    elif req.splice_edit is not None:
+        total_dur = manifest_duration_s(manifest)
+        sanitized = sanitize_splice_segments(req.splice_edit.segments, 0.0, total_dur)
+        enabled_segs = [s for s in sanitized if s.enabled]
+        if not req.splice_edit.enabled or not sanitized:
+            target.splice_edit = None
+        elif not enabled_segs:
+            raise HTTPException(status_code=400, detail="至少保留 1 个有效剪接片段")
+        elif is_identity_splice(sanitized, target.start_s, target.end_s):
+            target.splice_edit = None
+        else:
+            target.splice_edit = SpliceConfig(enabled=True, segments=sanitized)
+    elif bounds_changed:
+        target.splice_edit = None
+
+    splice_changed = target.splice_edit != before_splice
     active_cuts = get_active_delete_spans(manifest, cfg) if manifest.clean_cut.apply_to_clips else []
-    clip_masks = get_overlapping_mask_payload(target.start_s, target.end_s, manifest, cfg) if manifest.clean_cut.apply_to_clips else []
+    clip_sp = resolve_clip_splice_spans(target, manifest)
+    if manifest.clean_cut.apply_to_clips:
+        if clip_sp:
+            seen_cm: dict[str, dict[str, Any]] = {}
+            for ss, se in clip_sp:
+                for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
+                    seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
+            clip_masks = sorted(
+                seen_cm.values(),
+                key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
+            )
+        else:
+            clip_masks = get_overlapping_mask_payload(target.start_s, target.end_s, manifest, cfg)
+    else:
+        clip_masks = []
     target.render_hash = compute_clip_render_hash(
         target,
         manifest.source.render_video,
@@ -1188,7 +1373,7 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         blur_regions=resolve_effective_blur_regions(manifest, target),
     )
     enabled_changed = req.enabled is not None and target.enabled != before["enabled"]
-    _sync_derived_hashes_after_clip_change(manifest, mark_remix_stale=(enabled_changed or bounds_changed))
+    _sync_derived_hashes_after_clip_change(manifest, mark_remix_stale=(enabled_changed or bounds_changed or splice_changed))
     store.save(manifest)
     if (cover_title_changed or (title_changed and not target.cover_title)) and target.cover_file:
         refresh_single_cover(manifest, store, cfg, clip_id)
@@ -1205,6 +1390,7 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         "end_s": target.end_s,
         "crop_override": target.crop_override.model_dump() if target.crop_override else None,
         "blur_override": target.blur_override.model_dump() if target.blur_override else None,
+        "splice_edit": target.splice_edit.model_dump() if target.splice_edit else None,
     }
     store.append_receipt(
         run_id=f"human_{uuid.uuid4().hex[:6]}",
@@ -1671,9 +1857,10 @@ def patch_project_crop(project_id: str, req: PatchCropRequest):
     has_active_cuts = bool(get_active_cut_segments(manifest, cfg))
     has_crop = resolve_effective_crop(manifest) is not None
     has_blur = bool(resolve_effective_blur_regions(manifest))
+    has_splice = has_active_project_splice(manifest)
     if has_crop and not manifest.clips:
         manifest.clean_cut.enabled = True
-    elif not has_active_cuts and not has_crop and not has_blur:
+    elif not has_active_cuts and not has_crop and not has_blur and not has_splice:
         manifest.clean_cut.enabled = False
 
     sync_all_render_hashes(manifest, cfg=cfg)
@@ -1708,9 +1895,10 @@ def patch_project_blur_mask(project_id: str, req: PatchBlurMaskRequest):
     has_active_cuts = bool(get_active_cut_segments(manifest, cfg))
     has_crop = resolve_effective_crop(manifest) is not None
     has_blur = bool(resolve_effective_blur_regions(manifest))
+    has_splice = has_active_project_splice(manifest)
     if has_blur and not manifest.clips:
         manifest.clean_cut.enabled = True
-    elif not has_active_cuts and not has_crop and not has_blur:
+    elif not has_active_cuts and not has_crop and not has_blur and not has_splice:
         manifest.clean_cut.enabled = False
 
     sync_all_render_hashes(manifest, cfg=cfg)
@@ -1724,6 +1912,52 @@ def patch_project_blur_mask(project_id: str, req: PatchBlurMaskRequest):
         summary=(
             f"全局画面遮蔽{'已启用' if manifest.blur_mask.enabled else '已关闭'}"
             + (f"（{active_cnt} 个区域）" if manifest.blur_mask.enabled else "")
+        ),
+    )
+    return {"manifest": manifest.model_dump()}
+
+
+@app.patch("/api/projects/{project_id}/splice")
+def patch_project_splice(project_id: str, req: PatchSpliceRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    cfg = load_editorial_config()
+    store.save_undo_snapshot(manifest, "调整原片直接剪接")
+
+    total_dur = manifest_duration_s(manifest)
+    if req.segments is not None:
+        manifest.splice_edit.segments = sanitize_splice_segments(req.segments, 0.0, total_dur)
+
+    next_enabled = manifest.splice_edit.enabled if req.enabled is None else bool(req.enabled)
+    enabled_segs = [s for s in manifest.splice_edit.segments if s.enabled]
+    if next_enabled:
+        if not manifest.splice_edit.segments:
+            next_enabled = False
+        elif not enabled_segs:
+            raise HTTPException(status_code=400, detail="至少保留 1 个有效剪接片段")
+        elif is_identity_splice(manifest.splice_edit.segments, 0.0, total_dur):
+            next_enabled = False
+    manifest.splice_edit.enabled = next_enabled
+
+    has_active_cuts = bool(get_active_cut_segments(manifest, cfg))
+    has_crop = resolve_effective_crop(manifest) is not None
+    has_blur = bool(resolve_effective_blur_regions(manifest))
+    has_splice = has_active_project_splice(manifest)
+    if has_splice:
+        manifest.clean_cut.enabled = True
+    elif not has_active_cuts and not has_crop and not has_blur:
+        manifest.clean_cut.enabled = False
+
+    sync_all_render_hashes(manifest, cfg=cfg)
+    store.save(manifest)
+    store.append_receipt(
+        run_id=f"human_{uuid.uuid4().hex[:6]}",
+        stage="human_edit",
+        actor="human",
+        action="edit_project_splice",
+        summary=(
+            f"原片直接剪接{'已启用' if has_splice else '已关闭'}"
+            + (f"（保留 {len(enabled_segs)} 段）" if has_splice else "")
         ),
     )
     return {"manifest": manifest.model_dump()}
@@ -1895,14 +2129,28 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
                 seg.start_s = s_t
                 seg.end_s = e_t
                 seg.quote = " ".join(
-                    (manifest.utterances[i].zh or manifest.utterances[i].en).strip()
-                    for i in range(seg.start_utt, seg.end_utt + 1)
-                )[:180]
+                    t
+                    for t in (
+                        (manifest.utterances[i].zh or manifest.utterances[i].en).strip()
+                        for i in range(seg.start_utt, seg.end_utt + 1)
+                    )
+                    if t
+                )
             else:
                 if upd.start_s is not None:
                     seg.start_s = round(max(0.0, float(upd.start_s)), 3)
                 if upd.end_s is not None:
                     seg.end_s = round(min(dur if dur > 0 else float(upd.end_s), max(seg.start_s + 0.2, float(upd.end_s))), 3)
+                if n_utts > 0 and (upd.start_s is not None or upd.end_s is not None) and seg.detector != "visual_ocr":
+                    seg.quote = " ".join(
+                        t
+                        for t in (
+                            (u.zh or u.en).strip()
+                            for u in manifest.utterances
+                            if u.end_s > seg.start_s and u.start_s < seg.end_s
+                        )
+                        if t
+                    )
 
     added_kind: str | None = None
     if req.add_segment is not None:
@@ -1915,9 +2163,13 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
         quote = ""
         if su is not None and eu is not None:
             quote = " ".join(
-                (manifest.utterances[i].zh or manifest.utterances[i].en).strip()
-                for i in range(su, eu + 1)
-            )[:180]
+                t
+                for t in (
+                    (manifest.utterances[i].zh or manifest.utterances[i].en).strip()
+                    for i in range(su, eu + 1)
+                )
+                if t
+            )
         kind_val = req.add_segment.kind if req.add_segment.kind in ("ad", "political_sensitive") else "political_sensitive"
         added_kind = kind_val
         manifest.cut_segments.append(
@@ -1964,6 +2216,7 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
         not get_active_cut_segments(manifest, cfg)
         and resolve_effective_crop(manifest) is None
         and not resolve_effective_blur_regions(manifest)
+        and not has_active_project_splice(manifest)
     ):
         cc.enabled = False
 
@@ -2249,6 +2502,26 @@ def api_publish_batch_project(project_id: str, req: BatchPublishRequest):
         "skipped_unrendered": skipped_unrendered,
         "skipped_already_published": skipped_already_published,
     }
+
+
+@app.post("/api/projects/{project_id}/publish/reupload-covers")
+def api_reupload_covers(project_id: str, req: ReuploadCoversRequest):
+    store = _get_store(project_id)
+    with _JOBS_LOCK:
+        if _ACTIVE_JOBS.get(project_id, {}).get("running"):
+            raise HTTPException(status_code=409, detail="当前有规划或渲染任务正在运行，请先等待完成")
+    if _has_running_publish_for_target(project_id, req.target):
+        raise HTTPException(status_code=409, detail="该条目正在发布中，请先等待完成后再重传封面")
+    try:
+        res = reupload_covers_to_platforms(
+            store=store,
+            target=req.target,
+            platforms=req.platforms,
+            cover_title=req.cover_title,
+        )
+        return {"ok": True, **res}
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/projects/{project_id}/publish/reset")

@@ -322,13 +322,7 @@ def _apply_subtitle_cutoff_to_mask(
 
 def _escape_movie_filter_path(path: Path) -> str:
     raw = str(path.resolve())
-    return (
-        raw.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-    )
+    return raw.replace("\\", "\\\\").replace(":", "\\:").replace("'", "'\\\\\\''")
 
 
 def _create_static_shape_mask_png(

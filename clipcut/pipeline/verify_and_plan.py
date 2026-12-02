@@ -27,6 +27,7 @@ from ..models import (
     Utterance,
 )
 from ..receipts import ProjectStore
+from ..splice import resolve_clip_splice_spans, splice_hash_payload
 from .content_filter import (
     clip_overlapping_cut_spans,
     compute_clean_cut_render_hash,
@@ -185,7 +186,15 @@ def compute_clip_render_hash(
         "index": clip.index,
         "subtitle_sha256": subtitle_sha256,
     }
-    ov = clip_overlapping_cut_spans(clip.start_s, clip.end_s, cut_spans)
+    sp = resolve_clip_splice_spans(clip)
+    if (sp_payload := splice_hash_payload(sp)) is not None:
+        payload["splice_spans"] = sp_payload
+        ov_raw: list[tuple[float, float]] = []
+        for ss, se in sp or []:
+            ov_raw.extend(clip_overlapping_cut_spans(ss, se, cut_spans))
+        ov = merge_spans(ov_raw, max_gap_s=0.05) if ov_raw else []
+    else:
+        ov = clip_overlapping_cut_spans(clip.start_s, clip.end_s, cut_spans)
     if ov:
         payload["cut_spans"] = [[s, e] for s, e in ov]
     if mask_payload:
@@ -1078,6 +1087,8 @@ def compute_compilation_render_hash(manifest: ProjectManifest) -> str:
         clip_bp = blur_hash_payload(resolve_effective_blur_regions(manifest, c))
         if clip_bp != proj_bp:
             entry["blur_regions"] = clip_bp
+        if (sp_payload := splice_hash_payload(resolve_clip_splice_spans(c, manifest))) is not None:
+            entry["splice_spans"] = sp_payload
         clip_entries.append(entry)
     payload: dict[str, Any] = {
         "video": manifest.source.render_video,
