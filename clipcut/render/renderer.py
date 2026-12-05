@@ -73,6 +73,7 @@ from ..splice import (
     splice_total_duration,
 )
 from .frame_selector import (
+    HERO_POOL_SCHEMA_VERSION,
     FaceBox,
     SelectedFrame,
     annotate_faces_with_guest,
@@ -444,7 +445,8 @@ def compute_cover_hash(
         "channel_zh": manifest.metadata.channel_zh or manifest.metadata.channel,
         "published_date": published_date,
         "style": c_cfg.get("style", "natural"),
-        "prefer_two_shot": bool(c_cfg.get("prefer_two_shot", True)),
+        "prefer_two_shot": bool(c_cfg.get("prefer_two_shot", False)),
+        "guest_id_ver": HERO_POOL_SCHEMA_VERSION,
     }
     if (cp := crop_hash_payload(crop_rect)) is not None:
         payload["crop"] = cp
@@ -2092,6 +2094,7 @@ def _build_hero_pool_for_manifest(
         guest_name=manifest.metadata.guest_zh or "",
         channel=manifest.metadata.channel_zh or manifest.metadata.channel or "",
         original_title=manifest.metadata.original_title or "",
+        description=manifest.metadata.description or "",
         cfg=cfg,
     )
 
@@ -2341,6 +2344,7 @@ def _resolve_clip_selected_frame(
 ) -> SelectedFrame | None:
     src_video = clean_video if clean_video.exists() else fallback_video
     guest_profile = load_guest_profile(store.work_dir)
+    prefer_solo = not prefer_two_shot
     if reuse_cached_frame:
         cached_sel = store.work_dir / "cover_candidates" / f"{clip.clip_id}_selected.jpg"
         if cached_sel.exists():
@@ -2355,16 +2359,18 @@ def _resolve_clip_selected_frame(
             )
             has_guest_face = any(f.is_guest is True for f in vfaces)
             if vfaces and sc >= 1.2 and (guest_profile is None or has_guest_face):
-                return SelectedFrame(
-                    image_path=cached_sel,
-                    timestamp_s=clip.start_s,
-                    faces=vfaces,
-                    is_two_shot=two,
-                    score=sc,
-                    from_fallback=False,
-                )
+                if not (prefer_solo and two and any((not sf.is_two_shot) and any(f.is_guest is True for f in sf.faces) for sf in hero_pool)):
+                    return SelectedFrame(
+                        image_path=cached_sel,
+                        timestamp_s=clip.start_s,
+                        faces=vfaces,
+                        is_two_shot=two,
+                        score=sc,
+                        from_fallback=False,
+                    )
         if hero_pool and clip.cover_file and Path(clip.cover_file).exists():
-            guest_pool = [sf for sf in hero_pool if any(f.is_guest is True for f in sf.faces)] or hero_pool
+            solo_guests = [sf for sf in hero_pool if (not sf.is_two_shot) and any(f.is_guest is True for f in sf.faces)]
+            guest_pool = (solo_guests if prefer_solo and solo_guests else [sf for sf in hero_pool if any(f.is_guest is True for f in sf.faces)]) or hero_pool
             return guest_pool[fallback_index % len(guest_pool)]
     return select_best_frame_for_interval(
         source_video=src_video,
@@ -2387,7 +2393,14 @@ def _resolve_remix_selected_frame(
     hero_pool: list[SelectedFrame],
     prefer_two_shot: bool,
 ) -> SelectedFrame | None:
+    prefer_solo = not prefer_two_shot
     if hero_pool:
+        solo_guests = [sf for sf in hero_pool if (not sf.is_two_shot) and any(f.is_guest is True for f in sf.faces)]
+        guest_any = [sf for sf in hero_pool if any(f.is_guest is True for f in sf.faces)]
+        if prefer_solo and solo_guests:
+            return solo_guests[0]
+        if guest_any:
+            return guest_any[0]
         return hero_pool[0]
     guest_profile = load_guest_profile(store.work_dir)
     cached_sel = store.work_dir / "cover_candidates" / "remix_main_cover_selected.jpg"
@@ -2398,6 +2411,7 @@ def _resolve_remix_selected_frame(
             fmap.get(str(cached_sel), []),
             prefer_two_shot=prefer_two_shot,
             guest_profile=guest_profile,
+            prefer_guest_solo=prefer_solo,
         )
         first_ts = manifest.remix.items[0].start_s if manifest.remix.items else 0.0
         if vfaces and sc >= 1.2 and (guest_profile is None or any(f.is_guest is True for f in vfaces)):
@@ -2423,6 +2437,7 @@ def _resolve_remix_selected_frame(
             fallback_index=0,
             prefer_two_shot=prefer_two_shot,
             guest_profile=guest_profile,
+            prefer_guest_solo=prefer_solo,
         )
     return None
 
@@ -2515,7 +2530,7 @@ def _generate_clip_cover(
 ) -> bool:
     """Select an unsubtitled face-verified frame and render clip cover."""
     c_cfg = cfg.get("cover", {})
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     selected = _resolve_clip_selected_frame(
         clean_video=clean_video,
         fallback_video=fallback_video,
@@ -2556,7 +2571,7 @@ def _generate_remix_cover(
     """Render cover JPEG for Remix highlight video (supports natural & editorial_pip styles)."""
     c_cfg = cfg.get("cover", {})
     style = str(c_cfg.get("style", "natural")).lower()
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     picked = _resolve_remix_selected_frame(
         manifest=manifest,
         store=store,
@@ -2634,7 +2649,7 @@ def _generate_compilation_cover(
     """Render cover JPEG for Compilation video."""
     c_cfg = cfg.get("cover", {})
     style = str(c_cfg.get("style", "natural")).lower()
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     picked = _resolve_remix_selected_frame(
         manifest=manifest,
         store=store,
@@ -2711,7 +2726,7 @@ def _generate_clean_cut_cover(
     """Render cover JPEG for Clean Cut full video."""
     c_cfg = cfg.get("cover", {})
     style = str(c_cfg.get("style", "natural")).lower()
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     picked = _resolve_remix_selected_frame(
         manifest=manifest,
         store=store,
@@ -2786,7 +2801,7 @@ def sync_platform_covers_for_target(
     published_date = _ensure_published_date(manifest, store)
     c_cfg = cfg.get("cover", {})
     style = str(c_cfg.get("style", "natural")).lower()
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     src_video = Path(manifest.source.render_video)
     clean_video = Path(manifest.source.analysis_video)
     frame_src = clean_video if clean_video.exists() else src_video
@@ -2990,7 +3005,7 @@ def refresh_single_cover(
     """Fast-refresh cover image for a single clip_id or 'remix' using cached portrait frames."""
     published_date = _ensure_published_date(manifest, store)
     c_cfg = cfg.get("cover", {})
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     src_video = Path(manifest.source.render_video)
     clean_video = Path(manifest.source.analysis_video)
     frame_src = clean_video if clean_video.exists() else src_video
@@ -3820,7 +3835,7 @@ def _render_remix(
         return None
 
     c_cfg = cfg.get("cover", {})
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     remix_card_pip = bool(c_cfg.get("remix_card_pip", True))
     if not published_date:
         published_date = _ensure_published_date(manifest, store)
@@ -3957,6 +3972,12 @@ def _render_remix(
     else:
         entry_nav_indices = [None] * len(playable_entries)
 
+    effective_has_top_nav = has_top_nav and len(nav_labels) > 1
+    if has_top_nav and not effective_has_top_nav:
+        nav_labels = []
+        entry_nav_indices = [None] * len(playable_entries)
+        store.log("[render] Remix 仅含 1 个分段，自动隐藏顶部导航栏")
+
     remix_disp_title = (remix.cover_title or remix.title or manifest.metadata.original_theme_zh or "高光混剪").strip()
     src_ch = (manifest.metadata.channel_zh or manifest.metadata.channel or "").strip()
     src_guest = (manifest.metadata.guest_zh or "").strip()
@@ -3975,7 +3996,7 @@ def _render_remix(
     portrait_vid_y: int | None = None
     portrait_vid_h: int | None = None
     if is_portrait:
-        if has_top_nav and nav_labels:
+        if effective_has_top_nav and nav_labels:
             for nav_i in range(len(nav_labels)):
                 png_p = tmp_dir / f"nav_portrait_{nav_i + 1:02d}.png"
                 m_title, m_sum = nav_meta_by_idx.get(nav_i, (nav_labels[nav_i], ""))
@@ -4002,6 +4023,17 @@ def _render_remix(
                 nav_pngs.append(png_p)
         else:
             portrait_static_png = tmp_dir / "nav_portrait_static.png"
+            single_it = playable_entries[0][1] if len(playable_entries) == 1 else None
+            static_meta_title = (
+                (single_it.card_title or remix_disp_title).strip()
+                if single_it is not None
+                else remix_disp_title
+            )
+            static_meta_summary = (
+                (single_it.reason or remix.editorial_thesis or single_it.quote or "").strip()
+                if single_it is not None
+                else (remix.editorial_thesis or "")
+            )
             ov_img, portrait_vid_y, portrait_vid_h = compose_portrait_frame_overlay_image(
                 width=w,
                 height=h,
@@ -4011,8 +4043,8 @@ def _render_remix(
                 labels=[],
                 active_index=0,
                 show_nav=False,
-                active_meta_title=remix_disp_title,
-                active_meta_summary=remix.editorial_thesis or "",
+                active_meta_title=static_meta_title,
+                active_meta_summary=static_meta_summary,
                 meta_channel=src_ch,
                 meta_guest=src_guest,
                 meta_date=published_date.strip(),
@@ -4022,7 +4054,7 @@ def _render_remix(
                 custom_accent=nav_custom_accent,
             )
             ov_img.save(portrait_static_png, format="PNG")
-    elif has_top_nav and nav_labels:
+    elif effective_has_top_nav and nav_labels:
         for nav_i in range(len(nav_labels)):
             png_p = tmp_dir / f"nav_{nav_i + 1:02d}.png"
             compose_nav_bar_overlay_image(
@@ -4101,12 +4133,12 @@ def _render_remix(
                     card_entry_times.append(cursor_s)
                     cursor_s += remix.card_duration_s
             last_card_group = group_key
-        elif has_top_nav and nav_idx is not None and nav_idx != prev_nav_idx:
+        elif effective_has_top_nav and nav_idx is not None and nav_idx != prev_nav_idx:
             if cursor_s > 0.0:
                 card_entry_times.append(cursor_s)
             prev_nav_idx = nav_idx
 
-        if has_top_nav and nav_idx is not None and nav_idx < len(nav_pngs):
+        if effective_has_top_nav and nav_idx is not None and nav_idx < len(nav_pngs):
             nav_png = nav_pngs[nav_idx]
         elif is_portrait and portrait_static_png is not None:
             nav_png = portrait_static_png
@@ -4436,7 +4468,7 @@ def _render_compilation(
         return None
 
     c_cfg = cfg.get("cover", {})
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     if not published_date:
         published_date = _ensure_published_date(manifest, store)
     if hero_pool is None:
@@ -4546,6 +4578,9 @@ def _render_compilation(
     )
 
     nav_labels = [(c.cover_title or c.title).strip() or f"切片 {i}" for i, c in enumerate(enabled_clips, 1)]
+    effective_has_top_nav = has_top_nav and len(nav_labels) > 1
+    if has_top_nav and not effective_has_top_nav:
+        store.log("[render] 切片精选集仅含 1 个分段，自动隐藏顶部导航栏")
     src_ch = (manifest.metadata.channel_zh or manifest.metadata.channel or "").strip()
     src_guest = (manifest.metadata.guest_zh or "").strip()
     comp_sub = "  ·  ".join(p for p in (src_ch, src_guest, published_date.strip()) if p)
@@ -4603,9 +4638,9 @@ def _render_compilation(
                 title=effective_title,
                 subtitle=comp_sub,
                 badge_text="中长集锦",
-                labels=nav_labels,
+                labels=nav_labels if effective_has_top_nav else [],
                 active_index=idx - 1,
-                show_nav=has_top_nav,
+                show_nav=effective_has_top_nav,
                 active_meta_title=(clip.cover_title or clip.title).strip(),
                 active_meta_summary=(clip.summary or clip.hook or clip.key_quote or "").strip(),
                 meta_channel=src_ch,
@@ -4617,7 +4652,7 @@ def _render_compilation(
                 custom_accent=nav_custom_accent,
             )
             ov_img.save(nav_png, format="PNG")
-        elif has_top_nav:
+        elif effective_has_top_nav:
             nav_png = tmp_dir / f"nav_{idx:02d}.png"
             compose_nav_bar_overlay_image(
                 width=w,
@@ -4869,7 +4904,7 @@ def _render_clean_cut(
     kept_dur = sum(e - s for s, e in keep_spans)
     saved_s = max(0.0, float(manifest.source.duration_s or kept_dur) - kept_dur)
     c_cfg = cfg.get("cover", {})
-    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", True))
+    prefer_two_shot = bool(c_cfg.get("prefer_two_shot", False))
     if not published_date:
         published_date = _ensure_published_date(manifest, store)
     if hero_pool is None:
@@ -5170,13 +5205,17 @@ def _write_markdown_deliverables(manifest: ProjectManifest, output_dir: Path) ->
     # 3. remix_script.md
     enabled_remix = [it for it in sorted(manifest.remix.items, key=lambda x: x.order) if it.enabled]
     speech_total_s = sum(max(0.0, it.end_s - it.start_s) for it in enabled_remix)
-    est_cards = 0
-    last_gk: str | None = None
-    for idx, it in enumerate(enabled_remix):
-        gk = remix_item_group_key(it)
-        if should_insert_title_card(manifest.remix.card_mode, idx, gk, last_gk):
-            est_cards += 1
-        last_gk = gk
+    nav_group_count = (
+        len(enabled_remix)
+        if manifest.remix.card_mode == "every"
+        else len({remix_item_group_key(x) for x in enabled_remix})
+    )
+    if manifest.remix.card_mode == "none":
+        nav_mode_desc = "已关闭"
+    elif nav_group_count <= 1:
+        nav_mode_desc = "仅 1 段，自动隐藏顶部导航"
+    else:
+        nav_mode_desc = f"顶部常驻 {nav_group_count} 分段"
     est_total_s = speech_total_s
     src_dur = max(1.0, float(manifest.source.duration_s or 1.0))
     ratio_pct = (est_total_s / src_dur) * 100.0 if manifest.source.duration_s else 0.0
@@ -5184,7 +5223,7 @@ def _write_markdown_deliverables(manifest: ProjectManifest, output_dir: Path) ->
     rmx_lines = [
         f"# {manifest.remix.title}",
         "",
-        f"> 导航模式：`{manifest.remix.card_mode}`（顶部常驻 {est_cards} 分段） | 板块：{len({remix_item_group_key(x) for x in enabled_remix})} 组 | 段落：{len(enabled_remix)} 段 | 预估总长：{_fmt_dur(est_total_s)}（人声 {_fmt_dur(speech_total_s)}，占原片 {ratio_pct:.1f}%） | BGM：`{'开' if manifest.remix.enable_bgm else '关'}` | 音效：`{'开' if manifest.remix.enable_sfx else '关'}`",
+        f"> 导航模式：`{manifest.remix.card_mode}`（{nav_mode_desc}） | 板块：{len({remix_item_group_key(x) for x in enabled_remix})} 组 | 段落：{len(enabled_remix)} 段 | 预估总长：{_fmt_dur(est_total_s)}（人声 {_fmt_dur(speech_total_s)}，占原片 {ratio_pct:.1f}%） | BGM：`{'开' if manifest.remix.enable_bgm else '关'}` | 音效：`{'开' if manifest.remix.enable_sfx else '关'}`",
     ]
     if manifest.remix.editorial_thesis:
         rmx_lines += ["", f"> 总编策展思路：{manifest.remix.editorial_thesis}"]
@@ -5257,7 +5296,7 @@ def run_render_stage(
     fade_ms = int(cfg.get("boundary", {}).get("audio_fade_ms", 25))
     use_vt = _has_videotoolbox()
     published_date = _ensure_published_date(manifest, store)
-    prefer_two_shot = bool(cfg.get("cover", {}).get("prefer_two_shot", True))
+    prefer_two_shot = bool(cfg.get("cover", {}).get("prefer_two_shot", False))
     hero_pool = _build_hero_pool_for_manifest(frame_src, manifest, store, cfg, prefer_two_shot)
 
     rendered_count = 0
@@ -5560,7 +5599,7 @@ def render_single_clip_and_cover(
     fade_ms = int(cfg.get("boundary", {}).get("audio_fade_ms", 25))
     use_vt = _has_videotoolbox()
     published_date = _ensure_published_date(manifest, store)
-    prefer_two_shot = bool(cfg.get("cover", {}).get("prefer_two_shot", True))
+    prefer_two_shot = bool(cfg.get("cover", {}).get("prefer_two_shot", False))
     hero_pool = _build_hero_pool_for_manifest(frame_src, manifest, store, cfg, prefer_two_shot)
     apply_links = bool(manifest.clean_cut.apply_to_clips)
     active_cuts = get_active_delete_spans(manifest, cfg) if apply_links else []

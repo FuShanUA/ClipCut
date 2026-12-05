@@ -111,6 +111,64 @@ def test_batch_clips_endpoint(tmp_path: Path, monkeypatch):
     assert clips[2]["enabled"] is True   # c3 (score 8.0)
 
 
+def test_media_clip_download_content_disposition(tmp_path: Path, monkeypatch):
+    from clipcut.models import ClipItem, MediaSource, ProjectManifest, VideoMetadata
+    from clipcut.receipts import ProjectStore
+    import clipcut.api.server as srv
+
+    clip_file = tmp_path / "01_中文切片.mp4"
+    clip_file.write_bytes(b"CLIP_DATA")
+    store = ProjectStore(tmp_path)
+    manifest = ProjectManifest(
+        project_id="test-download-01",
+        source=MediaSource(
+            work_dir=str(tmp_path),
+            render_video=str(tmp_path / "source.mp4"),
+            analysis_video=str(tmp_path / "source.mp4"),
+            output_dir=str(tmp_path),
+            duration_s=30.0,
+            width=1920,
+            height=1080,
+            fps=30.0,
+        ),
+        metadata=VideoMetadata(
+            original_title="download test",
+            description="",
+            channel="",
+            guest_zh="",
+            channel_zh="",
+            original_theme_zh="",
+            metadata_source="manual",
+        ),
+        clips=[
+            ClipItem(
+                clip_id="c1",
+                index=1,
+                enabled=True,
+                title="中文切片",
+                start_utt=0,
+                end_utt=1,
+                start_s=0.0,
+                end_s=10.0,
+                output_file=str(clip_file),
+            )
+        ],
+    )
+    store.save(manifest)
+    monkeypatch.setattr(srv, "_get_store", lambda pid: store)
+
+    r = client.get("/api/projects/test-download-01/media/clip?clip_id=c1&download=1")
+    assert r.status_code == 200
+    assert r.content == b"CLIP_DATA"
+    disposition = r.headers.get("content-disposition", "")
+    assert disposition.startswith("attachment; filename=")
+    assert "filename*=UTF-8''01_" in disposition
+
+    playback = client.get("/api/projects/test-download-01/media/clip?clip_id=c1")
+    assert playback.status_code == 200
+    assert "content-disposition" not in playback.headers
+
+
 def test_dual_remix_and_compilation_endpoints(tmp_path: Path, monkeypatch):
     from clipcut.models import ProjectManifest, MediaSource, VideoMetadata, ClipItem
     from clipcut.receipts import ProjectStore
@@ -1786,6 +1844,275 @@ def test_publish_persists_draft_on_failure_and_safe_collection_fallback(tmp_path
     )
     assert "--collection" not in seen_cmds[0]
     assert seen_cmds[0][seen_cmds[0].index(str(cc_mp4)) + 1] == "一二三四五六七八九十甲乙丙丁戊己"
+
+
+def test_publish_api_title_validation_and_shorten_endpoint(tmp_path: Path, monkeypatch):
+    import sys
+    from clipcut.models import ClipItem, MediaSource, ProjectManifest, VideoMetadata
+    from clipcut.publish import publishers as pub_mod
+    from clipcut.receipts import ProjectStore
+    import clipcut.api.server as srv
+
+    mp4 = tmp_path / "clips" / "c1.mp4"
+    mp4.parent.mkdir(parents=True, exist_ok=True)
+    mp4.write_bytes(b"mp4")
+    wx_script = tmp_path / "wx.py"
+    bili_script = tmp_path / "bili.py"
+    wx_script.write_text("#!/usr/bin/env python3")
+    bili_script.write_text("#!/usr/bin/env python3")
+
+    store = ProjectStore(tmp_path / "work")
+    m = ProjectManifest(
+        project_id="test-pub-title-api",
+        source=MediaSource(
+            analysis_video=str(mp4),
+            render_video=str(mp4),
+            duration_s=90.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "clips"),
+        ),
+        metadata=VideoMetadata(
+            original_title="Palantir on AI and Technology in Europe",
+            guest_zh="路易斯·莫斯利 (Louis Mosley)",
+        ),
+        clips=[
+            ClipItem(
+                clip_id="c1",
+                index=1,
+                enabled=True,
+                title="Palantir欧洲总裁：欧美AI采用率鸿沟与开放权重模型的未来",
+                start_utt=0,
+                end_utt=1,
+                start_s=0.0,
+                end_s=20.0,
+                output_file=str(mp4),
+            )
+        ],
+    )
+    store.save(m)
+    monkeypatch.setattr(srv, "_get_store", lambda _pid: store)
+    monkeypatch.setattr(pub_mod, "sync_platform_covers_for_target", lambda **kwargs: [])
+    monkeypatch.setattr(pub_mod, "_run_publish_process", lambda *args, **kwargs: (0, ["上传完成 BV1xx411c7mD"]))
+    monkeypatch.setattr(
+        pub_mod,
+        "_get_paths",
+        lambda: {
+            "wechat": {"label": "微信视频号", "python": sys.executable, "script": wx_script},
+            "bilibili": {"label": "B站", "python": sys.executable, "script": bili_script},
+        },
+    )
+
+    # Shorten endpoint returns <= 16 chars even when LLM is mocked off
+    import clipcut.pipeline.verify_and_plan as vap
+
+    class FakeLLM:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def generate_json(self, *args, **kwargs):
+            raise RuntimeError("offline")
+
+    monkeypatch.setattr(vap, "ClipCutLLM", FakeLLM)
+    r_short = client.post(
+        "/api/projects/test-pub-title-api/publish/shorten-wechat-title",
+        json={"title": "Palantir欧洲总裁：欧美AI采用率鸿沟与开放权重模型的未来", "target": "c1"},
+    )
+    assert r_short.status_code == 200
+    d_short = r_short.json()
+    assert 1 <= d_short["length"] <= 16
+    assert len(d_short["wechat_title"]) == d_short["length"]
+
+    # Reject Bilibili title > 80 chars
+    r_bili_over = client.post(
+        "/api/projects/test-pub-title-api/publish",
+        json={
+            "target": "c1",
+            "platforms": ["bilibili"],
+            "title": "超" * 81,
+            "ui_schema": 2,
+        },
+    )
+    assert r_bili_over.status_code == 400
+    assert "80" in r_bili_over.json()["detail"]
+
+    # Reject WeChat title > 16 chars
+    r_wx_over = client.post(
+        "/api/projects/test-pub-title-api/publish",
+        json={
+            "target": "c1",
+            "platforms": ["wechat"],
+            "title": "合法长标题" * 6,
+            "wechat_title": "超" * 17,
+            "ui_schema": 2,
+        },
+    )
+    assert r_wx_over.status_code == 400
+    assert "16" in r_wx_over.json()["detail"]
+
+    # Reject when WeChat is chosen without a <=16 wechat_title and long title > 16
+    r_wx_missing_short = client.post(
+        "/api/projects/test-pub-title-api/publish",
+        json={
+            "target": "c1",
+            "platforms": ["wechat"],
+            "title": "这是一条明显超过十六个字限制的长标题内容",
+            "ui_schema": 2,
+        },
+    )
+    assert r_wx_missing_short.status_code == 400
+
+    # Accept valid 40-char Bilibili title + valid <=16 WeChat title
+    orig_thread = srv.threading.Thread
+
+    class SyncThread:
+        def __init__(self, *args, target=None, daemon=None, **kwargs):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(srv.threading, "Thread", SyncThread)
+    r_ok = client.post(
+        "/api/projects/test-pub-title-api/publish",
+        json={
+            "target": "c1",
+            "platforms": ["bilibili", "wechat"],
+            "title": "Palantir欧洲总裁：欧美AI采用率鸿沟与开放权重模型的未来",
+            "wechat_title": d_short["wechat_title"],
+            "ui_schema": 2,
+        },
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["started"] is True
+
+
+def test_project_store_lazy_init_does_not_create_missing_dirs(tmp_path: Path):
+    from clipcut.models import MediaSource, ProjectManifest, VideoMetadata
+    from clipcut.receipts import ProjectStore
+
+    missing_parent = tmp_path / "missing_parent"
+    wd = missing_parent / ".clipcut" / "p1"
+    store = ProjectStore(wd)
+    assert not missing_parent.exists()
+    assert not wd.exists()
+    assert store.exists() is False
+    assert store.undo_last("r0") is None
+    assert not missing_parent.exists()
+
+    manifest = ProjectManifest(
+        project_id="p1",
+        source=MediaSource(
+            analysis_video=str(tmp_path / "v.mp4"),
+            render_video=str(tmp_path / "v.mp4"),
+            work_dir=str(wd),
+            output_dir=str(missing_parent / "clips"),
+        ),
+        metadata=VideoMetadata(original_title="P1"),
+    )
+    store.save(manifest)
+    assert store.exists() is True
+    assert store.manifest_path.is_file()
+
+    store.log("hello")
+    assert store.log_path.is_file()
+
+    snap_id = store.save_undo_snapshot(manifest, "test")
+    assert (store.undo_dir / f"{snap_id}.json").is_file()
+
+
+def test_list_projects_prunes_stale_registry_without_recreating_dirs(tmp_path: Path, monkeypatch):
+    import json
+    import clipcut.api.server as srv
+    from clipcut.models import MediaSource, ProjectManifest, VideoMetadata
+    from clipcut.receipts import ProjectStore
+
+    reg_path = tmp_path / ".clipcut_registry.json"
+    monkeypatch.setattr(srv, "REGISTRY_PATH", reg_path)
+
+    live_dir = tmp_path / "live_proj" / ".clipcut" / "live-1"
+    live_store = ProjectStore(live_dir)
+    live_manifest = ProjectManifest(
+        project_id="live-1",
+        source=MediaSource(
+            analysis_video=str(tmp_path / "live_proj" / "v.mp4"),
+            render_video=str(tmp_path / "live_proj" / "v.mp4"),
+            work_dir=str(live_dir),
+            output_dir=str(tmp_path / "live_proj" / "clips"),
+        ),
+        metadata=VideoMetadata(original_title="Live Project"),
+    )
+    live_store.save(live_manifest)
+
+    deleted_root = tmp_path / "deleted_proj"
+    stale_dir = deleted_root / ".clipcut" / "stale-1"
+
+    reg_path.write_text(
+        json.dumps(
+            {
+                "live-1": {
+                    "project_id": "live-1",
+                    "work_dir": str(live_dir),
+                    "title": "Live Project",
+                    "video_path": str(tmp_path / "live_proj" / "v.mp4"),
+                },
+                "stale-1": {
+                    "project_id": "stale-1",
+                    "work_dir": str(stale_dir),
+                    "title": "Deleted Project",
+                    "video_path": str(deleted_root / "v.mp4"),
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    r = client.get("/api/projects")
+    assert r.status_code == 200
+    projects = r.json()["projects"]
+    assert [p["project_id"] for p in projects] == ["live-1"]
+    assert not deleted_root.exists()
+
+    updated_reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert "live-1" in updated_reg
+    assert "stale-1" not in updated_reg
+
+
+def test_get_project_stale_entry_returns_404_without_recreating_dir(tmp_path: Path, monkeypatch):
+    import json
+    import clipcut.api.server as srv
+
+    reg_path = tmp_path / ".clipcut_registry.json"
+    monkeypatch.setattr(srv, "REGISTRY_PATH", reg_path)
+
+    deleted_root = tmp_path / "deleted_proj_get"
+    stale_dir = deleted_root / ".clipcut" / "stale-get"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "stale-get": {
+                    "project_id": "stale-get",
+                    "work_dir": str(stale_dir),
+                    "title": "Deleted",
+                    "video_path": str(deleted_root / "v.mp4"),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r = client.get("/api/projects/stale-get")
+    assert r.status_code == 404
+    assert not deleted_root.exists()
+
+
+def test_open_project_nonexistent_video_does_not_create_dir(tmp_path: Path):
+    missing_dir = tmp_path / "nonexistent_dir"
+    r = client.post("/api/projects/open", json={"video_path": str(missing_dir / "v.mp4")})
+    assert r.status_code == 400
+    assert not missing_dir.exists()
+
 
 
 

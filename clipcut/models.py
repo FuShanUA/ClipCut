@@ -173,6 +173,7 @@ class PublishRecord(BaseModel):
 
 class PublishDraft(BaseModel):
     title: str = ""
+    wechat_title: str = ""
     cover_title: str = ""
     desc: str = ""
     tags: list[str] = Field(default_factory=list)

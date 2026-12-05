@@ -38,6 +38,146 @@ PLATFORM_LABELS = {
     "xiaohongshu": "小红书",
 }
 
+BILI_TITLE_MAX_CHARS = 80
+WECHAT_TITLE_MAX_CHARS = 16
+XHS_TITLE_MAX_CHARS = 20
+
+_WECHAT_ALLOWED_RE = re.compile(r"[^0-9A-Za-z\u3400-\u4dbf\u4e00-\u9fff《》：:+?%℃ ]")
+_EDITORIAL_SUFFIX_RE = re.compile(
+    r"[（(]\s*(?:速览混剪|高光混剪|混剪|精选合辑|合辑|精选集|全片净版|净版|精编版)\s*[)）]\s*$"
+)
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[：:，,；;｜|—–\-]|(?<=[\u4e00-\u9fff0-9A-Za-z])(?:与|以及|及|和)(?=[\u4e00-\u9fffA-Za-z]))")
+_WEAK_PREFIX_ROLE_RE = re.compile(
+    r"(?:CEO|CTO|CFO|EVP|VP|创始人|联合创始人|总裁|欧洲总裁|副总裁|执行副总裁|负责人|高管|教授|学者|专家|博士|院士|部长|主席)$",
+    re.IGNORECASE,
+)
+
+
+def clean_wechat_title_chars(text: str) -> str:
+    """Normalize a title to characters permitted by WeChat Channels short title input."""
+    cleaned = str(text or "").replace(",", " ").replace("，", " ")
+    cleaned = _WECHAT_ALLOWED_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _trim_boundary_safe(text: str, max_chars: int) -> str:
+    s = clean_wechat_title_chars(text)
+    if len(s) <= max_chars:
+        return s
+    # Avoid cutting inside an ASCII alphanumeric word when truncating at max_chars
+    cut = s[:max_chars]
+    if (
+        max_chars < len(s)
+        and cut[-1].isascii()
+        and cut[-1].isalnum()
+        and s[max_chars].isascii()
+        and s[max_chars].isalnum()
+    ):
+        idx = max_chars - 1
+        while idx > 0 and cut[idx].isascii() and cut[idx].isalnum():
+            idx -= 1
+        while idx > 0 and cut[idx] == " ":
+            idx -= 1
+        if idx >= 4:
+            cut = cut[: idx + 1]
+    return cut.strip(" ：:+")
+
+
+def smart_shorten_wechat_title_rule(title: str, max_chars: int = WECHAT_TITLE_MAX_CHARS) -> str:
+    """Deterministically distill a long title into a readable WeChat short title (<= max_chars)."""
+    raw = str(title or "").strip()
+    if not raw:
+        return ""
+    raw = _EDITORIAL_SUFFIX_RE.sub("", raw).strip()
+    cleaned = clean_wechat_title_chars(raw)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    brand_prefix = ""
+    main_body = raw
+    colon_match = re.match(r"^([^：:]{2,24})[：:]\s*(.+)$", raw)
+    if colon_match:
+        prefix = colon_match.group(1).strip()
+        body = colon_match.group(2).strip()
+        if body:
+            main_body = body
+            # Extract concise brand/entity token from prefix (e.g. "Palantir欧洲总裁" -> "Palantir")
+            m_brand = re.match(r"^([A-Za-z][A-Za-z0-9.+_-]{1,14}|[\u4e00-\u9fff]{2,6})", prefix)
+            if m_brand:
+                cand_brand = clean_wechat_title_chars(m_brand.group(1))
+                if cand_brand and not _WEAK_PREFIX_ROLE_RE.search(prefix) or (
+                    cand_brand and re.match(r"^[A-Za-z]", cand_brand)
+                ):
+                    brand_prefix = cand_brand
+
+        body_clean = clean_wechat_title_chars(main_body)
+        if brand_prefix and body_clean and brand_prefix.lower() not in body_clean.lower():
+            with_brand = clean_wechat_title_chars(f"{brand_prefix} {body_clean}")
+            if len(with_brand) <= max_chars:
+                return with_brand
+            with_colon = clean_wechat_title_chars(f"{brand_prefix}：{body_clean}")
+            if len(with_colon) <= max_chars:
+                return with_colon
+        if 6 <= len(body_clean) <= max_chars:
+            return body_clean
+
+    clauses = [
+        clean_wechat_title_chars(seg)
+        for seg in _CLAUSE_SPLIT_RE.split(main_body)
+        if clean_wechat_title_chars(seg)
+    ]
+    if not clauses:
+        clauses = [clean_wechat_title_chars(main_body)]
+
+    first = clauses[0]
+    if brand_prefix and brand_prefix.lower() not in first.lower():
+        for sep in ("：", " "):
+            combined = clean_wechat_title_chars(f"{brand_prefix}{sep}{first}")
+            if 6 <= len(combined) <= max_chars:
+                return combined
+
+    for seg in clauses:
+        if 6 <= len(seg) <= max_chars:
+            return seg
+
+    # Shorten the strongest clause by stripping trailing generic noun suffixes before trimming
+    best = next((seg for seg in clauses if len(seg) >= 6), clauses[0])
+    for suffix in ("的未来", "的真相", "的本质", "的底层逻辑", "的深度解析", "全解析"):
+        if best.endswith(suffix) and len(best) - len(suffix) >= 6:
+            best = best[: -len(suffix)].strip()
+            if len(best) <= max_chars:
+                return best
+    if best.endswith("的") and len(best) - 1 >= 6:
+        best = best[:-1].strip()
+    if len(best) <= max_chars:
+        return best
+    return _trim_boundary_safe(best, max_chars) or cleaned[:max_chars]
+
+
+def validate_publish_titles(platforms: list[str], *, title: str, wechat_title: str) -> list[str]:
+    """Validate title presence and platform character limits; returns list of human-readable errors."""
+    t = (title or "").strip()
+    wt = (wechat_title or "").strip()
+    errors: list[str] = []
+    if "bilibili" in platforms:
+        if not t:
+            errors.append("B站标题不能为空")
+        elif len(t) > BILI_TITLE_MAX_CHARS:
+            errors.append(f"B站标题当前 {len(t)} 字，超过 {BILI_TITLE_MAX_CHARS} 字上限")
+    if "wechat" in platforms:
+        if not wt:
+            errors.append("视频号标题不能为空")
+        elif len(wt) > WECHAT_TITLE_MAX_CHARS:
+            errors.append(f"视频号标题当前 {len(wt)} 字，超过 {WECHAT_TITLE_MAX_CHARS} 字上限")
+    if "xiaohongshu" in platforms:
+        if not t:
+            errors.append("小红书标题不能为空")
+        elif len(t) > XHS_TITLE_MAX_CHARS:
+            errors.append(f"小红书标题当前 {len(t)} 字，超过 {XHS_TITLE_MAX_CHARS} 字上限")
+    return errors
+
 _UNCONFIGURED_HINT = "未配置本地上传脚本（请在 config/local.yaml 或环境变量中配置）"
 _ORIG_SUBPROCESS_RUN = subprocess.run
 _LOGIN_PROCS: dict[str, dict[str, Any]] = {}
@@ -1019,6 +1159,7 @@ def publish_to_platforms(
     target: str,
     platforms: list[str],
     title: str | None = None,
+    wechat_title: str | None = None,
     cover_title: str | None = None,
     desc: str | None = None,
     tags: list[str] | None = None,
@@ -1058,6 +1199,33 @@ def publish_to_platforms(
     rid = run_id or f"pub_{uuid.uuid4().hex[:6]}"
     mode_str = "public" if is_public else "draft"
 
+    saved_draft = _get_target_publish_draft(manifest, target)
+    if wechat_title is not None:
+        final_wechat_title = wechat_title.strip()
+    elif (
+        saved_draft
+        and saved_draft.wechat_title.strip()
+        and (not req_title or req_title == (saved_draft.title or "").strip())
+    ):
+        final_wechat_title = saved_draft.wechat_title.strip()
+    elif len(final_title) <= WECHAT_TITLE_MAX_CHARS:
+        final_wechat_title = clean_wechat_title_chars(final_title) or final_title
+    else:
+        final_wechat_title = smart_shorten_wechat_title_rule(final_title)
+
+    paths = _get_paths()
+    selected_platforms = list(dict.fromkeys(p for p in platforms if p in paths))
+    if not selected_platforms:
+        return store.load()
+
+    title_errors = validate_publish_titles(
+        selected_platforms,
+        title=final_title,
+        wechat_title=final_wechat_title,
+    )
+    if title_errors:
+        raise ValueError("；".join(title_errors))
+
     synced_covers = sync_platform_covers_for_target(
         manifest=manifest,
         store=store,
@@ -1069,12 +1237,7 @@ def publish_to_platforms(
     if synced_covers:
         store.log(f"[publish] 已预生成 ClipCut 平台封面: {', '.join(p.name for p in synced_covers)}")
 
-    paths = _get_paths()
     caff_prefix = ["/usr/bin/caffeinate", "-i"] if Path("/usr/bin/caffeinate").exists() else []
-    selected_platforms = list(dict.fromkeys(p for p in platforms if p in paths))
-    if not selected_platforms:
-        return store.load()
-
     started_at = utc_now_iso()
 
     col_arg = (collection or "").strip()
@@ -1083,6 +1246,7 @@ def publish_to_platforms(
         _, _, _, _, _, target_recs = _default_target_metadata(m, target)
         draft = PublishDraft(
             title=final_title,
+            wechat_title=final_wechat_title,
             cover_title=final_cover_title,
             desc=final_desc,
             tags=list(final_tags),
@@ -1109,13 +1273,14 @@ def publish_to_platforms(
                     break
         for plat in selected_platforms:
             label = PLATFORM_LABELS.get(plat, plat)
+            plat_title = final_wechat_title if plat == "wechat" else final_title
             _upsert_record(
                 target_recs,
                 PublishRecord(
                     platform=plat,  # type: ignore[arg-type]
                     status="running",
                     mode=mode_str,  # type: ignore[arg-type]
-                    title=final_title,
+                    title=plat_title,
                     started_at=started_at,
                     updated_at=started_at,
                     progress_pct=0.0,
@@ -1152,7 +1317,7 @@ def publish_to_platforms(
                         platform=plat,  # type: ignore[arg-type]
                         status="error",
                         mode=mode_str,  # type: ignore[arg-type]
-                        title=final_title,
+                        title=final_wechat_title if plat == "wechat" else final_title,
                         started_at=started_at,
                         updated_at=utc_now_iso(),
                         progress_pct=None,
@@ -1177,6 +1342,7 @@ def publish_to_platforms(
 
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
+            plat_title = final_wechat_title if plat == "wechat" else final_title
             if plat == "bilibili":
                 cmd = [
                     *caff_prefix,
@@ -1184,7 +1350,7 @@ def publish_to_platforms(
                     "-u",
                     str(script),
                     str(vpath),
-                    final_title[:80],
+                    final_title,
                     "--no_auto_title",
                     "--cover-title",
                     final_cover_title,
@@ -1216,7 +1382,7 @@ def publish_to_platforms(
                     "-u",
                     str(script),
                     str(vpath),
-                    final_title[:16],
+                    final_wechat_title,
                     "--no_auto_title",
                     "--cover-title",
                     final_cover_title,
@@ -1240,7 +1406,7 @@ def publish_to_platforms(
                     "-u",
                     str(script),
                     str(vpath),
-                    final_title[:20],
+                    final_title,
                     xhs_desc,
                     "1" if is_public else "0",
                 ]
@@ -1260,7 +1426,7 @@ def publish_to_platforms(
                                 platform=plat,  # type: ignore[arg-type]
                                 status="running",
                                 mode=mode_str,  # type: ignore[arg-type]
-                                title=final_title,
+                                title=plat_title,
                                 started_at=started_at,
                                 updated_at=utc_now_iso(),
                                 progress_pct=0.0,
@@ -1319,7 +1485,7 @@ def publish_to_platforms(
                             platform=plat,  # type: ignore[arg-type]
                             status="running",
                             mode=mode_str,  # type: ignore[arg-type]
-                            title=final_title,
+                            title=plat_title,
                             started_at=started_at,
                             updated_at=utc_now_iso(),
                             progress_pct=pct,
@@ -1351,7 +1517,7 @@ def publish_to_platforms(
                                 platform=plat,  # type: ignore[arg-type]
                                 status=done_status,  # type: ignore[arg-type]
                                 mode=mode_str,  # type: ignore[arg-type]
-                                title=final_title,
+                                title=plat_title,
                                 url_or_id=url_id,
                                 started_at=started_at,
                                 updated_at=utc_now_iso(),
@@ -1370,6 +1536,7 @@ def publish_to_platforms(
                                 "target": target,
                                 "file": vpath.name,
                                 "title": final_title,
+                                "wechat_title": final_wechat_title,
                                 "cover_title": final_cover_title,
                                 "collection": col_arg,
                                 "desc_preview": final_desc[:120],
@@ -1393,7 +1560,7 @@ def publish_to_platforms(
                                 platform=plat,  # type: ignore[arg-type]
                                 status="error",
                                 mode=mode_str,  # type: ignore[arg-type]
-                                title=final_title,
+                                title=plat_title,
                                 started_at=started_at,
                                 updated_at=utc_now_iso(),
                                 progress_pct=None,
@@ -1435,7 +1602,7 @@ def publish_to_platforms(
                             platform=plat,  # type: ignore[arg-type]
                             status="error",
                             mode=mode_str,  # type: ignore[arg-type]
-                            title=final_title,
+                            title=plat_title,
                             started_at=started_at,
                             updated_at=utc_now_iso(),
                             progress_pct=None,
@@ -1475,7 +1642,7 @@ def publish_to_platforms(
                         platform=plat,  # type: ignore[arg-type]
                         status="error",
                         mode=mode_str,  # type: ignore[arg-type]
-                        title=final_title,
+                        title=plat_title,
                         started_at=started_at,
                         updated_at=utc_now_iso(),
                         progress_pct=None,
@@ -1572,6 +1739,21 @@ def publish_batch_targets(
                 continue
 
         merged_tags = list(dict.fromkeys(def_tags + clean_extra_tags))[:6] if clean_extra_tags else def_tags
+        saved_draft = _get_target_publish_draft(manifest, tid_str)
+        eff_title = (saved_draft.title.strip() if saved_draft and saved_draft.title.strip() else def_title).strip()
+        if saved_draft and saved_draft.wechat_title.strip():
+            eff_wechat_title = saved_draft.wechat_title.strip()
+        elif "wechat" in target_platforms:
+            from ..pipeline.verify_and_plan import distill_wechat_short_title
+
+            eff_wechat_title, _ = distill_wechat_short_title(
+                eff_title,
+                manifest=manifest,
+                target=tid_str,
+                cfg=load_editorial_config(),
+            )
+        else:
+            eff_wechat_title = smart_shorten_wechat_title_rule(eff_title)
         _emit_progress(tid_str)
 
         try:
@@ -1579,7 +1761,8 @@ def publish_batch_targets(
                 store=store,
                 target=tid_str,
                 platforms=target_platforms,
-                title=def_title,
+                title=eff_title,
+                wechat_title=eff_wechat_title,
                 cover_title=def_cover_title,
                 desc=def_desc,
                 tags=merged_tags,
@@ -1812,7 +1995,16 @@ def reupload_covers_to_platforms(
                 if bili_4x3.is_file():
                     cmd.extend(["--cover-4x3-file", str(bili_4x3)])
             elif plat == "wechat":
-                wechat_title = ((saved_draft.title if saved_draft and saved_draft.title else rec.title) or def_title)[:16]
+                raw_wx_title = (
+                    (saved_draft.wechat_title if saved_draft and saved_draft.wechat_title else "")
+                    or (rec.title if rec.title and len(rec.title.strip()) <= WECHAT_TITLE_MAX_CHARS else "")
+                    or (saved_draft.title if saved_draft and saved_draft.title else def_title)
+                )
+                wechat_title = (
+                    raw_wx_title.strip()
+                    if len(raw_wx_title.strip()) <= WECHAT_TITLE_MAX_CHARS
+                    else smart_shorten_wechat_title_rule(raw_wx_title)
+                )
                 wechat_desc = (saved_draft.desc if saved_draft and saved_draft.desc else def_desc) or def_title
                 cmd = [
                     *caff_prefix,

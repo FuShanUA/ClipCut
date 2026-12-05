@@ -670,6 +670,143 @@ function bindOutsideClickDismiss(dialog: HTMLDialogElement | null, onClose: () =
   };
 }
 
+const BILI_TITLE_MAX = 80;
+const WECHAT_TITLE_MAX = 16;
+const XHS_TITLE_MAX = 20;
+
+const WECHAT_ALLOWED_RE = /[^0-9A-Za-z\u3400-\u4dbf\u4e00-\u9fff《》：:+?%℃ ]/g;
+const EDITORIAL_SUFFIX_RE = /[（(]\s*(?:速览混剪|高光混剪|混剪|精选合辑|合辑|精选集|全片净版|净版|精编版)\s*[)）]\s*$/;
+const WEAK_PREFIX_ROLE_RE = /(?:CEO|CTO|CFO|EVP|VP|创始人|联合创始人|总裁|欧洲总裁|副总裁|执行副总裁|负责人|高管|教授|学者|专家|博士|院士|部长|主席)$/i;
+
+function cleanWechatTitleChars(text: string): string {
+  return String(text || "")
+    .replace(/,|，/g, " ")
+    .replace(WECHAT_ALLOWED_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function trimWechatBoundarySafe(text: string, maxChars = WECHAT_TITLE_MAX): string {
+  const s = cleanWechatTitleChars(text);
+  if (s.length <= maxChars) return s;
+  let cut = s.slice(0, maxChars);
+  const isAlnum = (ch: string) => /^[0-9A-Za-z]$/.test(ch);
+  if (maxChars < s.length && isAlnum(cut[cut.length - 1]) && isAlnum(s[maxChars])) {
+    let idx = maxChars - 1;
+    while (idx > 0 && isAlnum(cut[idx])) idx -= 1;
+    while (idx > 0 && cut[idx] === " ") idx -= 1;
+    if (idx >= 4) cut = cut.slice(0, idx + 1);
+  }
+  return cut.replace(/^[\s：:+]+|[\s：:+]+$/g, "");
+}
+
+function smartShortenWechatTitleLocal(title: string, maxChars = WECHAT_TITLE_MAX): string {
+  let raw = String(title || "").trim();
+  if (!raw) return "";
+  raw = raw.replace(EDITORIAL_SUFFIX_RE, "").trim();
+  const cleaned = cleanWechatTitleChars(raw);
+  if (!cleaned) return "";
+  if (cleaned.length <= maxChars) return cleaned;
+
+  let brandPrefix = "";
+  let mainBody = raw;
+  const colonMatch = raw.match(/^([^：:]{2,24})[：:]\s*(.+)$/);
+  if (colonMatch) {
+    const prefix = colonMatch[1].trim();
+    const body = colonMatch[2].trim();
+    if (body) {
+      mainBody = body;
+      const mBrand = prefix.match(/^([A-Za-z][A-Za-z0-9.+_-]{1,14}|[\u4e00-\u9fff]{2,6})/);
+      if (mBrand) {
+        const candBrand = cleanWechatTitleChars(mBrand[1]);
+        if (candBrand && (!WEAK_PREFIX_ROLE_RE.test(prefix) || /^[A-Za-z]/.test(candBrand))) {
+          brandPrefix = candBrand;
+        }
+      }
+      const bodyClean = cleanWechatTitleChars(mainBody);
+      if (brandPrefix && bodyClean && !bodyClean.toLowerCase().includes(brandPrefix.toLowerCase())) {
+        const withSpace = cleanWechatTitleChars(`${brandPrefix} ${bodyClean}`);
+        if (withSpace.length <= maxChars) return withSpace;
+        const withColon = cleanWechatTitleChars(`${brandPrefix}：${bodyClean}`);
+        if (withColon.length <= maxChars) return withColon;
+      }
+      if (bodyClean.length >= 6 && bodyClean.length <= maxChars) return bodyClean;
+    }
+  }
+
+  const clauses = mainBody
+    .split(/(?:[：:，,；;｜|—–\-]|(?<=[\u4e00-\u9fff0-9A-Za-z])(?:与|以及|及|和)(?=[\u4e00-\u9fffA-Za-z]))/)
+    .map((seg) => cleanWechatTitleChars(seg))
+    .filter(Boolean);
+  if (clauses.length === 0) clauses.push(cleanWechatTitleChars(mainBody));
+
+  const first = clauses[0];
+  if (brandPrefix && !first.toLowerCase().includes(brandPrefix.toLowerCase())) {
+    for (const sep of ["：", " "]) {
+      const combined = cleanWechatTitleChars(`${brandPrefix}${sep}${first}`);
+      if (combined.length >= 6 && combined.length <= maxChars) return combined;
+    }
+  }
+
+  for (const seg of clauses) {
+    if (seg.length >= 6 && seg.length <= maxChars) return seg;
+  }
+
+  let best = clauses.find((seg) => seg.length >= 6) || clauses[0];
+  for (const suffix of ["的未来", "的真相", "的本质", "的底层逻辑", "的深度解析", "全解析"]) {
+    if (best.endsWith(suffix) && best.length - suffix.length >= 6) {
+      best = best.slice(0, best.length - suffix.length).trim();
+      if (best.length <= maxChars) return best;
+    }
+  }
+  if (best.endsWith("的") && best.length - 1 >= 6) {
+    best = best.slice(0, -1).trim();
+  }
+  if (best.length <= maxChars) return best;
+  return trimWechatBoundarySafe(best, maxChars) || cleaned.slice(0, maxChars);
+}
+
+function getPublishTitleErrors(
+  platforms: Record<string, boolean>,
+  title: string,
+  wechatTitle: string
+): Array<{ field: "title" | "wechat_title"; message: string }> {
+  const t = title.trim();
+  const wt = wechatTitle.trim();
+  const errs: Array<{ field: "title" | "wechat_title"; message: string }> = [];
+  if (platforms.bilibili) {
+    if (!t) {
+      errs.push({ field: "title", message: "B站标题不能为空" });
+    } else if (t.length > BILI_TITLE_MAX) {
+      errs.push({
+        field: "title",
+        message: `B站标题当前 ${t.length} 字，超过 ${BILI_TITLE_MAX} 字上限（超出 ${t.length - BILI_TITLE_MAX} 字）`,
+      });
+    }
+  }
+  if (platforms.wechat) {
+    if (!wt) {
+      errs.push({ field: "wechat_title", message: "视频号标题不能为空" });
+    } else if (wt.length > WECHAT_TITLE_MAX) {
+      errs.push({
+        field: "wechat_title",
+        message: `视频号标题当前 ${wt.length} 字，超过 ${WECHAT_TITLE_MAX} 字上限（超出 ${wt.length - WECHAT_TITLE_MAX} 字）`,
+      });
+    }
+  }
+  if (platforms.xiaohongshu) {
+    if (!t) {
+      errs.push({ field: "title", message: "小红书标题不能为空" });
+    } else if (t.length > XHS_TITLE_MAX) {
+      errs.push({
+        field: "title",
+        message: `小红书标题当前 ${t.length} 字，超过 ${XHS_TITLE_MAX} 字上限（超出 ${t.length - XHS_TITLE_MAX} 字）`,
+      });
+    }
+  }
+  return errs;
+}
+
 function formatPublishErrorView(rec: PublishRecord): { errorText: string; solutionText: string } {
   const platLabel = PLAT_LABELS[rec.platform] || rec.platform;
   const rawErr = (rec.error || "").trim();
@@ -960,6 +1097,10 @@ export default function App() {
     xiaohongshu: false,
   });
   const [pubTitle, setPubTitle] = useState("");
+  const [pubWechatTitle, setPubWechatTitle] = useState("");
+  const [pubWechatShortening, setPubWechatShortening] = useState(false);
+  const pubWechatDirtyRef = useRef(false);
+  const pubWechatReqSeqRef = useRef(0);
   const [pubCoverTitle, setPubCoverTitle] = useState("");
   const [pubDesc, setPubDesc] = useState("");
   const [pubDescSuggesting, setPubDescSuggesting] = useState(false);
@@ -3122,6 +3263,7 @@ export default function App() {
 
   function computeDefaultPublishForm(m: ProjectManifest, selId: string): {
     title: string;
+    wechat_title: string;
     cover_title: string;
     desc: string;
     tags: string;
@@ -3170,6 +3312,7 @@ export default function App() {
     }
     return {
       title,
+      wechat_title: smartShortenWechatTitleLocal(title),
       cover_title,
       desc,
       tags,
@@ -3180,6 +3323,7 @@ export default function App() {
 
   function persistCurrentPubForm(patch: {
     title?: string;
+    wechat_title?: string;
     cover_title?: string;
     desc?: string;
     tags?: string;
@@ -3196,6 +3340,7 @@ export default function App() {
       .filter(Boolean);
     savePublishFormDraft(manifest.project_id, tKey, {
       title: patch.title !== undefined ? patch.title : pubTitle,
+      wechat_title: patch.wechat_title !== undefined ? patch.wechat_title : pubWechatTitle,
       cover_title: patch.cover_title !== undefined ? patch.cover_title : pubCoverTitle,
       desc: patch.desc !== undefined ? patch.desc : pubDesc,
       tags: tagsArr,
@@ -3424,6 +3569,48 @@ export default function App() {
     };
   }, [pubLoginWatchPlat, manifest?.project_id, activePublishTarget, jobRunning, activePublishJob, activePublishRecords]);
 
+  async function triggerSmartShortenWechatTitle(
+    sourceTitle: string,
+    targetKey?: string,
+    opts?: { onlyIfNotDirty?: boolean }
+  ) {
+    if (!manifest) return;
+    const raw = sourceTitle.trim();
+    if (!raw) {
+      if (!opts?.onlyIfNotDirty) {
+        setPubWechatTitle("");
+        persistCurrentPubForm({ wechat_title: "" });
+      }
+      return;
+    }
+    const seq = ++pubWechatReqSeqRef.current;
+    setPubWechatShortening(true);
+    try {
+      const res = await api.shortenWechatTitle(manifest.project_id, {
+        title: raw,
+        target: targetKey,
+      });
+      if (seq !== pubWechatReqSeqRef.current) return;
+      if (opts?.onlyIfNotDirty && pubWechatDirtyRef.current) return;
+      const nextWx = (res.wechat_title || smartShortenWechatTitleLocal(raw)).trim();
+      if (!opts?.onlyIfNotDirty) {
+        pubWechatDirtyRef.current = true;
+      }
+      setPubWechatTitle(nextWx);
+      persistCurrentPubForm({ wechat_title: nextWx });
+    } catch {
+      if (seq !== pubWechatReqSeqRef.current) return;
+      if (opts?.onlyIfNotDirty && pubWechatDirtyRef.current) return;
+      const fallbackWx = smartShortenWechatTitleLocal(raw);
+      setPubWechatTitle(fallbackWx);
+      persistCurrentPubForm({ wechat_title: fallbackWx });
+    } finally {
+      if (seq === pubWechatReqSeqRef.current) {
+        setPubWechatShortening(false);
+      }
+    }
+  }
+
   function openPublishModal(preselectPlatform?: string) {
     if (!manifest || !selectedId) return;
     const targetKey = getPublishTargetKey(selectedId);
@@ -3444,7 +3631,19 @@ export default function App() {
     const manifestDraft = getManifestPublishDraft(manifest, targetKey);
     const saved = localDraft || manifestDraft;
 
-    setPubTitle(saved?.title || defaults.title);
+    const initTitle = (saved?.title || defaults.title).trim();
+    const savedWx = (saved?.wechat_title || "").trim();
+    setPubTitle(initTitle);
+    if (savedWx) {
+      pubWechatDirtyRef.current = true;
+      setPubWechatTitle(savedWx);
+    } else {
+      pubWechatDirtyRef.current = false;
+      setPubWechatTitle(smartShortenWechatTitleLocal(initTitle));
+      if (initTitle.length > WECHAT_TITLE_MAX) {
+        void triggerSmartShortenWechatTitle(initTitle, targetKey, { onlyIfNotDirty: true });
+      }
+    }
     setPubCoverTitle(saved?.cover_title || defaults.cover_title);
     setPubDesc(saved && typeof saved.desc === "string" && saved.desc.trim() ? saved.desc : defaults.desc);
     setPubTags(
@@ -3467,13 +3666,18 @@ export default function App() {
     if (!targetKey) return;
     clearPublishFormDraft(manifest.project_id, targetKey);
     const defaults = computeDefaultPublishForm(manifest, selectedId);
+    pubWechatDirtyRef.current = false;
     setPubTitle(defaults.title);
+    setPubWechatTitle(defaults.wechat_title);
     setPubCoverTitle(defaults.cover_title);
     setPubDesc(defaults.desc);
     setPubTags(defaults.tags);
     setPubCollection(defaults.collection);
     setPubCollectionNewMode(false);
     setPubPublic(defaults.is_public);
+    if (defaults.title.length > WECHAT_TITLE_MAX) {
+      void triggerSmartShortenWechatTitle(defaults.title, targetKey, { onlyIfNotDirty: true });
+    }
   }
 
   async function handleSuggestPublishDesc() {
@@ -3513,6 +3717,41 @@ export default function App() {
     batchPublishDialogRef.current?.showModal();
   }
 
+  const pubTitleErrors = useMemo(
+    () => getPublishTitleErrors(pubPlatforms, pubTitle, pubWechatTitle),
+    [pubPlatforms, pubTitle, pubWechatTitle]
+  );
+
+  const batchTitleErrors = useMemo(() => {
+    if (!manifest) return [] as string[];
+    const errs: string[] = [];
+    const chosenClips = manifest.clips.filter((c) => c.enabled && Boolean(c.output_file) && batchClipPick[c.clip_id]);
+    for (const c of chosenClips) {
+      const longT = (c.publish_draft?.title || c.title || c.cover_title || "").trim();
+      const savedWx = (c.publish_draft?.wechat_title || "").trim();
+      const wxT = savedWx || smartShortenWechatTitleLocal(longT);
+      if (batchPlatforms.bilibili) {
+        if (!longT) errs.push(`#${String(c.index).padStart(2, "0")} B站标题不能为空`);
+        else if (longT.length > BILI_TITLE_MAX) {
+          errs.push(`#${String(c.index).padStart(2, "0")} B站标题 ${longT.length} 字（限${BILI_TITLE_MAX}字）`);
+        }
+      }
+      if (batchPlatforms.wechat) {
+        if (!wxT) errs.push(`#${String(c.index).padStart(2, "0")} 视频号标题不能为空`);
+        else if (wxT.length > WECHAT_TITLE_MAX) {
+          errs.push(`#${String(c.index).padStart(2, "0")} 视频号标题 ${wxT.length} 字（限${WECHAT_TITLE_MAX}字）`);
+        }
+      }
+      if (batchPlatforms.xiaohongshu) {
+        if (!longT) errs.push(`#${String(c.index).padStart(2, "0")} 小红书标题不能为空`);
+        else if (longT.length > XHS_TITLE_MAX) {
+          errs.push(`#${String(c.index).padStart(2, "0")} 小红书标题 ${longT.length} 字（限${XHS_TITLE_MAX}字）`);
+        }
+      }
+    }
+    return errs;
+  }, [manifest, batchClipPick, batchPlatforms]);
+
   async function handleConfirmBatchPublish() {
     if (!manifest) return;
     const chosenPlatforms = Object.entries(batchPlatforms)
@@ -3527,6 +3766,10 @@ export default function App() {
       .map((c) => c.clip_id);
     if (chosenTargets.length === 0) {
       setErrorMsg("请至少选择 1 个已渲染的独立切片");
+      return;
+    }
+    if (batchTitleErrors.length > 0) {
+      setErrorMsg(`标题字数未达要求：${batchTitleErrors.join("；")}`);
       return;
     }
     setErrorMsg(null);
@@ -3645,6 +3888,11 @@ export default function App() {
       setErrorMsg("请至少选择一个发布平台");
       return;
     }
+    const titleErrs = getPublishTitleErrors(pubPlatforms, pubTitle, pubWechatTitle);
+    if (titleErrs.length > 0) {
+      setErrorMsg(`标题字数未达要求：${titleErrs.map((e) => e.message).join("；")}`);
+      return;
+    }
     setErrorMsg(null);
     const targetKey =
       selectedId === "REMIX"
@@ -3661,6 +3909,7 @@ export default function App() {
         .filter(Boolean);
       savePublishFormDraft(manifest.project_id, targetKey, {
         title: pubTitle.trim(),
+        wechat_title: pubWechatTitle.trim(),
         cover_title: pubCoverTitle.trim(),
         desc: pubDesc.trim(),
         tags: tagsList,
@@ -3671,6 +3920,7 @@ export default function App() {
         target: targetKey,
         platforms: chosen,
         title: pubTitle.trim(),
+        wechat_title: pubWechatTitle.trim(),
         cover_title: pubCoverTitle.trim(),
         desc: pubDesc.trim(),
         tags: tagsList,
@@ -3780,6 +4030,33 @@ export default function App() {
     }
     return `/api/projects/${manifest.project_id}/media/source`;
   }, [manifest, selectedId, playMode, activeClip]);
+
+  const downloadHref = useMemo(() => {
+    if (!manifest) return "";
+    const base = `/api/projects/${manifest.project_id}/media`;
+    if (selectedId === "REMIX" && manifest.remix.output_file) {
+      return `${base}/remix?download=1&v=${manifest.remix.last_rendered_hash}`;
+    }
+    if (selectedId === "COMPILATION" && manifest.compilation?.output_file) {
+      return `${base}/compilation?download=1&v=${manifest.compilation.last_rendered_hash}`;
+    }
+    if (selectedId === "CLEAN_CUT" && manifest.clean_cut?.output_file) {
+      return `${base}/clean_cut?download=1&v=${manifest.clean_cut.last_rendered_hash}`;
+    }
+    if (activeClip?.output_file) {
+      return `${base}/clip?clip_id=${activeClip.clip_id}&download=1&v=${activeClip.last_rendered_hash}`;
+    }
+    return "";
+  }, [manifest, selectedId, activeClip]);
+
+  const downloadLabel =
+    selectedId === "REMIX"
+      ? "下载混剪"
+      : selectedId === "COMPILATION"
+      ? "下载精选集"
+      : selectedId === "CLEAN_CUT"
+      ? "下载净版"
+      : "下载片段";
 
   const dirtyCount = useMemo(() => {
     if (!manifest) return 0;
@@ -4913,6 +5190,15 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    className="sm"
+                    disabled={!downloadHref}
+                    onClick={() => downloadHref && window.location.assign(downloadHref)}
+                    title="将当前已渲染的片段或成片保存到本地"
+                  >
+                    {downloadLabel}
+                  </button>
+                  <button
+                    type="button"
                     className={`sm ${visualEditing && drawTool === "crop" ? "primary" : ""}`}
                     disabled={jobRunning}
                     onClick={() => openVisualEditor("crop")}
@@ -5436,7 +5722,12 @@ export default function App() {
                       <span style={{ color: "#fca5a5", fontSize: 12, width: 56, fontWeight: 600 }}>净版标题</span>
                       <input
                         type="text"
-                        style={{ flex: 1, fontWeight: 600, color: "#fee2e2" }}
+                        style={{
+                          flex: 1,
+                          fontWeight: 600,
+                          color: "#fee2e2",
+                          border: titleDraft.trim().length > BILI_TITLE_MAX ? "1px solid #ef4444" : undefined,
+                        }}
                         value={titleDraft}
                         onChange={(e) => setTitleDraft(e.target.value)}
                         onBlur={() =>
@@ -5445,6 +5736,16 @@ export default function App() {
                           handlePatchCleanCut({ title: titleDraft.trim() })
                         }
                       />
+                      <span
+                        style={{
+                          fontSize: 11,
+                          flexShrink: 0,
+                          fontWeight: titleDraft.trim().length > BILI_TITLE_MAX ? 700 : 400,
+                          color: titleDraft.trim().length > BILI_TITLE_MAX ? "#f87171" : "var(--text-2)",
+                        }}
+                      >
+                        {titleDraft.trim().length}/{BILI_TITLE_MAX}
+                      </span>
                       <button
                         type="button"
                         className="sm"
@@ -6299,7 +6600,11 @@ export default function App() {
                       <span style={{ color: "var(--text-2)", fontSize: 12, width: 56 }}>混剪标题</span>
                       <input
                         type="text"
-                        style={{ flex: 1, fontWeight: 600 }}
+                        style={{
+                          flex: 1,
+                          fontWeight: 600,
+                          border: titleDraft.trim().length > BILI_TITLE_MAX ? "1px solid #ef4444" : undefined,
+                        }}
                         value={titleDraft}
                         onChange={(e) => setTitleDraft(e.target.value)}
                         onBlur={() =>
@@ -6308,6 +6613,16 @@ export default function App() {
                           handlePatchRemix({ title: titleDraft.trim() })
                         }
                       />
+                      <span
+                        style={{
+                          fontSize: 11,
+                          flexShrink: 0,
+                          fontWeight: titleDraft.trim().length > BILI_TITLE_MAX ? 700 : 400,
+                          color: titleDraft.trim().length > BILI_TITLE_MAX ? "#f87171" : "var(--text-2)",
+                        }}
+                      >
+                        {titleDraft.trim().length}/{BILI_TITLE_MAX}
+                      </span>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
                       <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
@@ -6572,7 +6887,11 @@ export default function App() {
                       <span style={{ color: "var(--text-2)", fontSize: 12, width: 56 }}>精选集名</span>
                       <input
                         type="text"
-                        style={{ flex: 1, fontWeight: 600 }}
+                        style={{
+                          flex: 1,
+                          fontWeight: 600,
+                          border: titleDraft.trim().length > BILI_TITLE_MAX ? "1px solid #ef4444" : undefined,
+                        }}
                         value={titleDraft}
                         onChange={(e) => setTitleDraft(e.target.value)}
                         onBlur={() =>
@@ -6581,6 +6900,16 @@ export default function App() {
                           handlePatchCompilation({ title: titleDraft.trim() })
                         }
                       />
+                      <span
+                        style={{
+                          fontSize: 11,
+                          flexShrink: 0,
+                          fontWeight: titleDraft.trim().length > BILI_TITLE_MAX ? 700 : 400,
+                          color: titleDraft.trim().length > BILI_TITLE_MAX ? "#f87171" : "var(--text-2)",
+                        }}
+                      >
+                        {titleDraft.trim().length}/{BILI_TITLE_MAX}
+                      </span>
                       <button
                         type="button"
                         className="sm"
@@ -6930,7 +7259,11 @@ export default function App() {
                       <span style={{ color: "var(--text-2)", fontSize: 12, width: 56 }}>切片标题</span>
                       <input
                         type="text"
-                        style={{ flex: 1, fontWeight: 600 }}
+                        style={{
+                          flex: 1,
+                          fontWeight: 600,
+                          border: titleDraft.trim().length > BILI_TITLE_MAX ? "1px solid #ef4444" : undefined,
+                        }}
                         value={titleDraft}
                         onChange={(e) => setTitleDraft(e.target.value)}
                         onBlur={() =>
@@ -6939,6 +7272,16 @@ export default function App() {
                           handlePatchClip(activeClip.clip_id, { title: titleDraft.trim() })
                         }
                       />
+                      <span
+                        style={{
+                          fontSize: 11,
+                          flexShrink: 0,
+                          fontWeight: titleDraft.trim().length > BILI_TITLE_MAX ? 700 : 400,
+                          color: titleDraft.trim().length > BILI_TITLE_MAX ? "#f87171" : "var(--text-2)",
+                        }}
+                      >
+                        {titleDraft.trim().length}/{BILI_TITLE_MAX}
+                      </span>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
                       <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
@@ -8011,29 +8354,132 @@ export default function App() {
             })}
           </div>
 
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 12, color: "var(--text-2)" }}>
-                发布标题（视频标题；视频号限16字 · 小红书限20字自动截断）
-              </span>
-              <span
-                style={{
-                  fontSize: 11,
-                  color: pubPlatforms.wechat && pubTitle.trim().length > 16 ? "#fcd34d" : "var(--text-2)",
-                }}
-              >
-                {pubTitle.trim().length} 字
-              </span>
-            </div>
-            <input
-              type="text"
-              value={pubTitle}
-              onChange={(e) => {
-                setPubTitle(e.target.value);
-                persistCurrentPubForm({ title: e.target.value });
-              }}
-            />
-          </label>
+          {(() => {
+            const pubTitleLen = pubTitle.trim().length;
+            const pubWxLen = pubWechatTitle.trim().length;
+            const longTitleErr = pubTitleErrors.some((e) => e.field === "title");
+            const wechatTitleErr = pubTitleErrors.some((e) => e.field === "wechat_title");
+            const titleOver80 = pubTitleLen > BILI_TITLE_MAX;
+            const xhsOver20 = Boolean(pubPlatforms.xiaohongshu) && pubTitleLen > XHS_TITLE_MAX;
+            const wxOver16 = pubWxLen > WECHAT_TITLE_MAX;
+            return (
+              <>
+                <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                      发布标题（长标题 · B站限80字；小红书限20字）
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: titleOver80 || xhsOver20 || longTitleErr ? 700 : 400,
+                        color: titleOver80 || xhsOver20 || longTitleErr ? "#f87171" : "var(--text-2)",
+                      }}
+                    >
+                      {pubTitleLen} / {BILI_TITLE_MAX} 字
+                      {titleOver80 ? `（B站超字数 +${pubTitleLen - BILI_TITLE_MAX}）` : ""}
+                      {!titleOver80 && xhsOver20 ? `（小红书超限 +${pubTitleLen - XHS_TITLE_MAX}）` : ""}
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    value={pubTitle}
+                    style={{
+                      border:
+                        titleOver80 || longTitleErr
+                          ? "1px solid #ef4444"
+                          : undefined,
+                    }}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setPubTitle(next);
+                      if (!pubWechatDirtyRef.current) {
+                        const autoWx = smartShortenWechatTitleLocal(next);
+                        setPubWechatTitle(autoWx);
+                        persistCurrentPubForm({ title: next, wechat_title: autoWx });
+                      } else {
+                        persistCurrentPubForm({ title: next });
+                      }
+                    }}
+                  />
+                </label>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                      视频号标题（限16字 · 基于长标题智能截短）
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: wxOver16 || wechatTitleErr ? 700 : 400,
+                          color: wxOver16 || wechatTitleErr ? "#f87171" : "var(--text-2)",
+                        }}
+                      >
+                        {pubWxLen} / {WECHAT_TITLE_MAX} 字
+                        {wxOver16 ? `（超出 ${pubWxLen - WECHAT_TITLE_MAX} 字）` : ""}
+                        {pubPlatforms.wechat && pubWxLen === 0 ? "（不能为空）" : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={pubWechatShortening || !pubTitle.trim()}
+                        onClick={() =>
+                          void triggerSmartShortenWechatTitle(
+                            pubTitle,
+                            activePublishTarget || undefined,
+                            { onlyIfNotDirty: false }
+                          )
+                        }
+                        title="根据上方长标题调用 AI 智能精炼为不超过 16 字的视频号短标题"
+                      >
+                        {pubWechatShortening ? "截短中..." : "AI 智能截短"}
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    aria-label="视频号标题"
+                    placeholder="基于长标题智能截短（限16字）"
+                    value={pubWechatTitle}
+                    style={{
+                      border:
+                        wxOver16 || wechatTitleErr
+                          ? "1px solid #ef4444"
+                          : undefined,
+                    }}
+                    onChange={(e) => {
+                      const nextWx = e.target.value;
+                      pubWechatDirtyRef.current = true;
+                      setPubWechatTitle(nextWx);
+                      persistCurrentPubForm({ wechat_title: nextWx });
+                    }}
+                  />
+                </div>
+
+                {pubTitleErrors.length > 0 && (
+                  <div
+                    role="alert"
+                    style={{
+                      background: "rgba(239, 68, 68, 0.12)",
+                      border: "1px solid rgba(239, 68, 68, 0.5)",
+                      color: "#fca5a5",
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>标题不符合字数要求，达到要求后才可发送：</div>
+                    {pubTitleErrors.map((err, idx) => (
+                      <div key={idx}>• {err.message}</div>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-2)" }}>封面标题（仅渲染在封面图上，可与发布标题不同）</span>
@@ -8119,7 +8565,23 @@ export default function App() {
           <form method="dialog">
             <button type="submit">取消</button>
           </form>
-          <button type="button" className="primary" onClick={handleConfirmPublish}>
+          <button
+            type="button"
+            className="primary"
+            disabled={
+              pubTitleErrors.length > 0 ||
+              Object.values(pubPlatforms).every((v) => !v) ||
+              pubWechatShortening
+            }
+            title={
+              pubTitleErrors.length > 0
+                ? pubTitleErrors.map((e) => e.message).join("；")
+                : Object.values(pubPlatforms).every((v) => !v)
+                ? "请至少选择一个发布平台"
+                : "开始上传至所选平台"
+            }
+            onClick={handleConfirmPublish}
+          >
             开始上传
           </button>
         </div>
@@ -8253,6 +8715,11 @@ export default function App() {
                     selectedStandaloneClips.map((c) => {
                       const ready = Boolean(c.output_file);
                       const checked = ready && Boolean(batchClipPick[c.clip_id]);
+                      const longT = (c.publish_draft?.title || c.title || c.cover_title || "").trim();
+                      const wxT = (c.publish_draft?.wechat_title || "").trim() || smartShortenWechatTitleLocal(longT);
+                      const biliErr = Boolean(batchPlatforms.bilibili) && (!longT || longT.length > BILI_TITLE_MAX);
+                      const wxErr = Boolean(batchPlatforms.wechat) && (!wxT || wxT.length > WECHAT_TITLE_MAX);
+                      const xhsErr = Boolean(batchPlatforms.xiaohongshu) && (!longT || longT.length > XHS_TITLE_MAX);
                       return (
                         <label
                           key={c.clip_id}
@@ -8264,22 +8731,36 @@ export default function App() {
                             padding: "5px 8px",
                             borderRadius: 6,
                             background: "var(--bg-2)",
+                            border:
+                              checked && (biliErr || wxErr || xhsErr)
+                                ? "1px solid rgba(239, 68, 68, 0.55)"
+                                : undefined,
                             opacity: ready ? 1 : 0.5,
                             cursor: ready ? "pointer" : "not-allowed",
                           }}
                         >
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                            <input
-                              type="checkbox"
-                              disabled={!ready}
-                              checked={checked}
-                              onChange={(e) =>
-                                setBatchClipPick((prev) => ({ ...prev, [c.clip_id]: e.target.checked }))
-                              }
-                            />
-                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              #{String(c.index).padStart(2, "0")} {c.title}
-                            </span>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                              <input
+                                type="checkbox"
+                                disabled={!ready}
+                                checked={checked}
+                                onChange={(e) =>
+                                  setBatchClipPick((prev) => ({ ...prev, [c.clip_id]: e.target.checked }))
+                                }
+                              />
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                #{String(c.index).padStart(2, "0")} {longT}
+                              </span>
+                            </div>
+                            <div style={{ display: "flex", gap: 10, paddingLeft: 24, fontSize: 11, color: "var(--text-2)", flexWrap: "wrap" }}>
+                              <span style={{ color: biliErr || xhsErr ? "#f87171" : undefined }}>
+                                B站 {longT.length}/{BILI_TITLE_MAX}字
+                              </span>
+                              <span style={{ color: wxErr ? "#f87171" : undefined }}>
+                                视频号：{wxT || "空"}（{wxT.length}/{WECHAT_TITLE_MAX}字）
+                              </span>
+                            </div>
                           </div>
                           <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
                             {!ready && <span className="tag dirty">未渲染·跳过</span>}
@@ -8308,6 +8789,26 @@ export default function App() {
                 <input type="checkbox" checked={batchPublic} onChange={(e) => setBatchPublic(e.target.checked)} />
                 <span>公开发布（不勾选则安全模式：存草稿 / 仅自己可见）</span>
               </label>
+
+              {batchTitleErrors.length > 0 && (
+                <div
+                  role="alert"
+                  style={{
+                    background: "rgba(239, 68, 68, 0.12)",
+                    border: "1px solid rgba(239, 68, 68, 0.5)",
+                    color: "#fca5a5",
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <div style={{ fontWeight: 600 }}>以下切片标题未达到字数要求，修正后才可批量发送：</div>
+                  {batchTitleErrors.map((msg, idx) => (
+                    <div key={idx}>• {msg}</div>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="dialog-foot">
               <form method="dialog">
@@ -8320,8 +8821,11 @@ export default function App() {
                 className="primary"
                 disabled={
                   batchSubmitting ||
+                  batchTitleErrors.length > 0 ||
+                  Object.values(batchPlatforms).every((v) => !v) ||
                   selectedStandaloneClips.filter((c) => c.output_file && batchClipPick[c.clip_id]).length === 0
                 }
+                title={batchTitleErrors.length > 0 ? batchTitleErrors.join("；") : undefined}
                 onClick={handleConfirmBatchPublish}
               >
                 {batchSubmitting

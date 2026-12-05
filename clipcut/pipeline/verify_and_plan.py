@@ -915,6 +915,89 @@ def distill_target_publish_description(
     return final_desc
 
 
+def distill_wechat_short_title(
+    title: str,
+    *,
+    manifest: ProjectManifest | None = None,
+    target: str = "",
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Smart-shorten a long Chinese/English title into a <=16-char WeChat Channels title.
+
+    Returns `(short_title, source)` where source is `"original" | "llm" | "rule"`.
+    """
+    from ..publish.publishers import (
+        WECHAT_TITLE_MAX_CHARS,
+        clean_wechat_title_chars,
+        smart_shorten_wechat_title_rule,
+    )
+
+    raw = str(title or "").strip()
+    if not raw:
+        return "", "original"
+    cleaned_raw = clean_wechat_title_chars(raw)
+    if cleaned_raw and len(cleaned_raw) <= WECHAT_TITLE_MAX_CHARS:
+        return cleaned_raw, "original"
+
+    fallback = smart_shorten_wechat_title_rule(raw, max_chars=WECHAT_TITLE_MAX_CHARS)
+    resolved_cfg = cfg or {}
+    models_cfg = resolved_cfg.get("models", {})
+    text_provider = models_cfg.get("text_provider", "dashscope")
+    text_model = models_cfg.get("text_model", "qwen3.8-max")
+    text_fallbacks = list(models_cfg.get("text_fallback_models") or DEFAULT_TEXT_FALLBACK_MODELS)
+
+    guest = ""
+    theme = ""
+    target_hint = ""
+    if manifest is not None:
+        guest = (manifest.metadata.guest_zh or "").strip()
+        theme = (manifest.metadata.original_theme_zh or manifest.metadata.original_title or "").strip()
+        if target and target not in ("clean_cut", "remix", "compilation"):
+            clip_obj = next((c for c in manifest.clips if c.clip_id == target), None)
+            if clip_obj and clip_obj.summary:
+                target_hint = clip_obj.summary.strip()[:120]
+
+    ctx_lines = [f"- 长标题: {raw}"]
+    if guest:
+        ctx_lines.append(f"- 嘉宾: {guest}")
+    if theme:
+        ctx_lines.append(f"- 节目主题: {theme}")
+    if target_hint:
+        ctx_lines.append(f"- 内容摘要: {target_hint}")
+
+    prompt = (
+        "请将下面的视频长标题智能精炼为【微信视频号短标题】，严格满足字数与标点规范：\n\n"
+        + "\n".join(ctx_lines)
+        + "\n\n【硬性要求】\n"
+        f"- 必须严格不超过 {WECHAT_TITLE_MAX_CHARS} 个字符（含汉字、英文字母、数字、空格与标点，建议 8~15 字），绝对禁止截断半句话或半个英文单词；\n"
+        "- 保留长标题的核心主体、关键矛盾或结论，不要变成空洞口号；去掉“（速览混剪）”“（净版）”“某某高管：”等冗余前缀后缀；\n"
+        "- 仅可使用汉字、英文字母、数字、空格、书名号《》、中文冒号：、加号+、问号?、百分号%；禁用逗号、顿号、破折号、竖线；\n"
+        '- 仅输出合法 JSON：{"wechat_title": "..."}'
+    )
+    try:
+        llm = ClipCutLLM(models_cfg)
+        res = llm.generate_json(
+            prompt=prompt,
+            model=text_model,
+            provider=text_provider,
+            fallback_models=text_fallbacks,
+            system_instruction="你是资深科技财经短视频总编，擅长提炼精准且不超过16字的视频号短标题，只输出合法 JSON。",
+            temperature=0.2,
+            max_output_tokens=256,
+        )
+        parsed = res.parsed if isinstance(res.parsed, dict) else {}
+        cand = clean_wechat_title_chars(str(parsed.get("wechat_title") or ""))
+        if 4 <= len(cand) <= WECHAT_TITLE_MAX_CHARS:
+            return cand, "llm"
+        if len(cand) > WECHAT_TITLE_MAX_CHARS:
+            shortened_cand = smart_shorten_wechat_title_rule(cand, max_chars=WECHAT_TITLE_MAX_CHARS)
+            if 4 <= len(shortened_cand) <= WECHAT_TITLE_MAX_CHARS:
+                return shortened_cand, "llm"
+    except Exception:
+        pass
+    return fallback, "rule"
+
+
 def resolve_remix_source_mode(manifest: ProjectManifest) -> str:
     """Resolve effective Remix source mode: compilation (default) | manual_clips | prompt | ai_auto."""
     raw = str(getattr(manifest.remix, "source_mode", "compilation") or "compilation").strip().lower()
@@ -1030,9 +1113,19 @@ def compute_remix_render_hash(manifest: ProjectManifest) -> str:
         if item_bp != proj_bp:
             entry["blur_regions"] = item_bp
         item_entries.append(entry)
+    if r.card_mode == "every":
+        nav_seg_count = len(enabled_items)
+    else:
+        nav_seg_count = len(
+            {(it.group_label or "").strip() or (it.theme_id or "").strip() or it.remix_id for it in enabled_items}
+        )
+    effective_top_nav = bool(
+        nav_fields["nav_style"] in ("top_nav", "both") and r.card_mode != "none" and nav_seg_count > 1
+    )
     payload: dict[str, Any] = {
         "video": manifest.source.render_video,
         "card_template": "v6-top-nav-bar" if nav_fields["nav_style"] in ("top_nav", "both") else "v6-title-card",
+        "effective_top_nav": effective_top_nav,
         **nav_fields,
         "channel_zh": manifest.metadata.channel_zh or manifest.metadata.channel,
         "guest_zh": manifest.metadata.guest_zh,
@@ -1090,9 +1183,11 @@ def compute_compilation_render_hash(manifest: ProjectManifest) -> str:
         if (sp_payload := splice_hash_payload(resolve_clip_splice_spans(c, manifest))) is not None:
             entry["splice_spans"] = sp_payload
         clip_entries.append(entry)
+    effective_top_nav = bool(nav_fields["nav_style"] in ("top_nav", "both") and len(enabled_clips) > 1)
     payload: dict[str, Any] = {
         "video": manifest.source.render_video,
         "nav_template": "v6-top-nav-bar" if nav_fields["nav_style"] in ("top_nav", "both") else "v6-title-card",
+        "effective_top_nav": effective_top_nav,
         **nav_fields,
         "channel_zh": manifest.metadata.channel_zh or manifest.metadata.channel,
         "guest_zh": manifest.metadata.guest_zh,
@@ -1362,7 +1457,7 @@ def _consolidate_adjacent_candidates(
     chapters = manifest.metadata.chapters or []
     dur_total = float(manifest.source.duration_s or 0.0)
     avg_ch_s = (dur_total / len(chapters)) if chapters and dur_total > 0 else 0.0
-    is_dense_chapters = len(chapters) > 18 or (len(chapters) > 0 and avg_ch_s < 150.0)
+    is_dense_chapters = len(chapters) > 18 or (len(chapters) >= 12 and avg_ch_s < 150.0) or (len(chapters) >= 4 and avg_ch_s < 90.0)
 
     ordered = sorted(cands, key=lambda c: (c.start_utt, c.end_utt))
     consolidated: list[Candidate] = []
@@ -1449,9 +1544,10 @@ REMIX_SYSTEM = """你是顶级财经与科技视频总编，负责把一部深�
 核心策展原则：
 1. 精选策展，不做全片简介：宁缺毋滥，主动舍弃平淡、常规历史回顾或重复段落（填入 dropped_clips），绝不为了覆盖每条切片而均匀切碎。
 2. 宏观立意优先，严禁“把载体当主张”：结合全片主题、章节标题与前情话题地图提炼宏观核心命题。嘉宾常借具体部门/产品/生活案例（如借 HR 问卷或代码库分析演示“超越简单问数的企业决策 AI 能力”）论证更大的技术或商业判断；板块标题与卡片文案必须提炼宏观核心观点，绝不能把表层举例场景写成嘉宾对该领域的主张。
-3. 非均匀弹性节奏与完整叙事单元：不需要开场 Hook。按内容性质自然伸缩——独立尖锐论断（punchline，约 8~22 秒）、设问与完整论证（qa_argument，约 25~65 秒，严禁只留问题不给答案）、完整案例演示（case_demo，约 35~85 秒，含场景前提、反直觉转折与价值落点）。
-4. 主题板块聚合插卡：每个主题板块（theme）可串联 1~2 段紧密衔接的小节并共用同一张板块转场卡片，避免频繁黑屏打断叙事。
-5. 严格基于给定字幕句号选段，总时长严格不超过原片总时长的 1/10。严格输出合法 JSON。"""
+3. 标题-正文严格一致与立场忠实：所有标题（segment_title / card_title / group_label / remix_title）提及的概念、对比与实体必须真实出现在最终选中的台词区间内；严格区分主持人提问靶子与嘉宾本人原话表态，不强加未说出的点名批评，不拔高克制表述。
+4. 非均匀弹性节奏与完整叙事单元：不需要开场 Hook。按内容性质自然伸缩——独立尖锐论断（punchline，约 8~22 秒）、设问与完整论证（qa_argument，约 25~65 秒，严禁只留问题不给答案）、完整案例演示（case_demo，约 35~85 秒，含场景前提、反直觉转折与价值落点）。在预算允许时合理分配各主题时长，避免第一段独占全部预算导致后续主题被裁。
+5. 主题板块聚合插卡：每个主题板块（theme）可串联 1~2 段紧密衔接的小节并共用同一张板块转场卡片，避免频繁黑屏打断叙事。
+6. 严格基于给定字幕句号选段，总时长严格不超过原片总时长的 1/10。严格输出合法 JSON。"""
 
 
 def _fmt_ts(sec: float) -> str:
@@ -1605,52 +1701,20 @@ def _blocked_utterance_ids(utterances: list[Utterance], cut_spans: list[tuple[fl
     return blocked
 
 
-def _build_remix_macro_prompt(
+def _remix_theme_key(theme_id: str, group_label: str, fallback: str) -> str:
+    return theme_id.strip() or group_label.strip() or fallback
+
+
+def _build_remix_candidate_blocks(
     manifest: ProjectManifest,
-    cfg: dict[str, Any],
     enabled_clips: list[ClipItem],
     clip_bounds: dict[str, tuple[int, int]],
+    *,
     user_filtered: bool = True,
     blocked_utts: set[int] | None = None,
-) -> tuple[str, int, int, float]:
+) -> list[str]:
     utts = manifest.utterances
     blocked = blocked_utts or set()
-    r_cfg = cfg.get("remix", {})
-    src_dur = max(60.0, float(manifest.source.duration_s or 600.0))
-    max_ratio = float(r_cfg.get("max_duration_ratio", 0.10))
-    min_ratio = float(r_cfg.get("target_min_ratio", 0.065))
-    hard_cap_s = src_dur * max_ratio
-    target_max = max(35, int(round(hard_cap_s)))
-    target_min = max(25, int(round(src_dur * min_ratio)))
-    max_excerpt_s = float(r_cfg.get("max_excerpt_seconds", 90))
-    max_themes_cfg = int(r_cfg.get("max_themes", 6))
-    max_excerpts_cfg = int(r_cfg.get("max_excerpts", 12))
-
-    est_max_themes = min(max_themes_cfg, max(2, int(round(target_max / 65))))
-    est_min_themes = max(2, min(est_max_themes, est_max_themes - 2))
-    est_max_excerpts = min(max_excerpts_cfg, max(3, int(round(target_max / 34))))
-    est_min_excerpts = max(2, min(est_max_excerpts, int(round(target_max / 60))))
-
-    ch_lines = [
-        f"- Ch{ch.index:02d} ({_fmt_ts(ch.start_s)}–{_fmt_ts(ch.end_s)}): {ch.title}"
-        for ch in manifest.metadata.chapters
-    ]
-    topic_clip_map: dict[str, str] = {}
-    for c in enabled_clips:
-        for t in manifest.topic_map:
-            if not (t.end_utt < c.start_utt or t.start_utt > c.end_utt):
-                topic_clip_map.setdefault(t.topic_id, c.clip_id)
-
-    tm_lines = []
-    for t in manifest.topic_map:
-        if t.is_filler:
-            continue
-        link = t.selected_clip_id or topic_clip_map.get(t.topic_id) or "未单切(可作同章前情)"
-        tm_lines.append(
-            f"- {t.topic_id} [{link}] u{t.start_utt}..u{t.end_utt} ({_fmt_ts(t.start_s)}–{_fmt_ts(t.end_s)}) "
-            f"| 章节:{t.chapter_title or '无'} | {t.title} — {t.summary}"
-        )
-
     blocks: list[str] = []
     for c in enabled_clips:
         allowed_lo, allowed_hi = clip_bounds[c.clip_id]
@@ -1667,7 +1731,7 @@ def _build_remix_macro_prompt(
                 emitted_skip = False
                 u = utts[uid]
                 dur_u = max(0.5, u.end_s - u.start_s)
-                lines.append(f"  [句号={u.id} | 单句长{dur_u:.1f}s] {u.zh or u.en}")
+                lines.append(f"  [句号={u.id} | {_fmt_ts(u.start_s)} | 单句长{dur_u:.1f}s] {u.zh or u.en}")
             lines.append(f"  [切片正文（句号 {c.start_utt}..{c.end_utt}）]")
             emitted_skip = False
         for uid in range(c.start_utt, allowed_hi + 1):
@@ -1680,7 +1744,7 @@ def _build_remix_macro_prompt(
             u = utts[uid]
             dur_u = max(0.5, u.end_s - u.start_s)
             sig = f" <<{','.join(u.signal_tags)}>>" if u.signal_tags else ""
-            lines.append(f"  [句号={u.id} | 单句长{dur_u:.1f}s] {u.zh or u.en}{sig}")
+            lines.append(f"  [句号={u.id} | {_fmt_ts(u.start_s)} | 单句长{dur_u:.1f}s] {u.zh or u.en}{sig}")
 
         mm_note = c.multimodal_status if c.multimodal_status != "not_required" else "未需复核"
         blocks.append(
@@ -1704,7 +1768,7 @@ def _build_remix_macro_prompt(
                 emitted_skip = False
                 u = utts[uid]
                 dur_u = max(0.5, u.end_s - u.start_s)
-                lines.append(f"  [句号={u.id} | 单句长{dur_u:.1f}s] {u.zh or u.en}")
+                lines.append(f"  [句号={u.id} | {_fmt_ts(u.start_s)} | 单句长{dur_u:.1f}s] {u.zh or u.en}")
             if not any("[句号=" in ln for ln in lines):
                 continue
             blocks.append(
@@ -1712,6 +1776,101 @@ def _build_remix_macro_prompt(
                 f"- 简介: {p.summary}\n"
                 + "\n".join(lines)
             )
+    return blocks
+
+
+def _compute_remix_budget_params(
+    manifest: ProjectManifest,
+    cfg: dict[str, Any],
+    enabled_clips: list[ClipItem],
+    *,
+    user_filtered: bool = True,
+) -> dict[str, Any]:
+    r_cfg = cfg.get("remix", {})
+    src_dur = max(60.0, float(manifest.source.duration_s or 600.0))
+    max_ratio = float(r_cfg.get("max_duration_ratio", 0.10))
+    min_ratio = float(r_cfg.get("target_min_ratio", 0.065))
+    hard_cap_s = src_dur * max_ratio
+    target_max = max(35, int(round(hard_cap_s)))
+    target_min = max(25, int(round(src_dur * min_ratio)))
+    max_excerpt_s = float(r_cfg.get("max_excerpt_seconds", 90))
+    max_themes_cfg = int(r_cfg.get("max_themes", 6))
+    max_excerpts_cfg = int(r_cfg.get("max_excerpts", 12))
+
+    est_max_themes = min(max_themes_cfg, max(2, int(round(target_max / 65))))
+    est_min_themes = max(2, min(est_max_themes, est_max_themes - 2))
+    est_max_excerpts = min(max_excerpts_cfg, max(3, int(round(target_max / 34))))
+    est_min_excerpts = max(2, min(est_max_excerpts, int(round(target_max / 60))))
+
+    pool_count = 0 if user_filtered else len(manifest.remix_only_pool)
+    multi_theme_budget = est_min_themes >= 2 and (len(enabled_clips) + pool_count) >= 2 and hard_cap_s >= 70.0
+    per_theme_budget_s = max(30, int((hard_cap_s - est_min_themes * 1.5) / max(1, est_min_themes)))
+    prompt_seg_cap_s = min(int(max_excerpt_s), max(45, int(hard_cap_s * 0.55)))
+    return {
+        "src_dur": src_dur,
+        "hard_cap_s": hard_cap_s,
+        "target_max": target_max,
+        "target_min": target_min,
+        "max_excerpt_s": max_excerpt_s,
+        "est_max_themes": est_max_themes,
+        "est_min_themes": est_min_themes,
+        "est_max_excerpts": est_max_excerpts,
+        "est_min_excerpts": est_min_excerpts,
+        "multi_theme_budget": multi_theme_budget,
+        "per_theme_budget_s": per_theme_budget_s,
+        "prompt_seg_cap_s": prompt_seg_cap_s,
+    }
+
+
+def _build_remix_macro_prompt(
+    manifest: ProjectManifest,
+    cfg: dict[str, Any],
+    enabled_clips: list[ClipItem],
+    clip_bounds: dict[str, tuple[int, int]],
+    user_filtered: bool = True,
+    blocked_utts: set[int] | None = None,
+) -> tuple[str, int, int, float]:
+    bp = _compute_remix_budget_params(manifest, cfg, enabled_clips, user_filtered=user_filtered)
+    src_dur = bp["src_dur"]
+    hard_cap_s = bp["hard_cap_s"]
+    target_max = bp["target_max"]
+    target_min = bp["target_min"]
+    max_excerpt_s = bp["max_excerpt_s"]
+    est_max_themes = bp["est_max_themes"]
+    est_min_themes = bp["est_min_themes"]
+    est_max_excerpts = bp["est_max_excerpts"]
+    est_min_excerpts = bp["est_min_excerpts"]
+    multi_theme_budget = bp["multi_theme_budget"]
+    per_theme_budget_s = bp["per_theme_budget_s"]
+    prompt_seg_cap_s = bp["prompt_seg_cap_s"]
+
+    ch_lines = [
+        f"- Ch{ch.index:02d} ({_fmt_ts(ch.start_s)}–{_fmt_ts(ch.end_s)}): {ch.title}"
+        for ch in manifest.metadata.chapters
+    ]
+    topic_clip_map: dict[str, str] = {}
+    for c in enabled_clips:
+        for t in manifest.topic_map:
+            if not (t.end_utt < c.start_utt or t.start_utt > c.end_utt):
+                topic_clip_map.setdefault(t.topic_id, c.clip_id)
+
+    tm_lines = []
+    for t in manifest.topic_map:
+        if t.is_filler:
+            continue
+        link = t.selected_clip_id or topic_clip_map.get(t.topic_id) or "未单切(可作同章前情)"
+        tm_lines.append(
+            f"- {t.topic_id} [{link}] u{t.start_utt}..u{t.end_utt} ({_fmt_ts(t.start_s)}–{_fmt_ts(t.end_s)}) "
+            f"| 章节:{t.chapter_title or '无'} | {t.title} — {t.summary}"
+        )
+
+    blocks = _build_remix_candidate_blocks(
+        manifest,
+        enabled_clips,
+        clip_bounds,
+        user_filtered=user_filtered,
+        blocked_utts=blocked_utts,
+    )
 
     eff_mode = resolve_remix_source_mode(manifest)
     custom_prompt = (manifest.remix.custom_prompt or "").strip()
@@ -1738,6 +1897,17 @@ def _build_remix_macro_prompt(
             "最具争议反直觉或最精彩的片段组合，总时长严格精选控制在目标区间内。"
         )
 
+    budget_rule = ""
+    if multi_theme_budget:
+        compact_hint = (
+            "由于总硬上限不超过 160 秒且需覆盖 ≥2 个主题，每个主题优先只选 1 个最精华完整段（约 30~58 秒），确保全部主题都能完整落地在硬上限内，严禁第 1 段独占超过总预算 55%。"
+            if hard_cap_s <= 160.0
+            else "请均衡控制各主题时长，避免前序主题吞噬过多预算导致后续主题被硬上限整段裁掉。"
+        )
+        budget_rule = (
+            f"5. **多主题时长分配铁律**：规划 {est_min_themes}~{est_max_themes} 个主题时，每个主题预算约 {per_theme_budget_s} 秒，单段严格不超过 {prompt_seg_cap_s} 秒；{compact_hint}\n"
+        )
+
     prompt = f"""请以首席总编视角，基于全片宏观背景与以下候选切片，策划一支总时长约 {target_min}~{target_max} 秒（硬上限 ≤{target_max} 秒，即原片 1/10）、分为 {est_min_themes}~{est_max_themes} 个主题板块、共 {est_min_excerpts}~{est_max_excerpts} 个弹性完整小段的 Remix 高光集锦。
 {source_note}
 
@@ -1756,7 +1926,7 @@ def _build_remix_macro_prompt(
 【全片话题脉络（非寒暄部分，含未单切的章节铺垫）】
 {chr(10).join(tm_lines) or '（见下方切片正文）'}
 
-【四项硬性策展铁律】
+【核心策展铁律】
 1. **精选策展，不做全片简介**：主动舍弃平淡过渡、常识性历史回顾或内容重复的切片并写入 `dropped_clips`；把时间预算留给全片最犀利、反直觉、数据密度最高或交锋最精彩的 {est_min_themes}~{est_max_themes} 个板块。
 2. **宏观立意优先，严禁“把载体当主张”**：提炼 `group_label` 和 `card_title` 时，必须站在**所属章节与全片主旨**的高度归纳嘉宾真正要证明的技术/商业命题！例如若嘉宾在“Agentic AI 实机演示”章节用内部 HR 调查、代码库或组织沟通记录作为分析样本来演示 AI 如何靠 Ontology 打破问答瓶颈、超越传统“问数”实现企业级决策推理，板块卡片必须总结“企业决策AI / 超越问数的智能分析”这类宏观洞察，严禁把表层举例误写成嘉宾对“HR管理/员工福利”有某种主张，并在 `surface_example_guard` 字段自检。
 3. **非均匀弹性节奏与完整叙事单元**：
@@ -1769,6 +1939,8 @@ def _build_remix_macro_prompt(
 4. **板块聚合与句号规范**：
    - 同一 `theme` 内的 `segments`（1~2 段）必须同一章节/同一宏观议题，它们**共用该板块的 1 张转场标题卡**；
    - `start_utt` / `end_utt` 必须填写方括号中的**整数句号**（如 `[句号=336 | ...]` 填 `336`），落在对应 `source_clip_id` 的可用句号范围内，严禁重复句号；`quote` 用 `"开头原文...结尾原文"` 锚定首尾。
+{budget_rule}6. **标题-正文严格一致铁律**：`segment_title`、`theme.card_title`、`group_label` 提及的所有实体、对比与论断，必须真实出现在对应 `start_utt..end_utt` 选中的字幕原话内，严禁把切片中未选入后半段的论点提前写进标题。
+7. **立场归属与措辞忠实铁律**：严格区分“主持人抛出的争议人物/案例”与“嘉宾本人的实际表态”。若主持人提及某人物（如马斯克限制 Starlink）而嘉宾并未点名指责、仅从原则层面阐述边界（如“未经选举的科技高管不应做微观军事决策”），标题与 `editorial_thesis` 严禁写成“批评/抨击某人”，必须客观忠实原话立场与语气。
 
 【输出 JSON Schema】
 {{
@@ -1793,6 +1965,7 @@ def _build_remix_macro_prompt(
           "source_clip_id": "clip_03",
           "role": "core | hot_topic | exciting",
           "beat_type": "punchline | qa_argument | case_demo",
+          "segment_title": "6~18字仅概括本小段选中原话的准确标题",
           "start_utt": 320,
           "end_utt": 377,
           "quote": "开头原话...结尾原话",
@@ -1808,59 +1981,27 @@ def _build_remix_macro_prompt(
     return prompt, target_min, target_max, hard_cap_s
 
 
-def plan_remix_from_clips(
+def _materialize_remix_items(
+    data: dict[str, Any],
+    *,
     manifest: ProjectManifest,
     store: ProjectStore,
     cfg: dict[str, Any],
-    run_id: str,
-) -> ProjectManifest:
-    """Plan curated macro-context Remix AFTER clips are finalized (also callable after human edits)."""
+    clip_bounds: dict[str, tuple[int, int]],
+    user_filtered: bool,
+    blocked_utts: set[int],
+    hard_cap_s: float,
+    multi_theme_budget: bool,
+    rms: np.ndarray,
+    hop_s: float,
+    active_cuts: list[tuple[float, float]],
+    override_max_excerpt_s: float | None = None,
+) -> tuple[list[RemixItem], list[dict[str, Any]], dict[str, Any]]:
     utts = manifest.utterances
-    candidate_clips, user_filtered = get_remix_source_clips(manifest)
-    candidate_pool = [] if user_filtered else list(manifest.remix_only_pool)
-    if not candidate_clips and not candidate_pool:
-        manifest.remix.items = []
-        manifest.remix.editorial_thesis = ""
-        manifest.remix.manual_script_locked = False
-        manifest.remix.planned_source_signature = compute_remix_source_signature(manifest)
-        manifest.remix.render_hash = compute_remix_render_hash(manifest)
-        store.save(manifest)
-        return manifest
-
+    n_utts = len(utts)
     r_cfg = cfg.get("remix", {})
     max_excerpt_s = float(r_cfg.get("max_excerpt_seconds", 90))
-    clip_bounds: dict[str, tuple[int, int]] = {}
-    for c in candidate_clips:
-        bridge_lo = _compute_clip_bridge_window(c, manifest.clips, manifest.topic_map, manifest.metadata.chapters, utts)
-        allowed_lo = bridge_lo if (c.start_utt - bridge_lo >= 2) else c.start_utt
-        clip_bounds[c.clip_id] = (allowed_lo, c.end_utt)
-    for p in candidate_pool:
-        clip_bounds[p.candidate_id] = (p.start_utt, p.end_utt)
 
-    active_cuts = get_active_delete_spans(manifest, cfg) if manifest.clean_cut.apply_to_clips else []
-    blocked_utts = _blocked_utterance_ids(utts, active_cuts)
-    prompt, _, _, hard_cap_s = _build_remix_macro_prompt(
-        manifest, cfg, candidate_clips, clip_bounds, user_filtered=user_filtered, blocked_utts=blocked_utts
-    )
-
-    models_cfg = cfg.get("models", {})
-    text_provider = models_cfg.get("text_provider", "dashscope")
-    remix_model = models_cfg.get("remix_model") or models_cfg.get("text_model") or "qwen3.8-max"
-    text_fallbacks = list(models_cfg.get("text_fallback_models") or DEFAULT_TEXT_FALLBACK_MODELS)
-    llm = ClipCutLLM(models_cfg)
-    check_cancelled()
-    res = llm.generate_json(
-        prompt=prompt,
-        model=remix_model,
-        provider=text_provider,
-        fallback_models=text_fallbacks,
-        system_instruction=REMIX_SYSTEM,
-        temperature=0.25,
-        max_output_tokens=8192,
-    )
-    data = res.parsed if isinstance(res.parsed, dict) else {}
-
-    # Flatten nested themes -> segments (fallback to flat items for backwards compatibility)
     flat_raw_items: list[dict[str, Any]] = []
     theme_audit_logs: list[dict[str, Any]] = []
     raw_themes = data.get("themes")
@@ -1902,27 +2043,12 @@ def plan_remix_from_clips(
             if isinstance(raw_it, dict):
                 flat_raw_items.append(raw_it)
 
-    rms, hop_s = _load_audio_envelope(store)
-    n_utts = len(utts)
-    items: list[RemixItem] = []
-    used_utts: set[int] = set()
-    valid_roles = {"core", "hot_topic", "exciting", "hook", "finale"}
-    valid_beats = {"punchline", "qa_argument", "case_demo"}
-
-    card_mode = str(r_cfg.get("card_mode", manifest.remix.card_mode) or "group")
-    card_dur_base = float(r_cfg.get("card_duration_s", manifest.remix.card_duration_s)) if card_mode != "none" else 0.0
-    accumulated_s = 0.0
-    last_group_key: str | None = None
-
-    for raw_it in flat_raw_items:
+    def _resolve_raw_clip_id(raw_it: dict[str, Any]) -> tuple[str, int, int, bool]:
         src_cid = str(raw_it.get("source_clip_id") or "").strip()
-        quote_raw = str(raw_it.get("quote") or "").strip()
-
         su = _parse_utt_int(raw_it.get("start_utt"), -1)
         eu = _parse_utt_int(raw_it.get("end_utt"), su)
         if eu < su:
             su, eu = eu, su
-
         if src_cid not in clip_bounds:
             inferred_cid = ""
             if su >= 0:
@@ -1935,31 +2061,90 @@ def plan_remix_from_clips(
             if inferred_cid:
                 src_cid = inferred_cid
             elif user_filtered:
-                continue
+                return "", su, eu, False
+        return src_cid, su, eu, True
 
+    planned_in_bounds_themes: set[str] = set()
+    theme_planned_counts: dict[str, int] = {}
+    for idx_r, raw_it in enumerate(flat_raw_items):
+        _, su_r, eu_r, ok_bounds = _resolve_raw_clip_id(raw_it)
+        if not ok_bounds:
+            continue
+        if (
+            blocked_utts
+            and su_r >= 0
+            and all(u_idx in blocked_utts for u_idx in range(su_r, eu_r + 1))
+        ):
+            continue
+        tk = _remix_theme_key(
+            str(raw_it.get("theme_id") or ""),
+            str(raw_it.get("group_label") or ""),
+            f"TH_ROW_{idx_r + 1}",
+        )
+        planned_in_bounds_themes.add(tk)
+
+    if override_max_excerpt_s is not None:
+        effective_max_excerpt_s = float(override_max_excerpt_s)
+    else:
+        effective_max_excerpt_s = (
+            min(max_excerpt_s, max(50.0, hard_cap_s * 0.60))
+            if (multi_theme_budget and len(planned_in_bounds_themes) >= 2)
+            else max_excerpt_s
+        )
+
+    items: list[RemixItem] = []
+    used_utts: set[int] = set()
+    valid_roles = {"core", "hot_topic", "exciting", "hook", "finale"}
+    valid_beats = {"punchline", "qa_argument", "case_demo"}
+
+    card_mode = str(r_cfg.get("card_mode", manifest.remix.card_mode) or "group")
+    card_dur_base = float(r_cfg.get("card_duration_s", manifest.remix.card_duration_s)) if card_mode != "none" else 0.0
+    accumulated_s = 0.0
+    last_group_key: str | None = None
+    dropped_by_budget = 0
+    trimmed_by_obj: dict[int, bool] = {}
+    seg_title_by_obj: dict[int, str] = {}
+
+    for raw_it in flat_raw_items:
+        src_cid, su, eu, ok_bounds = _resolve_raw_clip_id(raw_it)
+        if not ok_bounds:
+            continue
+        quote_raw = str(raw_it.get("quote") or "").strip()
         allowed_lo, allowed_hi = clip_bounds.get(src_cid, (0, n_utts - 1))
 
         in_bounds = allowed_lo <= su <= allowed_hi and allowed_lo <= eu <= allowed_hi
         raw_dur = (utts[eu].end_s - utts[su].start_s) if in_bounds else 0.0
-        # Safeguard A: only realign via quote text if outside source bounds or >1.5x max_excerpt_s
-        if not in_bounds or raw_dur > max_excerpt_s * 1.5:
+        # Safeguard A: only realign via quote text if outside source bounds or >1.5x effective_max_excerpt_s
+        if not in_bounds or raw_dur > effective_max_excerpt_s * 1.5:
             if quote_raw:
-                su, eu = _match_quote_to_utterances(quote_raw, utts, allowed_lo, allowed_hi, max_span_s=max_excerpt_s)
+                su, eu = _match_quote_to_utterances(
+                    quote_raw, utts, allowed_lo, allowed_hi, max_span_s=effective_max_excerpt_s
+                )
             else:
                 su = max(allowed_lo, min(su, allowed_hi))
                 eu = min(allowed_hi, su + 3)
 
-        # Safeguard B: enforce max_excerpt_s by trimming trailing utterances
-        while eu > su and (utts[eu].end_s - utts[su].start_s) > max_excerpt_s:
+        # Safeguard B: enforce effective_max_excerpt_s by trimming trailing utterances on sentence boundaries
+        was_trimmed = False
+        while eu > su and (utts[eu].end_s - utts[su].start_s) > effective_max_excerpt_s:
             eu -= 1
+            was_trimmed = True
+        if was_trimmed:
+            while eu > su:
+                tail_txt = (utts[eu].zh or utts[eu].en).strip()
+                if tail_txt and TERMINAL_PUNCT_RE.search(tail_txt):
+                    break
+                eu -= 1
 
         # Sentence completeness guard without creeping into used_utts or before allowed_lo
         cand_su, cand_eu, _ = ensure_sentence_completeness(su, eu, utts)
+        if was_trimmed:
+            cand_eu = eu
         cand_su = max(allowed_lo, cand_su)
         cand_eu = min(n_utts - 1, cand_eu)
         if (
             not any(u_idx in used_utts for u_idx in range(cand_su, cand_eu + 1))
-            and (utts[cand_eu].end_s - utts[cand_su].start_s) <= max_excerpt_s + 8.0
+            and (utts[cand_eu].end_s - utts[cand_su].start_s) <= effective_max_excerpt_s + 8.0
         ):
             su, eu = cand_su, cand_eu
 
@@ -2001,12 +2186,16 @@ def plan_remix_from_clips(
         if active_cuts and not subtract_cut_intervals(s_t, e_t, active_cuts, min_keep_s=4.0):
             continue
         seg_dur = max(0.5, e_t - s_t)
+        tk_curr = _remix_theme_key(theme_id_val, group_label_val, f"rmx_{len(items) + 1:02d}")
+        theme_planned_counts[tk_curr] = theme_planned_counts.get(tk_curr, 0) + 1
 
         # Safeguard D: strictly enforce <= 1/10 hard cap without chopping full arguments into 1-sentence fragments
         if items and (accumulated_s + seg_dur + item_card_fee) > hard_cap_s:
             trimmed_fit = False
             cand_eu = eu
-            max_trim_s = seg_dur * 0.20
+            is_second_theme = len(items) == 1 and next_group_key != last_group_key
+            max_trim_s = seg_dur * (0.30 if is_second_theme else 0.20)
+            min_trimmed_dur = 18.0 if is_second_theme else 15.0
             while cand_eu > su:
                 cand_eu -= 1
                 t_s, t_e, _, _, _ = snap_bounds_with_acoustic_guard(
@@ -2019,14 +2208,16 @@ def plan_remix_from_clips(
                     cfg=cfg,
                 )
                 new_dur = t_e - t_s
-                if (seg_dur - new_dur) > max_trim_s or new_dur < 15.0:
+                if (seg_dur - new_dur) > max_trim_s or new_dur < min_trimmed_dur:
                     break
                 tail_txt = (utts[cand_eu].zh or utts[cand_eu].en).strip()
                 if (accumulated_s + new_dur + item_card_fee) <= hard_cap_s and tail_txt and TERMINAL_PUNCT_RE.search(tail_txt):
                     eu, s_t, e_t, seg_dur = cand_eu, t_s, t_e, new_dur
                     trimmed_fit = True
+                    was_trimmed = True
                     break
             if not trimmed_fit:
+                dropped_by_budget += 1
                 continue
 
         for u_idx in range(su, eu + 1):
@@ -2042,26 +2233,29 @@ def plan_remix_from_clips(
             beat_type = ""
         order_num = len(items) + 1
         actual_quote = " ".join((utts[k].zh or utts[k].en).strip() for k in range(su, eu + 1)).strip()
-        items.append(
-            RemixItem(
-                remix_id=f"rmx_{order_num:02d}",
-                order=order_num,
-                enabled=True,
-                source_clip_id=src_cid or None,
-                theme_id=theme_id_val,
-                beat_type=beat_type,  # type: ignore[arg-type]
-                role=role,  # type: ignore[arg-type]
-                group_label=group_label_val,
-                card_title=str(raw_it.get("card_title") or group_label_val).strip()[:24],
-                macro_intent=str(raw_it.get("macro_intent") or "").strip(),
-                start_utt=su,
-                end_utt=eu,
-                start_s=s_t,
-                end_s=e_t,
-                quote=actual_quote or quote_raw,
-                reason=str(raw_it.get("narrative_check") or raw_it.get("reason") or "").strip(),
-            )
+        item_obj = RemixItem(
+            remix_id=f"rmx_{order_num:02d}",
+            order=order_num,
+            enabled=True,
+            source_clip_id=src_cid or None,
+            theme_id=theme_id_val,
+            beat_type=beat_type,  # type: ignore[arg-type]
+            role=role,  # type: ignore[arg-type]
+            group_label=group_label_val,
+            card_title=str(raw_it.get("card_title") or group_label_val).strip()[:24],
+            macro_intent=str(raw_it.get("macro_intent") or "").strip(),
+            start_utt=su,
+            end_utt=eu,
+            start_s=s_t,
+            end_s=e_t,
+            quote=actual_quote or quote_raw,
+            reason=str(raw_it.get("narrative_check") or raw_it.get("reason") or "").strip(),
         )
+        items.append(item_obj)
+        trimmed_by_obj[id(item_obj)] = was_trimmed
+        seg_title_raw = str(raw_it.get("segment_title") or "").strip()
+        if seg_title_raw:
+            seg_title_by_obj[id(item_obj)] = seg_title_raw
 
     is_custom_order = any(
         manifest.clips[i].start_s > manifest.clips[i + 1].start_s
@@ -2081,10 +2275,389 @@ def plan_remix_from_clips(
             it.order = idx
             it.remix_id = f"rmx_{idx:02d}"
 
-    unified_base = resolve_unified_base_title(
+    theme_kept_counts: dict[str, int] = {}
+    for it in items:
+        tk = _remix_theme_key(it.theme_id, it.group_label, it.remix_id)
+        theme_kept_counts[tk] = theme_kept_counts.get(tk, 0) + 1
+    for it in items:
+        tk = _remix_theme_key(it.theme_id, it.group_label, it.remix_id)
+        if theme_planned_counts.get(tk, 0) >= 2 and theme_kept_counts.get(tk, 0) == 1:
+            seg_t = seg_title_by_obj.get(id(it), "")
+            if seg_t:
+                it.card_title = seg_t[:24]
+
+    trimmed_seg_ids = [it.remix_id for it in items if trimmed_by_obj.get(id(it), False)]
+    stats: dict[str, Any] = {
+        "planned_in_bounds_themes": planned_in_bounds_themes,
+        "theme_planned_counts": theme_planned_counts,
+        "theme_kept_counts": theme_kept_counts,
+        "dropped_by_budget": dropped_by_budget,
+        "trimmed_seg_ids": trimmed_seg_ids,
+        "accumulated_s": accumulated_s,
+    }
+    return items, theme_audit_logs, stats
+
+
+def _review_single_segment_remix(
+    *,
+    first_data: dict[str, Any],
+    first_items: list[RemixItem],
+    first_stats: dict[str, Any],
+    manifest: ProjectManifest,
+    store: ProjectStore,
+    cfg: dict[str, Any],
+    candidate_clips: list[ClipItem],
+    candidate_pool: list[Candidate],
+    clip_bounds: dict[str, tuple[int, int]],
+    user_filtered: bool,
+    blocked_utts: set[int],
+    hard_cap_s: float,
+    multi_theme_budget: bool,
+    rms: np.ndarray,
+    hop_s: float,
+    active_cuts: list[tuple[float, float]],
+    llm: ClipCutLLM,
+    remix_model: str,
+    text_provider: str,
+    text_fallbacks: list[str],
+) -> tuple[dict[str, Any], list[RemixItem], list[dict[str, Any]], dict[str, Any], bool]:
+    """Re-evaluate when a multi-source Remix collapses to 1 segment after budget clipping."""
+    surviving = first_items[0]
+    surv_dur = max(0.0, surviving.end_s - surviving.start_s)
+    seg_min_s = max(22, int(round(hard_cap_s * 0.28)))
+    seg_max_s = max(35, int(round(hard_cap_s * 0.45)))
+    speech_cap_s = max(40, int(round(hard_cap_s - 5.0)))
+    blocks = _build_remix_candidate_blocks(
         manifest,
-        str(data.get("remix_title") or data.get("compilation_title") or ""),
+        candidate_clips,
+        clip_bounds,
+        user_filtered=user_filtered,
+        blocked_utts=blocked_utts,
     )
+
+    review_prompt = f"""首稿 Remix 经时长硬上限（≤ {int(hard_cap_s)} 秒）校验后，仅幸存 **1 个片段**（`{surviving.source_clip_id or 'pool'}` {surv_dur:.1f}s，卡片「{surviving.card_title}」，因预算裁掉 {first_stats.get('dropped_by_budget', 0)} 个片段）。
+请对全片可用片段做一次总编复查，从以下两条路径二选一：
+- **路径 A（优先尝试提炼 2 个主题）**：若候选切片足以提炼 **2 个不同主题**，请为每个主题精挑 **1 个**核心完整小段（每段控制在 **{seg_min_s}~{seg_max_s} 秒**，2 段人声总长 ≤ **{speech_cap_s} 秒**），确保两个主题都能完整落地在硬上限内，设 `"single_theme_confirmed": false`。
+- **路径 B（确认只适合单主题）**：若审视所有候选后认为其余内容平淡或硬凑会破坏完整论证，可保留 1 个主题 1 个片段，但必须设 `"single_theme_confirmed": true`，且必须保证 `card_title`、`segment_title`、`remix_title` 与 `editorial_thesis` 100% 忠实于该幸存片段的实际台词，不夹带未选入话题。
+
+【全片语境】
+- 原视频标题: {manifest.metadata.original_title}
+- 核心中文主题: {manifest.metadata.original_theme_zh or manifest.metadata.original_title}
+- 主话题去重集合: {manifest.primary_topics}
+- 铁律：遵守「标题-正文严格一致铁律」与「立场归属与措辞忠实铁律」。
+
+【输出 JSON Schema】
+{{
+  "single_theme_confirmed": false,
+  "remix_title": "整支高光集锦中文标题（≤22字）",
+  "editorial_thesis": "2~3句总编策展思路（只阐述实际入选片段的内容）",
+  "dropped_clips": [{{"clip_id": "clip_02", "reason": "舍弃理由"}}],
+  "themes": [
+    {{
+      "theme_id": "TH01",
+      "group_label": "3~7字板块短标签",
+      "card_title": "6~18字宏观观点卡片标题",
+      "macro_intent": "该片段真正论证的命题",
+      "segments": [
+        {{
+          "source_clip_id": "clip_01",
+          "role": "core | hot_topic | exciting",
+          "beat_type": "punchline | qa_argument | case_demo",
+          "segment_title": "6~18字仅概括本小段选中原话的准确标题",
+          "start_utt": 48,
+          "end_utt": 63,
+          "quote": "开头原话...结尾原话",
+          "narrative_check": "确认完整自洽"
+        }}
+      ]
+    }}
+  ]
+}}
+
+【可用候选切片正文】
+{chr(10).join(blocks)}"""
+
+    try:
+        check_cancelled()
+        rev_res = llm.generate_json(
+            prompt=review_prompt,
+            model=remix_model,
+            provider=text_provider,
+            fallback_models=text_fallbacks,
+            system_instruction=REMIX_SYSTEM,
+            temperature=0.2,
+            max_output_tokens=6144,
+        )
+        rev_data = rev_res.parsed if isinstance(rev_res.parsed, dict) else {}
+        if not rev_data:
+            return first_data, first_items, [], first_stats, False
+        rev_max_excerpt = min(
+            float(cfg.get("remix", {}).get("max_excerpt_seconds", 90)),
+            max(42.0, hard_cap_s * 0.46),
+        )
+        rev_items, rev_logs, rev_stats = _materialize_remix_items(
+            rev_data,
+            manifest=manifest,
+            store=store,
+            cfg=cfg,
+            clip_bounds=clip_bounds,
+            user_filtered=user_filtered,
+            blocked_utts=blocked_utts,
+            hard_cap_s=hard_cap_s,
+            multi_theme_budget=multi_theme_budget,
+            rms=rms,
+            hop_s=hop_s,
+            active_cuts=active_cuts,
+            override_max_excerpt_s=rev_max_excerpt,
+        )
+        confirmed_single = bool(rev_data.get("single_theme_confirmed", False))
+        if len(rev_items) >= 2 or (len(rev_items) == 1 and confirmed_single):
+            return rev_data, rev_items, rev_logs, rev_stats, True
+    except JobCancelledError:
+        raise
+    except Exception:
+        pass
+    return first_data, first_items, [], first_stats, False
+
+
+def _reconcile_remix_titles_with_transcript(
+    *,
+    items: list[RemixItem],
+    manifest: ProjectManifest,
+    remix_title: str,
+    editorial_thesis: str,
+    llm: ClipCutLLM,
+    remix_model: str,
+    text_provider: str,
+    text_fallbacks: list[str],
+) -> tuple[str, str, bool]:
+    """Audit and rewrite Remix titles/thesis against actual surviving utterances after truncation or drops."""
+    utts = manifest.utterances
+    seg_payload = []
+    for it in items:
+        lines = []
+        for uid in range(it.start_utt, it.end_utt + 1):
+            if 0 <= uid < len(utts):
+                u = utts[uid]
+                zh = (u.zh or "").strip()
+                en = (u.en or "").strip()
+                txt = f"{zh} / {en}" if (zh and en and zh != en) else (zh or en)
+                lines.append(f"[u{u.id}] {txt}")
+        seg_payload.append(
+            {
+                "remix_id": it.remix_id,
+                "theme_id": it.theme_id,
+                "group_label": it.group_label,
+                "card_title": it.card_title,
+                "reason": it.reason,
+                "actual_transcript": "\n".join(lines),
+            }
+        )
+
+    audit_prompt = f"""以下 Remix 混剪经过时长裁切或片段筛选，部分原本规划的后续内容已被删减。请你作为严格的总编审校员，逐句对照每段**实际保留的字幕原话（actual_transcript）**，核查标题与总编思路是否存在“文题不符”或“立场越界”。
+
+【待审校文案】
+- remix_title: {remix_title}
+- editorial_thesis: {editorial_thesis}
+- 实际保留片段:
+{json.dumps(seg_payload, ensure_ascii=False, indent=2)}
+
+【审校铁律】
+1. **标题-正文严格一致**：若 `card_title`、`group_label`、`remix_title`、`editorial_thesis` 或 `reason` 提及了在 `actual_transcript` 中**根本未出现**的概念、实体、对比或已被裁掉的主题（例如标题写“开放权重微调将终结闭源双寡头”，但实录只讲欧美 AI 采用率鸿沟），必须重写为严格忠实于实录的准确文案！
+2. **立场归属与措辞忠实**：若主持人提问引出某人物（如马斯克限制 Starlink）而嘉宾原话并未点名批评、仅作原则性陈述，严禁写成“点名批评/抨击某人”，须忠实保持原话克制立场。
+3. 若某字段已完全忠实准确，可保持原样。
+
+【输出 JSON Schema】
+{{
+  "remix_title": "校对后的整支集锦标题（≤22字，不含‘速览混剪’后缀）",
+  "editorial_thesis": "校对后的2~3句总编策展思路（仅概括实际保留片段）",
+  "items": [
+    {{
+      "remix_id": "rmx_01",
+      "group_label": "3~7字板块短标签",
+      "card_title": "6~18字与actual_transcript严格一致的卡片标题",
+      "reason": "1~2句叙事说明"
+    }}
+  ]
+}}"""
+
+    try:
+        check_cancelled()
+        res = llm.generate_json(
+            prompt=audit_prompt,
+            model=remix_model,
+            provider=text_provider,
+            fallback_models=text_fallbacks,
+            system_instruction="你是严谨的视频审校总编，只根据实际保留的中英双语台词核对并修正标题与文案，严禁脑补未出现的内容。严格输出合法 JSON。",
+            temperature=0.15,
+            max_output_tokens=4096,
+        )
+        parsed = res.parsed if isinstance(res.parsed, dict) else {}
+        if not parsed:
+            return remix_title, editorial_thesis, False
+        new_title = str(parsed.get("remix_title") or "").strip() or remix_title
+        new_thesis = str(parsed.get("editorial_thesis") or "").strip() or editorial_thesis
+        by_id = {it.remix_id: it for it in items}
+        for raw_it in parsed.get("items") or []:
+            if not isinstance(raw_it, dict):
+                continue
+            rid = str(raw_it.get("remix_id") or "").strip()
+            target = by_id.get(rid)
+            if target is None:
+                continue
+            if str(raw_it.get("group_label") or "").strip():
+                target.group_label = str(raw_it["group_label"]).strip()[:14]
+            if str(raw_it.get("card_title") or "").strip():
+                target.card_title = str(raw_it["card_title"]).strip()[:24]
+            if str(raw_it.get("reason") or "").strip():
+                target.reason = str(raw_it["reason"]).strip()
+        return new_title, new_thesis, True
+    except JobCancelledError:
+        raise
+    except Exception:
+        return remix_title, editorial_thesis, False
+
+
+def plan_remix_from_clips(
+    manifest: ProjectManifest,
+    store: ProjectStore,
+    cfg: dict[str, Any],
+    run_id: str,
+) -> ProjectManifest:
+    """Plan curated macro-context Remix AFTER clips are finalized (also callable after human edits)."""
+    utts = manifest.utterances
+    candidate_clips, user_filtered = get_remix_source_clips(manifest)
+    candidate_pool = [] if user_filtered else list(manifest.remix_only_pool)
+    if not candidate_clips and not candidate_pool:
+        manifest.remix.items = []
+        manifest.remix.editorial_thesis = ""
+        manifest.remix.manual_script_locked = False
+        manifest.remix.planned_source_signature = compute_remix_source_signature(manifest)
+        manifest.remix.render_hash = compute_remix_render_hash(manifest)
+        store.save(manifest)
+        return manifest
+
+    r_cfg = cfg.get("remix", {})
+    bp = _compute_remix_budget_params(manifest, cfg, candidate_clips, user_filtered=user_filtered)
+    multi_theme_budget = bp["multi_theme_budget"]
+    clip_bounds: dict[str, tuple[int, int]] = {}
+    for c in candidate_clips:
+        bridge_lo = _compute_clip_bridge_window(c, manifest.clips, manifest.topic_map, manifest.metadata.chapters, utts)
+        allowed_lo = bridge_lo if (c.start_utt - bridge_lo >= 2) else c.start_utt
+        clip_bounds[c.clip_id] = (allowed_lo, c.end_utt)
+    for p in candidate_pool:
+        clip_bounds[p.candidate_id] = (p.start_utt, p.end_utt)
+
+    active_cuts = get_active_delete_spans(manifest, cfg) if manifest.clean_cut.apply_to_clips else []
+    blocked_utts = _blocked_utterance_ids(utts, active_cuts)
+    prompt, _, _, hard_cap_s = _build_remix_macro_prompt(
+        manifest, cfg, candidate_clips, clip_bounds, user_filtered=user_filtered, blocked_utts=blocked_utts
+    )
+
+    models_cfg = cfg.get("models", {})
+    text_provider = models_cfg.get("text_provider", "dashscope")
+    remix_model = models_cfg.get("remix_model") or models_cfg.get("text_model") or "qwen3.8-max"
+    text_fallbacks = list(models_cfg.get("text_fallback_models") or DEFAULT_TEXT_FALLBACK_MODELS)
+    llm = ClipCutLLM(models_cfg)
+    check_cancelled()
+    res = llm.generate_json(
+        prompt=prompt,
+        model=remix_model,
+        provider=text_provider,
+        fallback_models=text_fallbacks,
+        system_instruction=REMIX_SYSTEM,
+        temperature=0.25,
+        max_output_tokens=8192,
+    )
+    data = res.parsed if isinstance(res.parsed, dict) else {}
+
+    rms, hop_s = _load_audio_envelope(store)
+    items, theme_audit_logs, stats = _materialize_remix_items(
+        data,
+        manifest=manifest,
+        store=store,
+        cfg=cfg,
+        clip_bounds=clip_bounds,
+        user_filtered=user_filtered,
+        blocked_utts=blocked_utts,
+        hard_cap_s=hard_cap_s,
+        multi_theme_budget=multi_theme_budget,
+        rms=rms,
+        hop_s=hop_s,
+        active_cuts=active_cuts,
+    )
+
+    single_segment_reviewed = False
+    total_sources = len(candidate_clips) + len(candidate_pool)
+    if (
+        len(items) == 1
+        and hard_cap_s >= 70.0
+        and (
+            stats["dropped_by_budget"] > 0
+            or len(stats["planned_in_bounds_themes"]) >= 2
+            or total_sources >= 2
+        )
+    ):
+        rev_data, rev_items, rev_logs, rev_stats, used_rev = _review_single_segment_remix(
+            first_data=data,
+            first_items=items,
+            first_stats=stats,
+            manifest=manifest,
+            store=store,
+            cfg=cfg,
+            candidate_clips=candidate_clips,
+            candidate_pool=candidate_pool,
+            clip_bounds=clip_bounds,
+            user_filtered=user_filtered,
+            blocked_utts=blocked_utts,
+            hard_cap_s=hard_cap_s,
+            multi_theme_budget=multi_theme_budget,
+            rms=rms,
+            hop_s=hop_s,
+            active_cuts=active_cuts,
+            llm=llm,
+            remix_model=remix_model,
+            text_provider=text_provider,
+            text_fallbacks=text_fallbacks,
+        )
+        if used_rev:
+            data = rev_data
+            items = rev_items
+            theme_audit_logs = rev_logs or theme_audit_logs
+            stats = rev_stats
+            single_segment_reviewed = True
+
+    raw_remix_title = str(data.get("remix_title") or data.get("compilation_title") or "").strip()
+    raw_thesis = str(data.get("editorial_thesis") or "").strip()
+
+    surviving_theme_keys = {_remix_theme_key(it.theme_id, it.group_label, it.remix_id) for it in items}
+    needs_title_reconcile = bool(
+        items
+        and (
+            stats["dropped_by_budget"] > 0
+            or stats["trimmed_seg_ids"]
+            or len(surviving_theme_keys) < len(stats["planned_in_bounds_themes"])
+            or any(
+                stats["theme_kept_counts"].get(tk, 0) < cnt
+                for tk, cnt in stats["theme_planned_counts"].items()
+            )
+        )
+    )
+    title_reconciled = False
+    if needs_title_reconcile:
+        raw_remix_title, raw_thesis, title_reconciled = _reconcile_remix_titles_with_transcript(
+            items=items,
+            manifest=manifest,
+            remix_title=raw_remix_title,
+            editorial_thesis=raw_thesis,
+            llm=llm,
+            remix_model=remix_model,
+            text_provider=text_provider,
+            text_fallbacks=text_fallbacks,
+        )
+
+    accumulated_s = float(stats["accumulated_s"])
+    unified_base = resolve_unified_base_title(manifest, raw_remix_title)
     manifest.remix.title = build_default_remix_title(manifest, unified_base)
     manifest.remix.cover_title = ""
     if (manifest.compilation.title or "").strip() in GENERIC_COMPILATION_TITLES:
@@ -2094,7 +2667,7 @@ def plan_remix_from_clips(
         manifest, manifest.clean_cut.title
     ):
         manifest.clean_cut.title = build_default_clean_cut_title(manifest, unified_base)
-    manifest.remix.editorial_thesis = str(data.get("editorial_thesis") or "").strip()
+    manifest.remix.editorial_thesis = raw_thesis
     manifest.remix.card_mode = r_cfg.get("card_mode", manifest.remix.card_mode)
     manifest.remix.card_duration_s = float(r_cfg.get("card_duration_s", manifest.remix.card_duration_s))
     manifest.remix.card_fade_s = float(r_cfg.get("card_fade_s", manifest.remix.card_fade_s))
@@ -2109,7 +2682,8 @@ def plan_remix_from_clips(
     manifest.remix.render_hash = compute_remix_render_hash(manifest)
 
     total_speech_s = sum(max(0.0, it.end_s - it.start_s) for it in items)
-    theme_count = len(theme_audit_logs) or len({it.group_label for it in items if it.group_label})
+    planned_theme_count = len(theme_audit_logs) or len(stats["planned_in_bounds_themes"])
+    surviving_theme_count = len({(it.group_label or it.theme_id or it.remix_id) for it in items})
     check_cancelled()
     store.save(manifest)
     store.append_receipt(
@@ -2121,12 +2695,15 @@ def plan_remix_from_clips(
         prompt_tokens=res.prompt_tokens,
         output_tokens=res.output_tokens,
         elapsed_ms=res.elapsed_ms,
-        summary=f"Remix 策展完成：{theme_count} 个板块 / {len(items)} 小段，纯人声 {total_speech_s:.1f}s，预估总长 {accumulated_s:.1f}s（上限 {hard_cap_s:.1f}s）",
+        summary=f"Remix 策展完成：{surviving_theme_count} 个板块 / {len(items)} 小段，纯人声 {total_speech_s:.1f}s，预估总长 {accumulated_s:.1f}s（上限 {hard_cap_s:.1f}s）",
         details={
             "remix_title": manifest.remix.title,
             "editorial_thesis": manifest.remix.editorial_thesis,
             "dropped_clips": data.get("dropped_clips") or [],
-            "theme_count": theme_count,
+            "theme_count": surviving_theme_count,
+            "planned_theme_count": planned_theme_count,
+            "single_segment_reviewed": single_segment_reviewed,
+            "title_reconciled": title_reconciled,
             "themes": theme_audit_logs,
             "excerpt_count": len(items),
             "total_speech_seconds": round(total_speech_s, 1),

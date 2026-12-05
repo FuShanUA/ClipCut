@@ -26,18 +26,19 @@ def _get_store_lock(work_dir: Path) -> threading.RLock:
 class ProjectStore:
     """Manages project.json, append-only receipts.jsonl, undo stack, and pipeline.log."""
 
-    def __init__(self, work_dir: Path):
+    def __init__(self, work_dir: Path, *, create: bool = False):
         self.work_dir = Path(work_dir)
-        self.work_dir.mkdir(parents=True, exist_ok=True)
         self._lock = _get_store_lock(self.work_dir)
         self.manifest_path = self.work_dir / "project.json"
         self.receipts_path = self.work_dir / "receipts.jsonl"
         self.log_path = self.work_dir / "pipeline.log"
         self.undo_dir = self.work_dir / "undo"
-        self.undo_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            self.undo_dir.mkdir(parents=True, exist_ok=True)
 
     def exists(self) -> bool:
-        return self.manifest_path.exists()
+        return self.manifest_path.is_file()
 
     def load(self) -> ProjectManifest:
         with self._lock:
@@ -61,6 +62,7 @@ class ProjectStore:
 
     def save(self, manifest: ProjectManifest) -> None:
         with self._lock:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
             manifest.updated_at = utc_now_iso()
             manifest.revision += 1
             tmp = self.work_dir / f".project.{uuid.uuid4().hex[:8]}.json.tmp"
@@ -78,6 +80,7 @@ class ProjectStore:
     def log(self, message: str) -> None:
         line = f"[{utc_now_iso()}] {message}\n"
         with self._lock:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8") as f:
                 f.write(line)
 
@@ -120,6 +123,7 @@ class ProjectStore:
             error=error,
         )
         with self._lock:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
             with self.receipts_path.open("a", encoding="utf-8") as f:
                 f.write(receipt.model_dump_json() + "\n")
             self.log(f"[{stage}/{actor}] {action}: {summary}" + (f" | ERROR: {error}" if error else ""))
@@ -143,6 +147,7 @@ class ProjectStore:
         return items[-limit:]
 
     def save_undo_snapshot(self, manifest: ProjectManifest, label: str) -> str:
+        self.undo_dir.mkdir(parents=True, exist_ok=True)
         snap_id = f"{manifest.revision:05d}_{uuid.uuid4().hex[:6]}"
         snap_path = self.undo_dir / f"{snap_id}.json"
         payload = {
@@ -163,6 +168,8 @@ class ProjectStore:
         return snap_id
 
     def undo_last(self, run_id: str) -> tuple[ProjectManifest, dict[str, Any]] | None:
+        if not self.undo_dir.exists():
+            return None
         snaps = sorted(self.undo_dir.glob("*.json"))
         if not snaps:
             return None

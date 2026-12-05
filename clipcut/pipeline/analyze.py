@@ -88,13 +88,19 @@ def _compute_clip_budget(duration_s: float, cfg: dict[str, Any]) -> tuple[int, i
     return bmin, bmax
 
 
+def _is_dense_chapters(chapters: list[Any], duration_s: float) -> bool:
+    ch_count = len(chapters)
+    avg_ch_s = (float(duration_s or 0.0) / ch_count) if ch_count > 0 and duration_s > 0 else 0.0
+    return ch_count > 18 or (ch_count >= 12 and avg_ch_s < 150.0) or (ch_count >= 4 and avg_ch_s < 90.0)
+
+
 def _build_pass1_prompt(manifest: ProjectManifest, transcript_text: str) -> str:
     n_utts = len(manifest.utterances)
     dur_s = float(manifest.source.duration_s or 0.0)
     t_min, t_max = _compute_topic_budget(dur_s)
     ch_count = len(manifest.metadata.chapters)
     avg_ch_s = (dur_s / ch_count) if ch_count > 0 and dur_s > 0 else 0.0
-    is_dense_chapters = ch_count > 18 or (ch_count > 0 and avg_ch_s < 150.0)
+    is_dense_chapters = _is_dense_chapters(manifest.metadata.chapters, dur_s)
     if is_dense_chapters:
         chapter_grouping_note = (
             f"   - 【密集短章节强制归并】：原视频包含 {ch_count} 个细碎短章节（平均仅 {int(avg_ch_s)} 秒），"
@@ -126,6 +132,7 @@ def _build_pass1_prompt(manifest: ProjectManifest, transcript_text: str) -> str:
 4. `topic_map`：按时间顺序把整部视频切成首尾相接、覆盖 u0000 到 u{n_utts - 1:04d} 的**完整宏观叙事单元**清单，总计严格控制在 **{t_min}~{t_max} 个话题**，实质话题一般 **2~7 分钟**：
    - 同一核心论点下的连续追问、举例佐证、对比论证与推论必须归在同一个话题中，严禁拆成多个 1 分钟左右的碎片。
 {chapter_grouping_note}   - 寒暄、片花、广告、片尾也要单独记一行并设 `is_filler: true` + `filler_reason`，不留空当。
+   - 【立场归属与措辞忠实】：严格区分主持人提问引出的争议人物/靶子与嘉宾本人原话表态；若嘉宾未点名批评具体人物、仅作原则性阐述，`title` 与 `summary` 严禁写成“点名批评/抨击某人”，须忠实保持原话克制语气。
    - 每个话题给出准确的 `start_utt`、`end_utt`（整数，对应 `uXXXX`）、`punchline_utt`（落点/金句所在句号）、所属 `chapter_title`、`title`（中文简短主题）、`summary`（1~2句概括论点与结论）。
 
 【输出 JSON Schema】
@@ -166,10 +173,11 @@ def _build_pass1_prompt(manifest: ProjectManifest, transcript_text: str) -> str:
 
 PASS2_SYSTEM = """你是严肃的中文科技/商业视频切片主编。你必须严格基于已经画好的「话题地图」与原文带信号字幕，执行三类精选、主话题热点去重、反碎片聚合与边界收敛。
 切记：
-1. 每个独立切片必须是一个完整自洽的独立叙事弧（理想 2~4.5 分钟，允许 1.5~6 分钟），宁缺毋滥，严禁把长访谈按话题逐段连切成十几二十条碎片，同论点或同章节内的相邻子话题必须合并为 1 支完整切片。
+1. 每个独立切片必须是一个完整自洽的独立叙事弧（理想 2~4.5 分钟，允许 1.5~6 分钟），宁缺毋滥，严禁把长访谈按话题逐段连切成十几二十条碎片，同论点或同章节内的相邻子话题必须合并为 1 支完整切片；但若主持人明确切换新问题或进入无直接因果承接的独立章节，绝不硬拼成牵强的“A与B”双主题切片。
 2. 开头和结尾必须是完整的句子（开头最好直接落在钩子/明确提问/核心论点，结尾停在完整结论或包袱之后）。
-3. 如果某话题因平淡或铺垫未入选，必须在 `dropped_topics` 中如实写明淘汰理由。
-4. 严格输出合法 JSON。"""
+3. 严格遵守立场归属与措辞忠实：分清主持人提问抛出的靶子与嘉宾本人原话表态，不强加未说出的点名批评，不拔高克制表述的情绪强度。
+4. 如果某话题因平淡或铺垫未入选，必须在 `dropped_topics` 中如实写明淘汰理由。
+5. 严格输出合法 JSON。"""
 
 
 def _build_pass2_prompt(
@@ -230,6 +238,8 @@ def _build_pass2_prompt(
 - **全片切片数量预算**：本片时长约 {dur_min_total} 分钟，独立切片总数（`is_short_highlight: false`）应严格控制在 **{b_min}~{b_max} 支**，挑选全片真正值得单条传播的精华叙事单元，**严禁**将全片 75%~90% 时长首尾 0 秒连切成十几二十条碎片。
 - **独立切片目标时长**：理想 **{ideal_min_s}~{ideal_max_s} 秒**（2~4.5 分钟），允许区间 **{min_s}~{max_s} 秒**（1.5~6 分钟）；首尾为完整句可略微浮动（最多 ±15 秒）。
 - **同章/同论证链聚合**：单个 3~5 分钟章节原则上最多切出 1 支完整切片；6~9 分钟长章节最多 2 支；不要把一个完整论点的前后两半硬拆成 60~80 秒两截。
+- **严禁跨独立议题硬拼（拒绝牵强“A与B”标题）**：仅合并同一论证链或同一提问的追问/佐证；若主持人明确切换新问题或进入不同官方章节（即便同属防务/地缘大类）且两者无直接因果承接，只要各自达到 `{min_s}` 秒门槛或分属独立问答，严禁强行合并为 1 支切片并用“A与B”硬捏双主题标题——应按独立候选分别评估（都够强则分切，较弱一段淘汰或短段标 `is_short_highlight: true`）。
+- **立场归属与措辞忠实铁律**：严格区分“主持人抛出的争议人物/案例”与“嘉宾本人的实际表态”。若主持人追问某人物（如马斯克限制 Starlink）而嘉宾并未点名指责、仅从原则层面阐述边界（如“未经选举的科技高管不应做微观军事决策”），`title`/`reason`/`summary` 严禁写成“点名批评某人”“严厉抨击某人”，应客观表述为“回应某争议：阐述……原则/边界”；禁止把克制、委婉或原则性表述拔高为“痛批/炮轰/怒斥”。
 - **短高光分流（Remix 精选池）**：如果某高能情绪/锋利金句片段天然短于 **{short_max_s} 秒** 且无需或无法自然并入前后完整论证，不要硬凑铺垫、也不要发成破碎的独立长切片，请输出并标注 `is_short_highlight: true`（系统会自动收入 Remix 精选池）。
 - 开头不能以依赖前文的残缺指代词起头（如“所以这个也是”“That's why it works”），必须包含必要的问句或前提句；结尾必须停在完整结论句之后。
 - 切片标题规范：标题必须立足所属章节与全片大主题，提炼嘉宾借该案例论证的宏观核心命题，避免把表层举例场景写成主标题（例如借某部门问卷或内部案例演示“Agentic AI 决策分析能力”，标题应聚焦 AI 决策能力而非该部门本身）。
@@ -295,6 +305,142 @@ def _is_primary_topic_match(keyword: str, primary_topics: list[str]) -> str | No
 
 def _clamp_utt(idx: int, n_utts: int) -> int:
     return max(0, min(int(idx), n_utts - 1))
+
+
+def _split_cross_chapter_topic_merges(
+    candidates: list[Candidate],
+    manifest: ProjectManifest,
+    cfg: dict[str, Any],
+    store: ProjectStore | None = None,
+) -> tuple[list[Candidate], list[dict[str, Any]]]:
+    """Split candidates that forcibly merge >=2 independent chapters of >=min_seconds each."""
+    if _is_dense_chapters(manifest.metadata.chapters, float(manifest.source.duration_s or 0.0)):
+        return candidates, []
+
+    utts = manifest.utterances
+    if not utts:
+        return candidates, []
+
+    min_s = float(cfg.get("clip_duration", {}).get("min_seconds", 90))
+    topic_by_id = {t.topic_id: t for t in manifest.topic_map if not t.is_filler}
+
+    out: list[Candidate] = []
+    split_logs: list[dict[str, Any]] = []
+
+    for cand in candidates:
+        if cand.disposition == "remix_only" or len(cand.topic_ids) < 2:
+            out.append(cand)
+            continue
+
+        matched_topics = [topic_by_id[tid] for tid in cand.topic_ids if tid in topic_by_id]
+        if len(matched_topics) < 2:
+            out.append(cand)
+            continue
+        matched_topics.sort(key=lambda t: (t.start_utt, t.end_utt))
+
+        # Group contiguous topics by normalized chapter_title
+        groups: list[tuple[str, list[TopicMapItem]]] = []
+        for t in matched_topics:
+            ch_norm = re.sub(r"\s+", " ", (t.chapter_title or "").strip().lower())
+            if groups and groups[-1][0] == ch_norm:
+                groups[-1][1].append(t)
+            else:
+                groups.append((ch_norm, [t]))
+
+        non_empty_ch_norms = {ch for ch, _ in groups if ch}
+        if len(non_empty_ch_norms) < 2:
+            out.append(cand)
+            continue
+
+        group_durs = [
+            max(0.0, utts[grp[-1].end_utt].end_s - utts[grp[0].start_utt].start_s)
+            for ch, grp in groups
+            if ch
+        ]
+        qualifying_count = sum(1 for d in group_durs if d >= min_s)
+        if qualifying_count < 2:
+            out.append(cand)
+            continue
+
+        cand_quote_norm = re.sub(r"\W+", "", (cand.key_quote or "").lower())
+        created_titles: list[str] = []
+        for ch_norm, grp in groups:
+            if not ch_norm:
+                continue
+            su = grp[0].start_utt
+            eu = grp[-1].end_utt
+            grp_dur = max(0.0, utts[eu].end_s - utts[su].start_s)
+            if grp_dur < min_s:
+                continue
+
+            if len(grp) == 1:
+                g_title = (grp[0].title or cand.title).strip()
+                g_summary = (grp[0].summary or cand.summary).strip()
+            else:
+                longest = max(grp, key=lambda t: t.end_s - t.start_s)
+                g_title = (longest.title or cand.title).strip()
+                g_summary = "；".join(t.summary.strip() for t in grp if t.summary.strip()) or cand.summary
+
+            g_chapter = (grp[0].chapter_title or cand.chapter_title).strip()
+            g_hook = (utts[su].en or utts[su].zh).strip() if 0 <= su < len(utts) else cand.hook
+
+            span_text_norm = re.sub(
+                r"\W+",
+                "",
+                " ".join(f"{utts[u].en} {utts[u].zh}" for u in range(su, eu + 1)).lower(),
+            )
+            if cand_quote_norm and cand_quote_norm in span_text_norm:
+                g_quote = cand.key_quote
+            else:
+                pu = grp[0].punchline_utt
+                if pu is not None and su <= pu <= eu and 0 <= pu < len(utts):
+                    g_quote = (utts[pu].en or utts[pu].zh).strip()
+                else:
+                    g_quote = ""
+
+            g_slug = _make_slug(g_chapter or g_title)
+            out.append(
+                Candidate(
+                    candidate_id=cand.candidate_id,
+                    topic_ids=[t.topic_id for t in grp],
+                    categories=list(cand.categories),
+                    matched_hot_topics=list(cand.matched_hot_topics),
+                    chapter_title=g_chapter,
+                    title=g_title,
+                    title_en="",
+                    slug=g_slug,
+                    start_utt=su,
+                    end_utt=eu,
+                    hook=g_hook,
+                    reason=f"{cand.reason}（已按独立章节拆分为单主题切片：{g_chapter}）".strip(),
+                    summary=g_summary,
+                    key_quote=g_quote,
+                    score=cand.score,
+                    needs_multimodal_verify=cand.needs_multimodal_verify,
+                    disposition=cand.disposition,
+                    disposition_reason=cand.disposition_reason,
+                )
+            )
+            created_titles.append(f"{g_chapter}: {g_title}")
+
+        split_logs.append(
+            {
+                "orig_candidate_id": cand.candidate_id,
+                "orig_title": cand.title,
+                "orig_topic_ids": list(cand.topic_ids),
+                "split_into": created_titles,
+            }
+        )
+
+    if split_logs:
+        out.sort(key=lambda c: (c.start_utt, c.end_utt))
+        for idx, c in enumerate(out, 1):
+            c.candidate_id = f"C{idx:02d}"
+        if store is not None:
+            store.log(
+                f"[analyze] 跨章节独立话题自动拆分：{len(split_logs)} 组硬拼候选已拆分为独立单主题切片"
+            )
+    return out, split_logs
 
 
 def run_analyze_stage(
@@ -516,6 +662,8 @@ def run_analyze_stage(
             )
         )
 
+    candidates, split_logs = _split_cross_chapter_topic_merges(candidates, manifest, cfg, store=store)
+
     # Record dropped topic reasons back into topic_map
     dropped_map = {str(d.get("topic_id")): str(d.get("reason") or "") for d in (data2.get("dropped_topics") or [])}
     selected_tids = {tid for c in candidates for tid in c.topic_ids}
@@ -549,6 +697,7 @@ def run_analyze_stage(
             "category_counts": cat_counts,
             "suppressed_hot_topics": [s.model_dump() for s in suppressed],
             "dropped_topic_count": sum(1 for t in manifest.topic_map if t.dropped_reason),
+            "split_cross_chapter_candidates": split_logs,
         },
     )
     return manifest

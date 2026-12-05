@@ -476,7 +476,7 @@ def ingest_source(
     folder = vpath.parent
     work_dir = resolve_work_dir(vpath)
     output_dir = folder / "clips"
-    store = ProjectStore(work_dir)
+    store = ProjectStore(work_dir, create=True)
 
     probe = probe_video(vpath)
     analysis_video = _find_clean_analysis_video(vpath)

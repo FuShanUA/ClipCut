@@ -132,7 +132,7 @@ remix:
   duck_release_ms: 350
 cover:
   style: natural
-  prefer_two_shot: true
+  prefer_two_shot: false
   remix_card_pip: true
 navigation:
   style: top_nav

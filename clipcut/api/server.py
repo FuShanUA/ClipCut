@@ -10,6 +10,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -74,12 +75,16 @@ from ..pipeline.verify_and_plan import (
     distill_clean_cut_title,
     distill_compilation_title,
     distill_target_publish_description,
+    distill_wechat_short_title,
     get_compilation_clips,
     is_untranslated_clean_cut_title,
     select_curated_top_clips,
     snap_bounds_with_acoustic_guard,
 )
 from ..publish import (
+    BILI_TITLE_MAX_CHARS,
+    WECHAT_TITLE_MAX_CHARS,
+    XHS_TITLE_MAX_CHARS,
     get_platforms_status,
     get_wechat_collections,
     launch_platform_login,
@@ -87,8 +92,10 @@ from ..publish import (
     publish_to_platforms,
     reset_publish_records,
     reupload_covers_to_platforms,
+    smart_shorten_wechat_title_rule,
+    validate_publish_titles,
 )
-from ..publish.publishers import _default_target_metadata
+from ..publish.publishers import _default_target_metadata, _get_target_publish_draft
 from ..receipts import ProjectStore
 from ..render.renderer import (
     refresh_single_cover,
@@ -344,28 +351,39 @@ def _cleanup_stale_running_publish_records(store: ProjectStore, job_running: boo
     return store.update_manifest(_mutate)
 
 
+_REGISTRY_LOCK = threading.RLock()
+
+
+def _is_unmounted_external_volume(path: Path) -> bool:
+    parts = path.parts
+    return len(parts) >= 3 and parts[:2] == ("/", "Volumes") and not (Path("/Volumes") / parts[2]).exists()
+
+
 def _load_registry() -> dict[str, dict[str, Any]]:
-    if not REGISTRY_PATH.exists():
-        return {}
-    try:
-        return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    with _REGISTRY_LOCK:
+        if not REGISTRY_PATH.exists():
+            return {}
+        try:
+            return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
 
 
 def _save_registry(reg: dict[str, dict[str, Any]]) -> None:
-    REGISTRY_PATH.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _REGISTRY_LOCK:
+        REGISTRY_PATH.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _register_project(project_id: str, work_dir: Path, title: str, video_path: str) -> None:
-    reg = _load_registry()
-    reg[project_id] = {
-        "project_id": project_id,
-        "work_dir": str(work_dir),
-        "title": title,
-        "video_path": video_path,
-    }
-    _save_registry(reg)
+    with _REGISTRY_LOCK:
+        reg = _load_registry()
+        reg[project_id] = {
+            "project_id": project_id,
+            "work_dir": str(work_dir),
+            "title": title,
+            "video_path": video_path,
+        }
+        _save_registry(reg)
 
 
 def _get_store(project_id: str) -> ProjectStore:
@@ -374,7 +392,7 @@ def _get_store(project_id: str) -> ProjectStore:
     if not entry:
         raise HTTPException(status_code=404, detail=f"未找到项目: {project_id}")
     work_dir = Path(entry["work_dir"])
-    store = ProjectStore(work_dir)
+    store = ProjectStore(work_dir, create=False)
     if not store.exists():
         raise HTTPException(status_code=404, detail=f"项目状态文件缺失: {store.manifest_path}")
     return store
@@ -598,6 +616,7 @@ class PublishRequest(BaseModel):
     target: str
     platforms: list[str]
     title: str | None = None
+    wechat_title: str | None = None
     cover_title: str | None = None
     desc: str | None = None
     tags: list[str] | None = None
@@ -605,6 +624,11 @@ class PublishRequest(BaseModel):
     collection: str | None = None
     tid: int | None = None
     ui_schema: int | None = None
+
+
+class ShortenWechatTitleRequest(BaseModel):
+    title: str
+    target: str | None = None
 
 
 class SuggestPublishDescRequest(BaseModel):
@@ -710,9 +734,10 @@ def api_scan(req: ScanRequest):
 def list_projects():
     reg = _load_registry()
     items = []
+    stale_pids: list[str] = []
     for pid, entry in reg.items():
         wd = Path(entry["work_dir"])
-        store = ProjectStore(wd)
+        store = ProjectStore(wd, create=False)
         if store.exists():
             try:
                 m = store.load()
@@ -728,6 +753,24 @@ def list_projects():
                 )
             except Exception:
                 continue
+        elif not _is_unmounted_external_volume(wd):
+            stale_pids.append(pid)
+
+    if stale_pids:
+        with _REGISTRY_LOCK:
+            latest_reg = _load_registry()
+            changed = False
+            for pid in stale_pids:
+                latest_entry = latest_reg.get(pid)
+                if not latest_entry:
+                    continue
+                latest_wd = Path(latest_entry["work_dir"])
+                if not ProjectStore(latest_wd, create=False).exists():
+                    latest_reg.pop(pid, None)
+                    changed = True
+            if changed:
+                _save_registry(latest_reg)
+
     items.sort(key=lambda x: x["updated_at"], reverse=True)
     return {"projects": items}
 
@@ -737,7 +780,7 @@ def open_project(req: OpenProjectRequest):
     try:
         vpath = Path(req.video_path).expanduser().resolve()
         wd = resolve_work_dir(vpath)
-        store = ProjectStore(wd)
+        store = ProjectStore(wd, create=False)
         if store.exists() and not any([req.subtitle_path, req.info_json_path, req.source_url, req.manual_title, req.manual_description]):
             manifest = store.load()
         else:
@@ -2339,11 +2382,39 @@ def api_publish_project(project_id: str, req: PublishRequest):
         raise HTTPException(status_code=400, detail="请至少选择一个发布平台")
     manifest_chk = store.load()
     try:
-        vpath, _, _, _, _, _ = _default_target_metadata(manifest_chk, req.target)
+        vpath, def_title, _, _, _, _ = _default_target_metadata(manifest_chk, req.target)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     if vpath is None or not vpath.exists():
         raise HTTPException(status_code=400, detail="目标视频尚未渲染，请先执行渲染后再发布")
+
+    eff_title = (req.title or "").strip() or def_title
+    saved_draft = _get_target_publish_draft(manifest_chk, req.target)
+    if req.wechat_title is not None:
+        eff_wechat_title = req.wechat_title.strip()
+    elif "wechat" in req.platforms:
+        eff_wechat_title = (
+            saved_draft.wechat_title.strip()
+            if (
+                saved_draft
+                and saved_draft.wechat_title.strip()
+                and (
+                    not (req.title or "").strip()
+                    or (req.title or "").strip() == (saved_draft.title or "").strip()
+                )
+            )
+            else eff_title
+        )
+    else:
+        eff_wechat_title = ""
+
+    title_errors = validate_publish_titles(
+        req.platforms,
+        title=eff_title,
+        wechat_title=eff_wechat_title,
+    )
+    if title_errors:
+        raise HTTPException(status_code=400, detail="；".join(title_errors))
 
     job_id = f"pub_{uuid.uuid4().hex[:8]}"
     col_str = (req.collection or "").strip()
@@ -2363,6 +2434,7 @@ def api_publish_project(project_id: str, req: PublishRequest):
                 target=req.target,
                 platforms=req.platforms,
                 title=req.title,
+                wechat_title=req.wechat_title,
                 cover_title=req.cover_title,
                 desc=req.desc,
                 tags=req.tags,
@@ -2380,6 +2452,24 @@ def api_publish_project(project_id: str, req: PublishRequest):
 
     threading.Thread(target=_worker, daemon=True).start()
     return {"started": True, "job_id": job_id, "target": req.target, "platforms": req.platforms}
+
+
+@app.post("/api/projects/{project_id}/publish/shorten-wechat-title")
+def shorten_wechat_title_endpoint(project_id: str, req: ShortenWechatTitleRequest):
+    store = _get_store(project_id)
+    cfg = load_editorial_config()
+    manifest = store.load()
+    short_title, source = distill_wechat_short_title(
+        req.title,
+        manifest=manifest,
+        target=req.target or "",
+        cfg=cfg,
+    )
+    return {
+        "wechat_title": short_title,
+        "source": source,
+        "length": len(short_title),
+    }
 
 
 @app.post("/api/projects/{project_id}/publish/suggest-desc")
@@ -2442,6 +2532,40 @@ def api_publish_batch_project(project_id: str, req: BatchPublishRequest):
         if skipped_already_published:
             raise HTTPException(status_code=400, detail="所选已渲染切片在目标平台均已存草稿或已发布（如需重传请取消「跳过已上传」）")
         raise HTTPException(status_code=400, detail="没有符合批量上传条件的已渲染切片")
+
+    batch_title_errors: list[str] = []
+    for cid in runnable_targets:
+        clip = clip_by_id[cid]
+        eff_title = (
+            clip.publish_draft.title.strip()
+            if clip.publish_draft and clip.publish_draft.title.strip()
+            else (clip.title or clip.cover_title).strip()
+        )
+        saved_wx = (
+            clip.publish_draft.wechat_title.strip()
+            if clip.publish_draft and clip.publish_draft.wechat_title
+            else ""
+        )
+        if "bilibili" in req.platforms:
+            if not eff_title:
+                batch_title_errors.append(f"#{clip.index:02d} B站标题不能为空")
+            elif len(eff_title) > BILI_TITLE_MAX_CHARS:
+                batch_title_errors.append(
+                    f"#{clip.index:02d} B站标题 {len(eff_title)} 字，超过 {BILI_TITLE_MAX_CHARS} 字上限"
+                )
+        if "wechat" in req.platforms and saved_wx and len(saved_wx) > WECHAT_TITLE_MAX_CHARS:
+            batch_title_errors.append(
+                f"#{clip.index:02d} 视频号标题 {len(saved_wx)} 字，超过 {WECHAT_TITLE_MAX_CHARS} 字上限"
+            )
+        if "xiaohongshu" in req.platforms:
+            if not eff_title:
+                batch_title_errors.append(f"#{clip.index:02d} 小红书标题不能为空")
+            elif len(eff_title) > XHS_TITLE_MAX_CHARS:
+                batch_title_errors.append(
+                    f"#{clip.index:02d} 小红书标题 {len(eff_title)} 字，超过 {XHS_TITLE_MAX_CHARS} 字上限"
+                )
+    if batch_title_errors:
+        raise HTTPException(status_code=400, detail="；".join(batch_title_errors))
 
     job_id = f"pubbatch_{uuid.uuid4().hex[:8]}"
     col_str = (req.collection or "").strip()
@@ -2576,15 +2700,21 @@ def get_receipts(project_id: str, stage: str | None = Query(None), limit: int = 
     }
 
 
-def _stream_file_range(file_path: Path, request: Request):
+def _stream_file_range(file_path: Path, request: Request, download: bool = False):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail=f"媒体文件不存在: {file_path.name}")
     file_size = file_path.stat().st_size
     content_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
     range_header = request.headers.get("range")
+    headers = {}
+    if download:
+        ascii_name = file_path.name.encode("ascii", "ignore").decode("ascii") or "download"
+        headers["Content-Disposition"] = (
+            f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(file_path.name)}"
+        )
 
     if not range_header:
-        return FileResponse(str(file_path), media_type=content_type)
+        return FileResponse(str(file_path), media_type=content_type, headers=headers)
 
     try:
         units, rng = range_header.split("=", 1)
@@ -2613,25 +2743,32 @@ def _stream_file_range(file_path: Path, request: Request):
         "Content-Range": f"bytes {start}-{end}/{file_size}",
         "Accept-Ranges": "bytes",
         "Content-Length": str(chunk_size),
+        **headers,
     }
     return StreamingResponse(iterfile(), status_code=206, headers=headers, media_type=content_type)
 
 
 @app.get("/api/projects/{project_id}/media/{kind}")
-def stream_media(project_id: str, kind: str, request: Request, clip_id: str | None = Query(None)):
+def stream_media(
+    project_id: str,
+    kind: str,
+    request: Request,
+    clip_id: str | None = Query(None),
+    download: bool = Query(False),
+):
     store = _get_store(project_id)
     manifest = store.load()
     if kind == "source":
-        return _stream_file_range(Path(manifest.source.render_video), request)
+        return _stream_file_range(Path(manifest.source.render_video), request, download=download)
     if kind == "remix":
         if not manifest.remix.output_file:
             raise HTTPException(status_code=404, detail="Remix 尚未渲染")
-        return _stream_file_range(Path(manifest.remix.output_file), request)
+        return _stream_file_range(Path(manifest.remix.output_file), request, download=download)
     if kind == "clip":
         c = next((x for x in manifest.clips if x.clip_id == clip_id), None)
         if not c or not c.output_file:
             raise HTTPException(status_code=404, detail="该切片尚未渲染")
-        return _stream_file_range(Path(c.output_file), request)
+        return _stream_file_range(Path(c.output_file), request, download=download)
     if kind == "cover":
         c = next((x for x in manifest.clips if x.clip_id == clip_id), None)
         if not c or not c.cover_file:
@@ -2644,7 +2781,7 @@ def stream_media(project_id: str, kind: str, request: Request, clip_id: str | No
     if kind == "compilation":
         if not manifest.compilation.output_file:
             raise HTTPException(status_code=404, detail="精选集尚未渲染")
-        return _stream_file_range(Path(manifest.compilation.output_file), request)
+        return _stream_file_range(Path(manifest.compilation.output_file), request, download=download)
     if kind == "compilation_cover":
         if not manifest.compilation.cover_file:
             raise HTTPException(status_code=404, detail="精选集封面不存在")
@@ -2652,7 +2789,7 @@ def stream_media(project_id: str, kind: str, request: Request, clip_id: str | No
     if kind == "clean_cut":
         if not manifest.clean_cut.output_file:
             raise HTTPException(status_code=404, detail="全片净版尚未渲染")
-        return _stream_file_range(Path(manifest.clean_cut.output_file), request)
+        return _stream_file_range(Path(manifest.clean_cut.output_file), request, download=download)
     if kind == "clean_cut_cover":
         if not manifest.clean_cut.cover_file:
             raise HTTPException(status_code=404, detail="全片净版封面不存在")

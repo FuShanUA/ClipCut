@@ -359,6 +359,7 @@ export const api = {
       target: string;
       platforms: string[];
       title?: string;
+      wechat_title?: string;
       cover_title?: string;
       desc?: string;
       tags?: string[];
@@ -369,6 +370,18 @@ export const api = {
   ) =>
     req<{ started: boolean; job_id: string; target: string; platforms: string[] }>(
       `/api/projects/${projectId}/publish`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  shortenWechatTitle: (
+    projectId: string,
+    payload: { title: string; target?: string }
+  ) =>
+    req<{ wechat_title: string; source: string; length: number }>(
+      `/api/projects/${projectId}/publish/shorten-wechat-title`,
       {
         method: "POST",
         body: JSON.stringify(payload),

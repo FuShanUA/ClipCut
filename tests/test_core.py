@@ -2648,3 +2648,772 @@ def test_wrap_title_smart_avoids_dangling_and_breaks_before_brackets():
     assert len(lines2) == 2
     assert len(lines2[1]) >= 4
     assert len(lines2[0]) >= 4
+
+
+def test_plan_remix_single_segment_collapse_review_and_title_reconcile(tmp_path: Path, monkeypatch):
+    from clipcut.pipeline.verify_and_plan import plan_remix_from_clips
+    from clipcut.receipts import ProjectStore
+
+    # Scenario A: 1260s video (hard_cap_s=126s), 2 clips, 1st draft collapses to 1 segment -> review recovers 2 themes
+    store_a = ProjectStore(tmp_path / "work_a")
+    utts_a = [
+        Utterance(id=0, start_s=0.0, end_s=88.0, zh="欧洲蓝筹企业AI采用率严重滞后。"),
+        Utterance(id=1, start_s=90.0, end_s=135.0, zh="开放权重微调将优于闭源模型。"),
+        Utterance(id=2, start_s=137.0, end_s=185.0, zh="科技高管不应越权干预主权国家军事决策。"),
+    ]
+    m_a = ProjectManifest(
+        project_id="test-collapse-review",
+        source=MediaSource(
+            analysis_video=str(tmp_path / "va.mp4"),
+            render_video=str(tmp_path / "va.mp4"),
+            duration_s=1260.0,
+            work_dir=str(tmp_path / "work_a"),
+            output_dir=str(tmp_path / "clips_a"),
+        ),
+        metadata=VideoMetadata(original_title="Palantir Europe", original_theme_zh="Palantir高管访谈"),
+        utterances=utts_a,
+        clips=[
+            ClipItem(clip_id="clip_01", index=1, enabled=True, title="AI采用率与开放权重", start_utt=0, end_utt=1, start_s=0.0, end_s=135.0),
+            ClipItem(clip_id="clip_02", index=2, enabled=True, title="科技干预边界", start_utt=2, end_utt=2, start_s=137.0, end_s=185.0),
+        ],
+    )
+    store_a.save(m_a)
+
+    calls_a: list[str] = []
+
+    class MockLLMRes:
+        def __init__(self, parsed):
+            self.parsed = parsed
+            self.provider = "dashscope"
+            self.model = "qwen3.8-max"
+            self.prompt_tokens = 100
+            self.output_tokens = 80
+            self.elapsed_ms = 20
+
+    def fake_llm_a(*args, **kwargs):
+        calls_a.append(kwargs.get("prompt", ""))
+        if len(calls_a) == 1:
+            # First draft: 1st segment 88s + 2nd segment 48s > 126s -> 2nd dropped, collapses to 1 segment
+            return MockLLMRes({
+                "remix_title": "AI与防务",
+                "editorial_thesis": "两段观点",
+                "themes": [
+                    {
+                        "theme_id": "TH01",
+                        "group_label": "AI采用",
+                        "card_title": "欧洲AI采用率滞后",
+                        "segments": [
+                            {"source_clip_id": "clip_01", "start_utt": 0, "end_utt": 0, "quote": "欧洲蓝筹企业AI采用率严重滞后。", "beat_type": "qa_argument"},
+                        ],
+                    },
+                    {
+                        "theme_id": "TH02",
+                        "group_label": "防务边界",
+                        "card_title": "技术决策应交主权国家",
+                        "segments": [
+                            {"source_clip_id": "clip_02", "start_utt": 2, "end_utt": 2, "quote": "科技高管不应越权干预主权国家军事决策。", "beat_type": "qa_argument"},
+                        ],
+                    },
+                ],
+            })
+        # Review pass: recovers 2 compact segments totaling 93s <= 126s
+        return MockLLMRes({
+            "single_theme_confirmed": False,
+            "remix_title": "开放权重与防务决策边界",
+            "editorial_thesis": "聚焦开放权重微调与技术决策边界两大命题。",
+            "themes": [
+                {
+                    "theme_id": "TH01",
+                    "group_label": "AI路线",
+                    "card_title": "开放权重微调优于闭源",
+                    "segments": [
+                        {"source_clip_id": "clip_01", "start_utt": 1, "end_utt": 1, "segment_title": "开放权重微调优于闭源", "quote": "开放权重微调将优于闭源模型。", "beat_type": "punchline"},
+                    ],
+                },
+                {
+                    "theme_id": "TH02",
+                    "group_label": "防务边界",
+                    "card_title": "技术决策应交主权国家",
+                    "segments": [
+                        {"source_clip_id": "clip_02", "start_utt": 2, "end_utt": 2, "segment_title": "技术决策应交主权国家", "quote": "科技高管不应越权干预主权国家军事决策。", "beat_type": "qa_argument"},
+                    ],
+                },
+            ],
+        })
+
+    monkeypatch.setattr("clipcut.pipeline.verify_and_plan.ClipCutLLM.generate_json", fake_llm_a)
+    planned_a = plan_remix_from_clips(m_a, store_a, {}, run_id="run_a")
+    assert len(calls_a) == 2
+    assert len(planned_a.remix.items) == 2
+    assert [it.group_label for it in planned_a.remix.items] == ["AI路线", "防务边界"]
+    receipts_a = [json.loads(line) for line in store_a.receipts_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    plan_rcpt_a = [r for r in receipts_a if r.get("action") == "plan_remix"][-1]
+    assert plan_rcpt_a["details"]["single_segment_reviewed"] is True
+    assert plan_rcpt_a["details"]["theme_count"] == 2
+
+    # Scenario B: TH01 planned 2 segments, 2nd dropped by budget, review confirms single theme -> title reconciled to match transcript
+    store_b = ProjectStore(tmp_path / "work_b")
+    utts_b = [
+        Utterance(id=0, start_s=0.0, end_s=88.0, zh="欧洲蓝筹企业AI采用率远远落后于美国。"),
+        Utterance(id=1, start_s=90.0, end_s=140.0, zh="开放权重微调将终结双寡头垄断。"),
+        Utterance(id=2, start_s=200.0, end_s=260.0, zh="普通背景过场讨论。"),
+    ]
+    m_b = ProjectManifest(
+        project_id="test-title-reconcile",
+        source=MediaSource(
+            analysis_video=str(tmp_path / "vb.mp4"),
+            render_video=str(tmp_path / "vb.mp4"),
+            duration_s=1260.0,
+            work_dir=str(tmp_path / "work_b"),
+            output_dir=str(tmp_path / "clips_b"),
+        ),
+        metadata=VideoMetadata(original_title="Palantir Europe", original_theme_zh="Palantir高管访谈"),
+        utterances=utts_b,
+        clips=[
+            ClipItem(clip_id="clip_01", index=1, enabled=True, title="AI采用与路线", start_utt=0, end_utt=1, start_s=0.0, end_s=140.0),
+            ClipItem(clip_id="clip_02", index=2, enabled=True, title="背景讨论", start_utt=2, end_utt=2, start_s=200.0, end_s=260.0),
+        ],
+    )
+    store_b.save(m_b)
+
+    calls_b: list[str] = []
+
+    def fake_llm_b(*args, **kwargs):
+        calls_b.append(kwargs.get("prompt", ""))
+        if len(calls_b) == 1:
+            return MockLLMRes({
+                "remix_title": "欧洲AI与双寡头",
+                "editorial_thesis": "包含采用率与双寡头两段。",
+                "themes": [
+                    {
+                        "theme_id": "TH01",
+                        "group_label": "AI路线",
+                        "card_title": "开放权重微调将终结闭源双寡头",
+                        "segments": [
+                            {"source_clip_id": "clip_01", "start_utt": 0, "end_utt": 0, "quote": "欧洲蓝筹企业AI采用率远远落后于美国。", "beat_type": "qa_argument"},
+                            {"source_clip_id": "clip_01", "start_utt": 1, "end_utt": 1, "quote": "开放权重微调将终结双寡头垄断。", "beat_type": "punchline"},
+                        ],
+                    }
+                ],
+            })
+        if len(calls_b) == 2:
+            # Review confirms single theme, still carrying stale 2-segment group card_title before reconcile
+            return MockLLMRes({
+                "single_theme_confirmed": True,
+                "remix_title": "欧美AI鸿沟与双寡头",
+                "editorial_thesis": "聚焦欧美AI采纳差距与双寡头垄断。",
+                "themes": [
+                    {
+                        "theme_id": "TH01",
+                        "group_label": "AI路线",
+                        "card_title": "开放权重微调将终结闭源双寡头",
+                        "segments": [
+                            {"source_clip_id": "clip_01", "start_utt": 0, "end_utt": 0, "quote": "欧洲蓝筹企业AI采用率远远落后于美国。", "beat_type": "qa_argument"},
+                            {"source_clip_id": "clip_01", "start_utt": 1, "end_utt": 1, "quote": "开放权重微调将终结双寡头垄断。", "beat_type": "punchline"},
+                        ],
+                    }
+                ],
+            })
+        # Reconcile pass: fixes titles to reflect ONLY surviving utt 0
+        return MockLLMRes({
+            "remix_title": "欧美企业AI采用率断层警示",
+            "editorial_thesis": "仅聚焦欧洲蓝筹企业AI采用率大幅落后美国的警示。",
+            "items": [
+                {
+                    "remix_id": "rmx_01",
+                    "group_label": "AI采用断层",
+                    "card_title": "欧洲企业AI采用率大幅落后美国",
+                    "reason": "嘉宾警告欧洲蓝筹企业若不追赶将失去竞争力。",
+                }
+            ],
+        })
+
+    monkeypatch.setattr("clipcut.pipeline.verify_and_plan.ClipCutLLM.generate_json", fake_llm_b)
+    planned_b = plan_remix_from_clips(m_b, store_b, {}, run_id="run_b")
+    assert len(calls_b) == 3
+    assert len(planned_b.remix.items) == 1
+    assert planned_b.remix.items[0].card_title == "欧洲企业AI采用率大幅落后美国"
+    assert planned_b.remix.items[0].group_label == "AI采用断层"
+    assert planned_b.remix.title == "欧美企业AI采用率断层警示（速览混剪）"
+    assert "双寡头" not in planned_b.remix.editorial_thesis
+    receipts_b = [json.loads(line) for line in store_b.receipts_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    plan_rcpt_b = [r for r in receipts_b if r.get("action") == "plan_remix"][-1]
+    assert plan_rcpt_b["details"]["title_reconciled"] is True
+    assert plan_rcpt_b["details"]["theme_count"] == 1
+
+
+def test_render_remix_and_compilation_hide_top_nav_for_single_segment(tmp_path: Path, monkeypatch):
+    import subprocess
+    from PIL import Image
+    from clipcut.pipeline.verify_and_plan import compute_compilation_render_hash, compute_remix_render_hash
+    from clipcut.receipts import ProjectStore
+    from clipcut.render import renderer
+    from clipcut.render.renderer import _render_compilation, _render_remix, _write_markdown_deliverables
+
+    vid = tmp_path / "src.mp4"
+    vid.write_bytes(b"video")
+    out_dir = tmp_path / "clips"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    store = ProjectStore(tmp_path / "work")
+
+    m = ProjectManifest(
+        project_id="test-single-nav",
+        source=MediaSource(
+            analysis_video=str(vid),
+            render_video=str(vid),
+            duration_s=1200.0,
+            width=1920,
+            height=1080,
+            fps=30.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(out_dir),
+        ),
+        metadata=VideoMetadata(original_title="Test", original_theme_zh="欧洲AI采纳", channel_zh="彭博"),
+        utterances=[Utterance(id=0, start_s=0.0, end_s=20.0, zh="欧洲AI采用率滞后。")],
+        clips=[ClipItem(clip_id="clip_01", index=1, enabled=True, title="欧美AI差距", start_utt=0, end_utt=0, start_s=0.0, end_s=20.0)],
+        remix=RemixConfig(
+            enabled=True,
+            title="欧美AI采纳差距（速览混剪）",
+            card_mode="group",
+            items=[
+                RemixItem(
+                    remix_id="rmx_01",
+                    order=1,
+                    enabled=True,
+                    source_clip_id="clip_01",
+                    theme_id="TH01",
+                    group_label="AI采用",
+                    card_title="欧洲AI采用率滞后",
+                    start_utt=0,
+                    end_utt=0,
+                    start_s=0.0,
+                    end_s=20.0,
+                    quote="欧洲AI采用率滞后。",
+                    reason="核心观点",
+                )
+            ],
+        ),
+    )
+
+    # 1. Render hash tracks effective_top_nav for 1-segment vs 2-segment
+    h_one = compute_remix_render_hash(m)
+    m_two = m.model_copy(deep=True)
+    m_two.remix.items.append(
+        RemixItem(
+            remix_id="rmx_02",
+            order=2,
+            enabled=True,
+            source_clip_id="clip_01",
+            theme_id="TH02",
+            group_label="防务主权",
+            card_title="主权AI部署",
+            start_utt=0,
+            end_utt=0,
+            start_s=25.0,
+            end_s=45.0,
+        )
+    )
+    h_two = compute_remix_render_hash(m_two)
+    assert h_one != h_two
+
+    # Verify compilation render hash also differs (and single-clip compilation hides top nav)
+    m.compilation.clip_ids = ["clip_01"]
+    assert compute_compilation_render_hash(m)
+
+    portrait_calls: list[dict] = []
+    nav_bar_calls: list[dict] = []
+
+    def fake_portrait_overlay(**kwargs):
+        portrait_calls.append(kwargs)
+        return Image.new("RGBA", (1080, 1920), (0, 0, 0, 0)), 420, 608
+
+    def fake_nav_bar(**kwargs):
+        nav_bar_calls.append(kwargs)
+        return Image.new("RGBA", (1920, 82), (0, 0, 0, 0))
+
+    def fake_ok_video(*args, **kwargs):
+        for arg in args:
+            if isinstance(arg, Path) and arg.suffix == ".mp4":
+                arg.parent.mkdir(parents=True, exist_ok=True)
+                arg.write_bytes(b"mp4data" * 300)
+        for v in kwargs.values():
+            if isinstance(v, Path) and v.suffix == ".mp4":
+                v.parent.mkdir(parents=True, exist_ok=True)
+                v.write_bytes(b"mp4data" * 300)
+        return True, "", ""
+
+    def fake_run_ffmpeg_encode(cmd_vt, cmd_x264, use_vt):
+        out_p = Path(cmd_vt[-1])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"mp4data" * 300)
+        return True, "", ""
+
+    def fake_run_subproc(cmd, **kwargs):
+        if cmd and str(cmd[-1]).endswith(".mp4"):
+            out_p = Path(cmd[-1])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"mp4data" * 300)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(renderer, "compose_portrait_frame_overlay_image", fake_portrait_overlay)
+    monkeypatch.setattr(renderer, "compose_nav_bar_overlay_image", fake_nav_bar)
+    monkeypatch.setattr(renderer, "_create_title_card_video", lambda **kw: fake_ok_video(kw["out_mp4"])[0])
+    monkeypatch.setattr(renderer, "select_best_frame_for_interval", lambda **kw: None)
+    monkeypatch.setattr(renderer, "_probe_video_wh", lambda *a, **k: (1920, 1080))
+    monkeypatch.setattr(renderer, "_run_ffmpeg_encode", fake_run_ffmpeg_encode)
+    monkeypatch.setattr(renderer, "run_cancellable_subprocess", fake_run_subproc)
+    monkeypatch.setattr(renderer, "_render_single_clip", lambda *a, **k: fake_ok_video(a[2]))
+    monkeypatch.setattr(renderer, "_overlay_nav_bar_on_video", lambda *a, **k: fake_ok_video(a[2]))
+    monkeypatch.setattr(renderer, "_generate_remix_cover", lambda **kw: False)
+    monkeypatch.setattr(renderer, "_generate_compilation_cover", lambda **kw: False)
+    monkeypatch.setattr(renderer, "ensure_default_assets", lambda: {"sfx": tmp_path / "sfx.wav", "bgm": tmp_path / "bgm.mp3"})
+
+    # Portrait 1-segment remix & compilation -> show_nav=False, labels=[]
+    cfg_portrait = load_editorial_config()
+    cfg_portrait["navigation"] = {"style": "top_nav", "remix_style": "both", "compilation_style": "both", "screen_layout": "portrait"}
+    _render_remix(m, store, cfg_portrait, False, "r1", hero_pool=[], published_date="2026-12-02")
+    assert len(portrait_calls) == 1
+    assert portrait_calls[0]["show_nav"] is False
+    assert portrait_calls[0]["labels"] == []
+    assert portrait_calls[0]["active_meta_title"] == "欧洲AI采用率滞后"
+
+    portrait_calls.clear()
+    _render_compilation(m, store, cfg_portrait, False, "c1", hero_pool=[], published_date="2026-12-02")
+    assert len(portrait_calls) == 1
+    assert portrait_calls[0]["show_nav"] is False
+    assert portrait_calls[0]["labels"] == []
+
+    # Landscape 1-segment remix & compilation -> compose_nav_bar_overlay_image NOT called
+    cfg_land = load_editorial_config()
+    cfg_land["navigation"] = {"style": "top_nav", "remix_style": "both", "compilation_style": "both", "screen_layout": "landscape"}
+    m.remix.last_rendered_hash = ""
+    m.compilation.last_rendered_hash = ""
+    _render_remix(m, store, cfg_land, False, "r2", hero_pool=[], published_date="2026-12-02")
+    _render_compilation(m, store, cfg_land, False, "c2", hero_pool=[], published_date="2026-12-02")
+    assert nav_bar_calls == []
+
+    # remix_script.md reflects hidden top nav
+    _write_markdown_deliverables(m, out_dir)
+    rmx_md = (out_dir / "remix_script.md").read_text(encoding="utf-8")
+    assert "仅 1 段，自动隐藏顶部导航" in rmx_md
+
+
+def test_analyze_prompts_stance_fidelity_and_no_forced_merge():
+    from clipcut.pipeline.analyze import _build_pass1_prompt, _build_pass2_prompt
+
+    cfg = load_editorial_config()
+    utts = [Utterance(id=i, start_s=i * 60.0, end_s=(i + 1) * 60.0, zh=f"第{i}句。") for i in range(21)]
+    # 9 chapters over 21 mins (avg 140s) -> must NOT trigger dense chapter forced merge
+    chapters = [
+        Chapter(index=i, title=f"Ch{i}", start_s=i * 140.0, end_s=(i + 1) * 140.0)
+        for i in range(9)
+    ]
+    m = ProjectManifest(
+        project_id="test-21m-9ch",
+        source=MediaSource(
+            analysis_video="v.mp4",
+            render_video="v.mp4",
+            duration_s=1260.0,
+            work_dir="/tmp/w",
+            output_dir="/tmp/o",
+        ),
+        metadata=VideoMetadata(original_title="Palantir on AI in Europe", chapters=chapters),
+        utterances=utts,
+        topic_map=[
+            TopicMapItem(topic_id="T01", start_utt=0, end_utt=5, start_s=0.0, end_s=359.0, title="话题1", summary="总结1"),
+        ],
+    )
+    p1 = _build_pass1_prompt(m, "txt")
+    assert "密集短章节强制归并" not in p1
+    assert "立场归属与措辞忠实" in p1
+
+    p2 = _build_pass2_prompt(m, cfg, "txt")
+    assert "严禁跨独立议题硬拼" in p2
+    assert "立场归属与措辞忠实铁律" in p2
+
+
+def test_split_cross_chapter_topic_merges_splits_independent_chapters():
+    from clipcut.pipeline.analyze import _split_cross_chapter_topic_merges
+
+    cfg = load_editorial_config()
+    utts = [
+        Utterance(id=0, start_s=995.0, end_s=1050.0, zh="乌克兰立场开头。", en="Ukraine start."),
+        Utterance(id=1, start_s=1050.5, end_s=1144.0, zh="科技高管不应做微观军事决策。", en="Unelected execs."),
+        Utterance(id=2, start_s=1144.5, end_s=1200.0, zh="北约采用Maven系统。", en="NATO adoption."),
+        Utterance(id=3, start_s=1200.5, end_s=1249.0, zh="瑞典荷兰成为主权版本客户。", en="Sweden and Netherlands."),
+    ]
+    chapters_9 = [Chapter(index=i, title=f"Ch{i}", start_s=i * 140.0, end_s=(i + 1) * 140.0) for i in range(9)]
+    chapters_9[7].title = "Geopolitics and alliances"
+    chapters_9[8].title = "NATO and future expansion"
+
+    t06 = TopicMapItem(
+        topic_id="T06",
+        start_utt=0,
+        end_utt=1,
+        start_s=995.0,
+        end_s=1144.0,
+        chapter_title="Geopolitics and alliances",
+        title="乌克兰战事立场与科技公司决策边界",
+        summary="嘉宾阐述技术使用权应交由主权国家。",
+        punchline_utt=1,
+    )
+    t07 = TopicMapItem(
+        topic_id="T07",
+        start_utt=2,
+        end_utt=3,
+        start_s=1144.5,
+        end_s=1249.0,
+        chapter_title="NATO and future expansion",
+        title="成为北约操作系统与欧洲主权版本扩张",
+        summary="披露瑞典、荷兰与波兰主权版本进展。",
+        punchline_utt=3,
+    )
+    m = ProjectManifest(
+        project_id="test-split-cross-ch",
+        source=MediaSource(
+            analysis_video="v.mp4",
+            render_video="v.mp4",
+            duration_s=1260.0,
+            work_dir="/tmp/w",
+            output_dir="/tmp/o",
+        ),
+        metadata=VideoMetadata(chapters=chapters_9),
+        utterances=utts,
+        topic_map=[t06, t07],
+    )
+    merged_cand = Candidate(
+        candidate_id="C03",
+        topic_ids=["T06", "T07"],
+        categories=["key_dialogue"],
+        chapter_title="Geopolitics and alliances / NATO and future expansion",
+        title="科技公司决策边界与北约扩张",
+        start_utt=0,
+        end_utt=3,
+        key_quote="Unelected execs.",
+        score=8.8,
+        needs_multimodal_verify=True,
+    )
+
+    # 1. Non-dense 9 chapters -> split into 2 independent candidates
+    split_cands, logs = _split_cross_chapter_topic_merges([merged_cand], m, cfg)
+    assert len(split_cands) == 2
+    assert len(logs) == 1
+    assert split_cands[0].topic_ids == ["T06"]
+    assert split_cands[0].title == "乌克兰战事立场与科技公司决策边界"
+    assert (split_cands[0].start_utt, split_cands[0].end_utt) == (0, 1)
+    assert split_cands[0].key_quote == "Unelected execs."
+    assert split_cands[1].topic_ids == ["T07"]
+    assert split_cands[1].title == "成为北约操作系统与欧洲主权版本扩张"
+    assert (split_cands[1].start_utt, split_cands[1].end_utt) == (2, 3)
+
+    # 2. Dense 25 chapters -> do NOT split
+    m_dense = m.model_copy(
+        update={
+            "source": m.source.model_copy(update={"duration_s": 2500.0}),
+            "metadata": VideoMetadata(
+                chapters=[Chapter(index=i, title=f"D{i}", start_s=i * 100.0, end_s=(i + 1) * 100.0) for i in range(25)]
+            ),
+        }
+    )
+    dense_out, dense_logs = _split_cross_chapter_topic_merges([merged_cand], m_dense, cfg)
+    assert len(dense_out) == 1
+    assert dense_logs == []
+
+    # 3. Same chapter -> do NOT split
+    t07_same = t07.model_copy(update={"chapter_title": "Geopolitics and alliances"})
+    m_same = m.model_copy(update={"topic_map": [t06, t07_same]})
+    same_out, same_logs = _split_cross_chapter_topic_merges([merged_cand], m_same, cfg)
+    assert len(same_out) == 1
+    assert same_logs == []
+
+
+def test_safeguard_b_trims_to_complete_sentence_without_comma_cutoff(tmp_path: Path):
+    import numpy as np
+    from clipcut.pipeline.verify_and_plan import TERMINAL_PUNCT_RE, _materialize_remix_items
+    from clipcut.receipts import ProjectStore
+
+    store = ProjectStore(tmp_path / "work")
+    utts = [
+        Utterance(id=0, start_s=0.0, end_s=50.0, zh="欧洲企业AI采用率严重滞后。"),
+        Utterance(id=1, start_s=50.5, end_s=83.0, zh="如果大西洋对岸的竞争对手不追赶，"),
+        Utterance(id=2, start_s=83.5, end_s=89.0, zh="四五年后他们将彻底失去竞争力。"),
+    ]
+    m = ProjectManifest(
+        project_id="test-trim-punct",
+        source=MediaSource(
+            analysis_video="v.mp4",
+            render_video="v.mp4",
+            duration_s=1260.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "clips"),
+        ),
+        utterances=utts,
+        clips=[ClipItem(clip_id="clip_01", index=1, enabled=True, title="AI", start_utt=0, end_utt=2, start_s=0.0, end_s=89.0)],
+    )
+    data = {
+        "themes": [
+            {
+                "theme_id": "TH01",
+                "group_label": "AI",
+                "card_title": "欧洲AI",
+                "segments": [
+                    {"source_clip_id": "clip_01", "start_utt": 0, "end_utt": 2, "quote": "欧洲企业...竞争力。"}
+                ],
+            }
+        ]
+    }
+    items, _, stats = _materialize_remix_items(
+        data,
+        manifest=m,
+        store=store,
+        cfg={},
+        clip_bounds={"clip_01": (0, 2)},
+        user_filtered=True,
+        blocked_utts=set(),
+        hard_cap_s=126.0,
+        multi_theme_budget=True,
+        rms=np.zeros(0, dtype=np.float32),
+        hop_s=0.02,
+        active_cuts=[],
+        override_max_excerpt_s=75.0,
+    )
+    assert len(items) == 1
+    assert items[0].end_utt == 0
+    assert TERMINAL_PUNCT_RE.search(items[0].quote.strip())
+    assert not items[0].quote.strip().endswith("，")
+    assert stats["trimmed_seg_ids"] == ["rmx_01"]
+
+
+def test_smart_shorten_wechat_title_and_platform_validation():
+    from clipcut.publish.publishers import (
+        BILI_TITLE_MAX_CHARS,
+        WECHAT_TITLE_MAX_CHARS,
+        XHS_TITLE_MAX_CHARS,
+        smart_shorten_wechat_title_rule,
+        validate_publish_titles,
+    )
+
+    samples = [
+        "Palantir欧洲总裁：欧美AI采用率鸿沟与开放权重模型的未来",
+        "Palantir欧洲总裁：欧美AI采用率鸿沟（速览混剪）",
+        "乌克兰战事立场与科技高管不应干预军事决策",
+        "OpenAI与Anthropic争夺企业AgenticAI生态主导权",
+    ]
+    for s in samples:
+        short = smart_shorten_wechat_title_rule(s)
+        assert 1 <= len(short) <= WECHAT_TITLE_MAX_CHARS
+        assert "，" not in short and "（" not in short
+    # Ensure ASCII word Palantir is never truncated mid-word like "Pala"
+    mixed = smart_shorten_wechat_title_rule("深入剖析企业级数据平台Palantir架构")
+    assert len(mixed) <= WECHAT_TITLE_MAX_CHARS
+    assert not mixed.endswith("Pala")
+
+    # Boundary validation
+    assert validate_publish_titles(["bilibili"], title="字" * BILI_TITLE_MAX_CHARS, wechat_title="") == []
+    bili_err = validate_publish_titles(["bilibili"], title="字" * (BILI_TITLE_MAX_CHARS + 1), wechat_title="")
+    assert len(bili_err) == 1 and "80" in bili_err[0]
+
+    assert validate_publish_titles(["wechat"], title="长标题" * 10, wechat_title="短" * WECHAT_TITLE_MAX_CHARS) == []
+    wx_err = validate_publish_titles(["wechat"], title="长标题", wechat_title="短" * (WECHAT_TITLE_MAX_CHARS + 1))
+    assert len(wx_err) == 1 and "16" in wx_err[0]
+
+    assert validate_publish_titles(["xiaohongshu"], title="红" * XHS_TITLE_MAX_CHARS, wechat_title="") == []
+    xhs_err = validate_publish_titles(["xiaohongshu"], title="红" * (XHS_TITLE_MAX_CHARS + 1), wechat_title="")
+    assert len(xhs_err) == 1 and "20" in xhs_err[0]
+
+    assert len(validate_publish_titles(["bilibili", "wechat"], title="", wechat_title="")) == 2
+
+
+def test_publish_to_platforms_enforces_limits_and_dual_titles(tmp_path: Path, monkeypatch):
+    import sys
+    import pytest
+    import clipcut.publish.publishers as pub_mod
+    from clipcut.receipts import ProjectStore
+
+    vfile = tmp_path / "clip.mp4"
+    vfile.write_bytes(b"0" * 1024)
+    wx_script = tmp_path / "wx.py"
+    bili_script = tmp_path / "bili.py"
+    wx_script.write_text("#!/usr/bin/env python3")
+    bili_script.write_text("#!/usr/bin/env python3")
+
+    store = ProjectStore(tmp_path / "work")
+    m = ProjectManifest(
+        project_id="test-dual-titles",
+        source=MediaSource(
+            analysis_video=str(vfile),
+            render_video=str(vfile),
+            duration_s=60.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path),
+        ),
+        clips=[
+            ClipItem(
+                clip_id="c1",
+                index=1,
+                enabled=True,
+                title="默认标题",
+                start_utt=0,
+                end_utt=1,
+                start_s=0.0,
+                end_s=10.0,
+                output_file=str(vfile),
+            )
+        ],
+    )
+    store.save(m)
+
+    captured: list[list[str]] = []
+
+    def mock_run(cmd, env, timeout_s, on_line):
+        captured.append(list(cmd))
+        return 0, ["上传完成 BV1xx411c7mD"]
+
+    monkeypatch.setattr(pub_mod, "_run_publish_process", mock_run)
+    monkeypatch.setattr(pub_mod, "sync_platform_covers_for_target", lambda **kwargs: [])
+    monkeypatch.setattr(
+        pub_mod,
+        "_get_paths",
+        lambda: {
+            "wechat": {"label": "微信视频号", "python": sys.executable, "script": wx_script},
+            "bilibili": {"label": "B站", "python": sys.executable, "script": bili_script},
+        },
+    )
+
+    with pytest.raises(ValueError, match="80"):
+        pub_mod.publish_to_platforms(
+            store=store,
+            target="c1",
+            platforms=["bilibili"],
+            title="超" * 81,
+            ui_schema=2,
+        )
+
+    with pytest.raises(ValueError, match="16"):
+        pub_mod.publish_to_platforms(
+            store=store,
+            target="c1",
+            platforms=["wechat"],
+            title="正常长标题",
+            wechat_title="过长视频号短标题确实超过了十六字限制",
+            ui_schema=2,
+        )
+
+    long_bili = "Palantir欧洲总裁深度对话：" + ("欧美AI采用率鸿沟与主权模型未来" * 2)
+    assert len(long_bili) <= 80 and len(long_bili) > 35
+    short_wx = "欧美AI采用率鸿沟"
+    out = pub_mod.publish_to_platforms(
+        store=store,
+        target="c1",
+        platforms=["bilibili", "wechat"],
+        title=long_bili,
+        wechat_title=short_wx,
+        cover_title="欧美AI鸿沟",
+        ui_schema=2,
+    )
+    assert len(captured) == 2
+    bili_cmd = next(c for c in captured if str(bili_script) in c)
+    wx_cmd = next(c for c in captured if str(wx_script) in c)
+    assert bili_cmd[bili_cmd.index(str(vfile)) + 1] == long_bili
+    assert wx_cmd[wx_cmd.index(str(vfile)) + 1] == short_wx
+    assert out.clips[0].publish_draft is not None
+    assert out.clips[0].publish_draft.title == long_bili
+    assert out.clips[0].publish_draft.wechat_title == short_wx
+
+
+def test_identify_guest_profile_locks_by_ocr_lower_third_and_solo_guest_priority(tmp_path: Path, monkeypatch):
+    from PIL import Image, ImageDraw
+    import clipcut.pipeline.visual_ocr as vocr
+    from clipcut.render.frame_selector import identify_guest_profile, score_candidate_frame
+
+    vid = tmp_path / "interview.mp4"
+    vid.write_bytes(b"v")
+    f_guest1 = tmp_path / "g1.jpg"
+    f_host1 = tmp_path / "h1.jpg"
+    for fp in (f_guest1, f_host1):
+        im = Image.new("RGB", (320, 180), (70, 90, 110))
+        ImageDraw.Draw(im).rectangle([40, 20, 280, 160], fill=(160, 135, 120))
+        im.save(fp)
+
+    guest_emb = [1.0, 0.0, 0.0, 0.0]
+    host_emb = [0.0, 1.0, 0.0, 0.0]
+    faces_map = {
+        str(f_guest1): [FaceBox(x=0.35, y=0.22, w=0.20, h=0.36, quality=0.72, embedding=guest_emb)],
+        str(f_host1): [FaceBox(x=0.35, y=0.22, w=0.20, h=0.36, quality=0.80, embedding=host_emb)],
+    }
+
+    monkeypatch.setattr(vocr, "_ensure_vision_ocr_binary", lambda: tmp_path / "fake_ocr")
+    monkeypatch.setattr(
+        vocr,
+        "_ocr_frames_vision",
+        lambda _bin, paths, **kwargs: {
+            str(f_guest1): [
+                {"text": "Louis Mosely", "x": 0.1, "y": 0.80, "w": 0.3, "h": 0.04},
+                {"text": "Executive Vice President", "x": 0.1, "y": 0.85, "w": 0.4, "h": 0.03},
+                {"text": "United Kingdom & Europe, Palantir", "x": 0.1, "y": 0.89, "w": 0.5, "h": 0.03},
+            ],
+            str(f_host1): [
+                {"text": "Tom Giles", "x": 0.1, "y": 0.80, "w": 0.3, "h": 0.04},
+                {"text": "Senior Executive Editor, Global Technology", "x": 0.1, "y": 0.85, "w": 0.5, "h": 0.03},
+                {"text": "Bloomberg", "x": 0.1, "y": 0.89, "w": 0.25, "h": 0.03},
+            ],
+        },
+    )
+
+    # Host appears more frequently (2x vs 1x), yet OCR nameplate must lock Guest!
+    sampled = [(35.0, f_guest1), (55.0, f_host1), (120.0, f_host1)]
+    prof = identify_guest_profile(
+        sampled_frames=sampled,
+        faces_map=faces_map,
+        source_video=vid,
+        work_dir=tmp_path / "work",
+        guest_name="路易斯·莫斯利 (Louis Mosley)",
+        channel="Bloomberg Live",
+        original_title="Palantir on AI and Technology in Europe",
+        description="Louis Mosley, Executive Vice President, United Kingdom & Europe, Palantir, discusses AI with Bloomberg's Tom Giles.",
+        cfg=None,
+    )
+    assert prof is not None
+    assert prof.verified_by == "ocr_lower_third"
+    assert prof.guest_embedding[0] > 0.9
+
+    # Default scoring: solo guest outranks two-shot with guest; host-only solo/two-shot rejected (< 1.0)
+    solo_g_sc, _, solo_g_two = score_candidate_frame(
+        f_guest1,
+        [FaceBox(x=0.35, y=0.22, w=0.20, h=0.36, quality=0.72, embedding=guest_emb)],
+        prefer_two_shot=False,
+        guest_profile=prof,
+        prefer_guest_solo=True,
+    )
+    two_g_sc, _, two_g_two = score_candidate_frame(
+        f_guest1,
+        [
+            FaceBox(x=0.15, y=0.22, w=0.18, h=0.34, quality=0.72, embedding=guest_emb),
+            FaceBox(x=0.65, y=0.22, w=0.18, h=0.34, quality=0.72, embedding=host_emb),
+        ],
+        prefer_two_shot=False,
+        guest_profile=prof,
+        prefer_guest_solo=True,
+    )
+    solo_h_sc, _, _ = score_candidate_frame(
+        f_host1,
+        [FaceBox(x=0.35, y=0.22, w=0.20, h=0.36, quality=0.80, embedding=host_emb)],
+        prefer_two_shot=False,
+        guest_profile=prof,
+        prefer_guest_solo=True,
+    )
+    two_h_sc, _, _ = score_candidate_frame(
+        f_host1,
+        [
+            FaceBox(x=0.15, y=0.22, w=0.18, h=0.34, quality=0.80, embedding=host_emb),
+            FaceBox(x=0.65, y=0.22, w=0.18, h=0.34, quality=0.80, embedding=host_emb),
+        ],
+        prefer_two_shot=False,
+        guest_profile=prof,
+        prefer_guest_solo=True,
+    )
+    assert solo_g_two is False
+    assert two_g_two is True
+    assert solo_g_sc > two_g_sc > 3.5
+    assert solo_h_sc < 1.0
+    assert two_h_sc < 1.0

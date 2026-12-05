@@ -89,6 +89,7 @@ export interface PublishRecord {
 
 export interface PublishDraft {
   title: string;
+  wechat_title?: string;
   cover_title: string;
   desc: string;
   tags: string[];

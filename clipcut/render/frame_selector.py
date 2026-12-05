@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import math
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -17,7 +18,8 @@ from ..config import ASSETS_DIR
 
 SWIFT_FACE_SRC = Path(__file__).resolve().parent.parent / "assets" / "face_detect.swift"
 FACE_BIN_PATH = ASSETS_DIR / "clipcut_face_detect"
-HERO_POOL_SCHEMA_VERSION = "v2-guest-id"
+HERO_POOL_SCHEMA_VERSION = "v3-guest-id"
+GUEST_PROFILE_VERSION = "v2"
 
 
 @dataclass
@@ -56,7 +58,7 @@ class SelectedFrame:
 
 @dataclass
 class GuestProfile:
-    version: str = "v1"
+    version: str = GUEST_PROFILE_VERSION
     source: str = ""
     guest_name: str = ""
     guest_embedding: list[float] = field(default_factory=list)
@@ -116,7 +118,7 @@ def load_guest_profile(work_dir: Path) -> GuestProfile | None:
         return None
     try:
         data = json.loads(prof_path.read_text(encoding="utf-8"))
-        if data.get("version") != "v1":
+        if data.get("version") != GUEST_PROFILE_VERSION:
             return None
         g_emb = _decode_emb_b64(data.get("guest_emb_b64")) or data.get("guest_embedding")
         if not g_emb or not isinstance(g_emb, list):
@@ -131,7 +133,7 @@ def load_guest_profile(work_dir: Path) -> GuestProfile | None:
                 if isinstance(raw_h, list) and raw_h:
                     h_embs.append([float(v) for v in raw_h])
         return GuestProfile(
-            version="v1",
+            version=GUEST_PROFILE_VERSION,
             source=str(data.get("source") or ""),
             guest_name=str(data.get("guest_name") or ""),
             guest_embedding=[float(v) for v in g_emb],
@@ -202,18 +204,21 @@ def _build_cluster_contact_sheet(
 ) -> bytes | None:
     if not clusters:
         return None
-    tile_w, tile_h = 320, 360
-    header_h = 44
+    tile_w, tile_h = 420, 540
+    header_h = 42
+    face_h = 266
+    full_h = tile_h - header_h - face_h
     sheet = Image.new("RGB", (tile_w * len(clusters), tile_h), (18, 22, 30))
     draw = ImageDraw.Draw(sheet)
     try:
-        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 28)
+        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
     except Exception:
         font = ImageFont.load_default()
 
     labels = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     for idx, cl in enumerate(clusters):
         _, fp, fb = cl["best_rep"]
+        _, full_fp, _ = cl.get("ocr_rep") or cl["best_rep"]
         x0 = idx * tile_w
         try:
             with Image.open(fp) as raw:
@@ -223,14 +228,30 @@ def _build_cluster_contact_sheet(
                 cy0 = max(0.0, fb.y - 0.45 * fb.h)
                 cx1 = min(1.0, fb.x + fb.w + 0.45 * fb.w)
                 cy1 = min(1.0, fb.y + fb.h + 0.50 * fb.h)
-                crop = im.crop((int(cx0 * iw), int(cy0 * ih), max(int(cx0 * iw) + 8, int(cx1 * iw)), max(int(cy0 * ih) + 8, int(cy1 * ih))))
-                crop = crop.resize((tile_w, tile_h - header_h), Image.Resampling.LANCZOS)
+                crop = im.crop(
+                    (
+                        int(cx0 * iw),
+                        int(cy0 * ih),
+                        max(int(cx0 * iw) + 8, int(cx1 * iw)),
+                        max(int(cy0 * ih) + 8, int(cy1 * ih)),
+                    )
+                )
+                crop = crop.resize((tile_w, face_h), Image.Resampling.LANCZOS)
                 sheet.paste(crop, (x0, header_h))
         except Exception:
             pass
+        try:
+            with Image.open(full_fp) as full_raw:
+                full_im = full_raw.convert("RGB").resize((tile_w, full_h), Image.Resampling.LANCZOS)
+                sheet.paste(full_im, (x0, header_h + face_h))
+        except Exception:
+            pass
         draw.rectangle([x0, 0, x0 + tile_w - 1, header_h], fill=(245, 158, 11))
-        lbl = f"Speaker {labels[idx]}"
-        draw.text((x0 + 16, 8), lbl, font=font, fill=(15, 23, 42))
+        solo_n = int(cl.get("solo_count") or 0)
+        tot_n = int(cl.get("total_count") or 0)
+        lbl = f"Speaker {labels[idx]} ({solo_n} solo / {tot_n} total)"
+        draw.text((x0 + 12, 9), lbl, font=font, fill=(15, 23, 42))
+        draw.line([(x0, header_h + face_h), (x0 + tile_w, header_h + face_h)], fill=(71, 85, 105), width=2)
         if idx > 0:
             draw.line([(x0, 0), (x0, tile_h)], fill=(255, 255, 255), width=3)
 
@@ -242,6 +263,271 @@ def _build_cluster_contact_sheet(
     return buf.getvalue()
 
 
+def _near_token_match(needle: str, haystack: str) -> bool:
+    """Case-insensitive match allowing 1-char edit distance on >=6 char ASCII words (e.g. Mosley/Mosely)."""
+    n = needle.lower().strip()
+    h = haystack.lower()
+    if not n:
+        return False
+    if n in h:
+        return True
+    if not n.isascii() or len(n) < 6:
+        return False
+    for w in re.findall(r"[a-z0-9]{5,}", h):
+        if abs(len(w) - len(n)) > 1:
+            continue
+        if len(w) == len(n):
+            diffs = sum(1 for a, b in zip(w, n) if a != b)
+            if diffs <= 1:
+                return True
+            # Single adjacent transposition (e.g., Mosley vs Mosely)
+            if diffs == 2 and sorted(w) == sorted(n):
+                for k in range(len(w) - 1):
+                    if w[k] != n[k] and w[k] == n[k + 1] and w[k + 1] == n[k]:
+                        return True
+        else:
+            short_s, long_s = (w, n) if len(w) < len(n) else (n, w)
+            i = j = diffs = 0
+            while i < len(short_s) and j < len(long_s):
+                if short_s[i] == long_s[j]:
+                    i += 1
+                    j += 1
+                else:
+                    diffs += 1
+                    j += 1
+                    if diffs > 1:
+                        break
+            if diffs <= 1:
+                return True
+    return False
+
+
+def _extract_cluster_lower_third_ocr(clusters: list[dict[str, Any]]) -> None:
+    """Populate `ocr_texts` and `ocr_rep` on each speaker cluster using lower-third OCR."""
+    try:
+        from ..pipeline.visual_ocr import _ensure_vision_ocr_binary, _ocr_frames_vision
+
+        vision_bin = _ensure_vision_ocr_binary()
+    except Exception:
+        vision_bin = None
+    if vision_bin is None:
+        return
+
+    cluster_frames: list[list[tuple[float, Path, FaceBox]]] = []
+    all_paths: list[Path] = []
+    seen_p: set[Path] = set()
+    for cl in clusters:
+        solo_frames = list(cl.get("solo_frames") or [])
+        if not solo_frames:
+            solo_frames = [cl["best_rep"]]
+        # Prioritize earliest frames (where intro nameplates appear) + best_rep
+        ordered: list[tuple[float, Path, FaceBox]] = []
+        seen_cl_p: set[Path] = set()
+        for item in sorted(solo_frames, key=lambda x: x[0])[:6] + [cl["best_rep"]]:
+            if item[1] not in seen_cl_p:
+                ordered.append(item)
+                seen_cl_p.add(item[1])
+                if item[1] not in seen_p:
+                    all_paths.append(item[1])
+                    seen_p.add(item[1])
+        cluster_frames.append(ordered)
+
+    if not all_paths:
+        return
+    try:
+        ocr_map = _ocr_frames_vision(vision_bin, all_paths, mode="accurate", batch_size=32)
+    except Exception:
+        return
+
+    raw_per_cluster: list[list[str]] = []
+    best_frame_per_cluster: list[tuple[int, tuple[float, Path, FaceBox] | None]] = []
+    text_cluster_presence: dict[str, set[int]] = {}
+
+    for idx, frames in enumerate(cluster_frames):
+        texts_seen: list[str] = []
+        seen_norm: set[str] = set()
+        best_lt_count = 0
+        best_lt_rep: tuple[float, Path, FaceBox] | None = None
+        for item in frames:
+            _, fp, _ = item
+            boxes = ocr_map.get(str(fp)) or []
+            lt_lines: list[str] = []
+            for b in boxes:
+                if float(b.get("y", 0.0)) < 0.56 or float(b.get("h", 0.0)) < 0.012:
+                    continue
+                txt = re.sub(r"\s+", " ", str(b.get("text") or "")).strip()
+                if len(txt) < 3:
+                    continue
+                lt_lines.append(txt)
+                norm = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", txt.lower())
+                if norm:
+                    text_cluster_presence.setdefault(norm, set()).add(idx)
+                if norm and norm not in seen_norm:
+                    seen_norm.add(norm)
+                    texts_seen.append(txt)
+            if len(lt_lines) > best_lt_count:
+                best_lt_count = len(lt_lines)
+                best_lt_rep = item
+        raw_per_cluster.append(texts_seen)
+        best_frame_per_cluster.append((best_lt_count, best_lt_rep))
+
+    # Drop static backdrop watermarks that appear identically in >=2 clusters
+    for idx, cl in enumerate(clusters):
+        distinctive: list[str] = []
+        for txt in raw_per_cluster[idx]:
+            norm = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", txt.lower())
+            if len(text_cluster_presence.get(norm, set())) >= 2:
+                continue
+            distinctive.append(txt)
+        cl["ocr_texts"] = distinctive
+        if best_frame_per_cluster[idx][1] is not None and distinctive:
+            cl["ocr_rep"] = best_frame_per_cluster[idx][1]
+
+
+def _match_cluster_ocr_roles(
+    clusters: list[dict[str, Any]],
+    *,
+    guest_name: str,
+    channel: str,
+    original_title: str,
+    description: str,
+) -> list[dict[str, Any]]:
+    """Score each speaker cluster as guest vs host from lower-third OCR evidence."""
+    guest_full_tokens: list[str] = []
+    guest_part_tokens: list[str] = []
+    raw_guest = str(guest_name or "").strip()
+    if raw_guest:
+        for grp in re.findall(r"[（(]([^()（）]+)[)）]", raw_guest):
+            g_clean = grp.strip()
+            if len(g_clean) >= 3:
+                guest_full_tokens.append(g_clean)
+                for p in re.split(r"\s+", g_clean):
+                    if len(p) >= 4:
+                        guest_part_tokens.append(p)
+        zh_part = re.sub(r"[（(][^()（）]*[)）]", "", raw_guest).strip()
+        if len(zh_part) >= 2:
+            guest_full_tokens.append(zh_part)
+        if not guest_full_tokens and len(raw_guest) >= 2:
+            guest_full_tokens.append(raw_guest)
+
+    host_full_tokens: list[str] = []
+    channel_tokens: list[str] = []
+    raw_chan = str(channel or "").strip()
+    if raw_chan:
+        for w in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}|[\u4e00-\u9fff]{2,}", raw_chan):
+            wl = w.lower()
+            if wl not in {"live", "news", "media", "tv", "channel", "podcast", "official", "直播", "频道"}:
+                channel_tokens.append(w)
+
+    desc_str = str(description or "")
+    for m in re.finditer(
+        r"(?:with|by|from)\s+([A-Z][A-Za-z0-9&.-]{1,20})[’']s\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})",
+        desc_str,
+    ):
+        channel_tokens.append(m.group(1))
+        host_full_tokens.append(m.group(2))
+    for m in re.finditer(
+        r"(?:host(?:ed)?\s+by|interview(?:ed)?\s+by|moderator[:\s]+|anchor[:\s]+)\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})",
+        desc_str,
+        re.IGNORECASE,
+    ):
+        host_full_tokens.append(m.group(1))
+    for m in re.finditer(
+        r"(?:主持人|主播|记者)[：:\s]*([\u4e00-\u9fff·A-Za-z ]{2,20})",
+        desc_str,
+    ):
+        host_full_tokens.append(m.group(1).strip())
+
+    # Guest affiliation/company tokens from title & description (excluding channel/host words)
+    chan_lower = {t.lower() for t in channel_tokens}
+    host_lower = {t.lower() for t in host_full_tokens}
+    stop_entities = chan_lower | host_lower | {
+        "ai", "tech", "technology", "europe", "united", "kingdom", "america", "world",
+        "discusses", "outlook", "london", "interview", "podcast", "subscribe", "youtube",
+        "bloomberg", "cnbc", "cnn", "bbc", "reuters", "global", "senior", "executive",
+    }
+    guest_org_tokens: list[str] = []
+    for src_txt in (original_title or "", desc_str[:320]):
+        for tok in re.findall(r"\b[A-Z][A-Za-z0-9]{3,}\b", src_txt):
+            tl = tok.lower()
+            if tl in stop_entities:
+                continue
+            if any(tl in gf.lower() for gf in guest_full_tokens):
+                continue
+            if tok not in guest_org_tokens:
+                guest_org_tokens.append(tok)
+
+    host_role_keywords = (
+        "senior executive editor",
+        "executive editor",
+        "managing editor",
+        "anchor",
+        "correspondent",
+        "interviewer",
+        "moderator",
+        "journalist",
+        "reporter",
+        "主持人",
+        "主播",
+        "记者",
+    )
+    backdrop_noise = ("bloomberg tech", "omberg tech", "berg tech")
+
+    evals: list[dict[str, Any]] = []
+    for cl in clusters:
+        ocr_lines = [t for t in (cl.get("ocr_texts") or []) if not any(bn in t.lower() for bn in backdrop_noise)]
+        joined = " | ".join(ocr_lines)
+        joined_low = joined.lower()
+        g_score = 0
+        h_score = 0
+        reasons: list[str] = []
+
+        for tok in guest_full_tokens:
+            if _near_token_match(tok, joined):
+                g_score += 8
+                reasons.append(f"字幕条匹配嘉宾姓名:{tok}")
+                break
+        if g_score == 0:
+            for tok in guest_part_tokens:
+                if _near_token_match(tok, joined):
+                    g_score += 4
+                    reasons.append(f"字幕条匹配嘉宾姓名片段:{tok}")
+                    break
+        for org in guest_org_tokens:
+            if re.search(rf"\b{re.escape(org.lower())}\b", joined_low):
+                g_score += 5
+                reasons.append(f"字幕条匹配嘉宾机构:{org}")
+                break
+
+        for htok in host_full_tokens:
+            if _near_token_match(htok, joined):
+                h_score += 8
+                reasons.append(f"字幕条匹配主持人:{htok}")
+                break
+        for kw in host_role_keywords:
+            if kw in joined_low:
+                h_score += 4
+                reasons.append(f"字幕条匹配主持职务:{kw}")
+                break
+        for ctok in channel_tokens:
+            if len(ctok) >= 3 and re.search(rf"\b{re.escape(ctok.lower())}\b", joined_low):
+                # Only count channel token if not purely a backdrop tech logo
+                if any(t.strip().lower() == ctok.lower() or "editor" in t.lower() or "anchor" in t.lower() for t in ocr_lines):
+                    h_score += 3
+                    reasons.append(f"字幕条匹配栏目媒体:{ctok}")
+                    break
+
+        evals.append(
+            {
+                "guest_score": g_score,
+                "host_score": h_score,
+                "ocr_lines": ocr_lines,
+                "reasons": reasons,
+            }
+        )
+    return evals
+
+
 def identify_guest_profile(
     *,
     sampled_frames: list[tuple[float, Path]],
@@ -251,6 +537,7 @@ def identify_guest_profile(
     guest_name: str = "",
     channel: str = "",
     original_title: str = "",
+    description: str = "",
     cfg: dict[str, Any] | None = None,
 ) -> GuestProfile | None:
     """Cluster speakers across sampled video frames and identify which cluster is the Guest."""
@@ -264,7 +551,7 @@ def identify_guest_profile(
         return cached
 
     clusters: list[dict[str, Any]] = []
-    for _, fp in sampled_frames:
+    for ts, fp in sampled_frames:
         valid = [f for f in (faces_map.get(str(fp)) or []) if f.h >= 0.16 and f.w >= 0.08 and f.embedding]
         solo_frame = len(valid) == 1
         for f in valid:
@@ -285,6 +572,7 @@ def identify_guest_profile(
                         "total_count": 1,
                         "solo_count": 1 if solo_frame else 0,
                         "best_rep": (rep_score, fp, f),
+                        "solo_frames": [(ts, fp, f)] if solo_frame else [],
                     }
                 )
             else:
@@ -294,6 +582,7 @@ def identify_guest_profile(
                 cl["total_count"] += 1
                 if solo_frame:
                     cl["solo_count"] += 1
+                    cl["solo_frames"].append((ts, fp, f))
                 if rep_score > cl["best_rep"][0]:
                     cl["best_rep"] = (rep_score, fp, f)
 
@@ -305,7 +594,7 @@ def identify_guest_profile(
 
     if len(clusters) == 1:
         prof = GuestProfile(
-            version="v1",
+            version=GUEST_PROFILE_VERSION,
             source=str(source_video),
             guest_name=guest_name,
             guest_embedding=clusters[0]["centroid"],
@@ -323,12 +612,50 @@ def identify_guest_profile(
     verified_by = "screen_time_fallback"
     reason = "按单人出镜与总出镜频次确定主角"
 
-    if cfg and (guest_name or original_title or channel):
+    # Step 1: Deterministic lower-third OCR nameplate verification
+    _extract_cluster_lower_third_ocr(clusters)
+    ocr_evals = _match_cluster_ocr_roles(
+        clusters,
+        guest_name=guest_name,
+        channel=channel,
+        original_title=original_title,
+        description=description,
+    )
+    ocr_locked = False
+    net_scores = [e["guest_score"] - e["host_score"] for e in ocr_evals]
+    best_net_idx = max(range(len(clusters)), key=lambda i: net_scores[i])
+    sorted_nets = sorted(net_scores, reverse=True)
+    if sorted_nets[0] >= 4 and (len(sorted_nets) == 1 or sorted_nets[0] > sorted_nets[1]):
+        guest_idx = best_net_idx
+        ocr_locked = True
+        verified_by = "ocr_lower_third"
+        ev = ocr_evals[guest_idx]
+        reason = f"画面下栏字幕牌锁定位次：{'; '.join(ev['reasons'])}（OCR: {' / '.join(ev['ocr_lines'][:4])}）"
+    else:
+        non_host_indices = [i for i, e in enumerate(ocr_evals) if e["host_score"] == 0]
+        host_locked_indices = [i for i, e in enumerate(ocr_evals) if e["host_score"] >= 6 and e["guest_score"] == 0]
+        if len(non_host_indices) == 1 and len(host_locked_indices) == len(clusters) - 1:
+            guest_idx = non_host_indices[0]
+            ocr_locked = True
+            verified_by = "ocr_lower_third"
+            host_reasons = "; ".join(
+                r for idx_h in host_locked_indices for r in ocr_evals[idx_h]["reasons"]
+            )
+            reason = f"画面下栏字幕牌排除主持人后锁定受访嘉宾：{host_reasons}"
+
+    if not ocr_locked and cfg and (guest_name or original_title or channel):
         sheet_path = work_dir / "hero_frames" / "guest_clusters.jpg"
         sheet_bytes = _build_cluster_contact_sheet(clusters, out_path=sheet_path)
         if sheet_bytes:
             labels = [chr(ord("A") + i) for i in range(len(clusters))]
             label_to_idx = {lbl: idx for idx, lbl in enumerate(labels)}
+            stats_lines = []
+            for idx_c, cl in enumerate(clusters):
+                ev = ocr_evals[idx_c]
+                ocr_txt = " / ".join(ev["ocr_lines"][:4]) if ev["ocr_lines"] else "无明显名牌"
+                stats_lines.append(
+                    f"- Speaker {labels[idx_c]}: 单人镜头 {cl['solo_count']} 次 / 总出镜 {cl['total_count']} 次 | 下栏OCR: {ocr_txt}"
+                )
             try:
                 from ..llm import ClipCutLLM, DEFAULT_MULTIMODAL_FALLBACK_MODELS
 
@@ -338,14 +665,21 @@ def identify_guest_profile(
                 mm_prov = str(models_cfg.get("multimodal_provider") or "dashscope")
                 mm_fb = list(models_cfg.get("multimodal_fallback_models") or DEFAULT_MULTIMODAL_FALLBACK_MODELS)
                 prompt = (
-                    "这是一期访谈/播客节目中提取的几位说话人的画面拼接对比图（顶部标注为 Speaker A, Speaker B, ...）。\n"
+                    "这是一期访谈/播客节目中提取的几位说话人的画面拼接对比图（顶部标注为 Speaker A, Speaker B, ...；"
+                    "每列上方为人物特写，下方为完整16:9节目画面）。\n"
                     f"原视频标题：{original_title or '未知'}\n"
                     f"频道/节目名：{channel or '未知'}\n"
-                    f"本期受访嘉宾 / 主角姓名：{guest_name or '受访核心嘉宾'}\n\n"
-                    "请判断哪一位字母编号对应【本期受访嘉宾 / 主角】（被采访者，而非播客主持人/提问者）。\n"
+                    f"本期受访嘉宾 / 主角姓名：{guest_name or '受访核心嘉宾'}\n"
+                    + (f"节目简介：{description[:360]}\n" if description else "")
+                    + "各说话人统计与下栏文字线索：\n"
+                    + "\n".join(stats_lines)
+                    + "\n\n请严格依据以下客观证据判断哪一位对应【本期受访嘉宾】（被采访者，而非主持人/提问者）：\n"
+                    "1. 优先读取下方完整画面中的人物名牌/字幕条（如公司名、职位、媒体名、Editor/Host 等）；\n"
+                    "2. 严禁仅凭年龄、白发、西装等外貌刻板印象猜测“谁像高管或主持人”；\n"
+                    "3. 参考节目画面中手持纸笔/提问姿态以及单人出镜与总出镜占比。\n"
                     f"可选编号：{', '.join(labels)}。\n"
                     "仅返回严格 JSON（不要加 markdown 代码块）：\n"
-                    '{"guest_label": "A", "host_labels": ["B"], "reason": "一句话说明识别依据"}'
+                    '{"guest_label": "A", "host_labels": ["B"], "reason": "基于画面名牌/线索说明识别依据"}'
                 )
                 res = llm.generate_json(
                     prompt=prompt,
@@ -368,7 +702,7 @@ def identify_guest_profile(
                 pass
 
     prof = GuestProfile(
-        version="v1",
+        version=GUEST_PROFILE_VERSION,
         source=str(source_video),
         guest_name=guest_name,
         guest_embedding=clusters[guest_idx]["centroid"],
@@ -459,13 +793,13 @@ def _compute_luma_and_sharpness(img_path: Path) -> tuple[float, float]:
 def score_candidate_frame(
     img_path: Path,
     faces: list[FaceBox],
-    prefer_two_shot: bool = True,
+    prefer_two_shot: bool = False,
     guest_profile: GuestProfile | None = None,
-    prefer_guest_solo: bool = False,
+    prefer_guest_solo: bool | None = None,
 ) -> tuple[float, list[FaceBox], bool]:
     """
     Score a candidate frame for cover / PiP aesthetics with guest-protagonist enforcement.
-    Rejects very dark frames, tiny screen-share PiP corner faces, and host-only solo shots.
+    Rejects very dark frames, tiny screen-share PiP corner faces, and host-only shots.
     """
     try:
         mean_luma, sharpness = _compute_luma_and_sharpness(img_path)
@@ -480,6 +814,8 @@ def score_candidate_frame(
     if not valid:
         base = min(0.45, 0.15 + 0.1 * sharpness + min(0.15, mean_luma / 600.0))
         return round(base, 4), [], False
+
+    solo_priority = (not prefer_two_shot) if prefer_guest_solo is None else bool(prefer_guest_solo)
 
     # Sort descending by area * quality
     ranked = sorted(valid, key=lambda f: f.w * f.h * (0.5 + f.quality), reverse=True)
@@ -502,20 +838,23 @@ def score_candidate_frame(
             max_bottom = max(a.bottom, b.bottom)
             bottom_safety = 0.6 if max_bottom <= 0.74 else max(0.0, 0.6 - (max_bottom - 0.74) * 2.5)
             yaw_bonus = max(0.0, 0.35 - 0.25 * (abs(a.yaw) + abs(b.yaw)) * 0.5)
-            two_shot_bonus = 0.35 if prefer_guest_solo else (1.15 if prefer_two_shot else 0.35)
+            two_shot_bonus = 0.25 if solo_priority else 1.15
             guest_adj = 0.0
             if guest_profile is not None:
                 if a.is_guest is True or b.is_guest is True:
                     guest_adj = 0.8
                 elif a.is_guest is False and b.is_guest is False:
-                    guest_adj = -3.0
+                    score = 2.6 + two_shot_bonus + 1.8 * avg_q + bottom_safety + yaw_bonus + 0.3 * sharpness
+                    return round(min(0.55, score - 3.8), 4), [a, b], True
+                elif guest_profile.host_embeddings:
+                    guest_adj = -2.0
             score = 2.6 + two_shot_bonus + 1.8 * avg_q + bottom_safety + yaw_bonus + 0.3 * sharpness + guest_adj
             return round(score, 4), [a, b], True
 
     # Single dominant portrait
     dom = ranked[0]
-    if 0.22 <= dom.h <= 0.62:
-        size_score = 0.8
+    if 0.22 <= dom.h <= 0.65:
+        size_score = 0.9 if solo_priority else 0.8
     elif dom.h < 0.22:
         size_score = 0.3
     elif dom.h <= 0.72:
@@ -528,7 +867,7 @@ def score_candidate_frame(
     score = 1.6 + 2.2 * dom.quality + size_score + center_bonus + bottom_safety + yaw_bonus + 0.25 * sharpness
     if guest_profile is not None:
         if dom.is_guest is True:
-            score += 1.5 + (0.6 if prefer_guest_solo else 0.0)
+            score += 2.3 if solo_priority else 1.5
         elif dom.is_guest is False:
             score = min(0.55, score - 3.8)
     return round(score, 4), [dom], False
@@ -613,10 +952,11 @@ def build_hero_portrait_pool(
     source_video: Path,
     duration_s: float,
     work_dir: Path,
-    prefer_two_shot: bool = True,
+    prefer_two_shot: bool = False,
     guest_name: str = "",
     channel: str = "",
     original_title: str = "",
+    description: str = "",
     cfg: dict[str, Any] | None = None,
 ) -> list[SelectedFrame]:
     """Build and cache up to 6 top-scoring guest-verified portrait / two-shot frames across the full video."""
@@ -636,12 +976,24 @@ def build_hero_portrait_pool(
         return []
 
     hero_dir.mkdir(parents=True, exist_ok=True)
+    intro_lo = max(1.0, duration_s * 0.01)
+    intro_hi = max(intro_lo + 1.0, min(95.0, duration_s * 0.12))
+    raw_timestamps: list[float] = [
+        min(intro_hi, max(intro_lo, t)) for t in (15.0, 35.0, 55.0, 75.0) if t < duration_s * 0.85
+    ]
     lo = duration_s * 0.06
     hi = max(lo + 5.0, duration_s * 0.94)
     ratios = np.linspace(0.0, 1.0, 16)
+    for r in ratios:
+        raw_timestamps.append(lo + float(r) * (hi - lo))
+
+    sample_ts: list[float] = []
+    for ts in sorted(raw_timestamps):
+        if not sample_ts or (ts - sample_ts[-1]) >= 3.0:
+            sample_ts.append(ts)
+
     cands: list[tuple[float, Path]] = []
-    for idx, r in enumerate(ratios):
-        ts = lo + float(r) * (hi - lo)
+    for idx, ts in enumerate(sample_ts):
         fp = hero_dir / f"cand_{idx:02d}.jpg"
         if _extract_single_frame(source_video, ts, fp):
             cands.append((ts, fp))
@@ -658,8 +1010,10 @@ def build_hero_portrait_pool(
         guest_name=guest_name,
         channel=channel,
         original_title=original_title,
+        description=description,
         cfg=cfg,
     )
+    prefer_solo = not prefer_two_shot
     scored: list[SelectedFrame] = []
     for ts, fp in cands:
         sc, valid_faces, is_two = score_candidate_frame(
@@ -667,6 +1021,7 @@ def build_hero_portrait_pool(
             faces_map.get(str(fp), []),
             prefer_two_shot=prefer_two_shot,
             guest_profile=guest_profile,
+            prefer_guest_solo=prefer_solo,
         )
         if valid_faces and sc >= 1.2:
             scored.append(
@@ -681,12 +1036,19 @@ def build_hero_portrait_pool(
             )
 
     scored.sort(key=lambda x: x.score, reverse=True)
-    guest_solos = [x for x in scored if (not x.is_two_shot) and any(f.is_guest is True for f in x.faces)]
-    two_shots = [x for x in scored if x.is_two_shot]
+    guest_scored = [x for x in scored if any(f.is_guest is True for f in x.faces)]
+    pool_base = guest_scored if (guest_profile is not None and guest_scored) else scored
+    guest_solos = [x for x in pool_base if (not x.is_two_shot) and any(f.is_guest is True for f in x.faces)]
+    guest_two_shots = [x for x in pool_base if x.is_two_shot]
 
     curated: list[SelectedFrame] = []
     seen_paths: set[Path] = set()
-    for item in two_shots[:4] + guest_solos[:2] + scored:
+    ordered_candidates = (
+        (guest_solos[:4] + guest_two_shots[:2] + pool_base)
+        if prefer_solo
+        else (guest_two_shots[:4] + guest_solos[:2] + pool_base)
+    )
+    for item in ordered_candidates:
         if item.image_path in seen_paths:
             continue
         curated.append(item)
@@ -710,6 +1072,7 @@ def build_hero_portrait_pool(
             faces_map.get(str(fp), []),
             prefer_two_shot=prefer_two_shot,
             guest_profile=guest_profile,
+            prefer_guest_solo=prefer_solo,
         )
         kept = [SelectedFrame(image_path=fp, timestamp_s=ts, faces=valid_faces, is_two_shot=is_two, score=sc, from_fallback=False)]
 
@@ -736,8 +1099,9 @@ def build_hero_portrait_pool(
 def _fallback_from_hero_pool(hero_pool: list[SelectedFrame], fallback_index: int) -> SelectedFrame | None:
     if not hero_pool:
         return None
+    solo_guests = [sf for sf in hero_pool if (not sf.is_two_shot) and any(f.is_guest is True for f in sf.faces)]
     guest_frames = [sf for sf in hero_pool if any(f.is_guest is True for f in sf.faces)]
-    pool = guest_frames or hero_pool
+    pool = solo_guests or guest_frames or hero_pool
     picked = pool[fallback_index % len(pool)]
     return SelectedFrame(
         image_path=picked.image_path,
@@ -757,9 +1121,9 @@ def select_best_frame_for_interval(
     cache_key: str,
     hero_pool: list[SelectedFrame],
     fallback_index: int = 0,
-    prefer_two_shot: bool = True,
+    prefer_two_shot: bool = False,
     guest_profile: GuestProfile | None = None,
-    prefer_guest_solo: bool = False,
+    prefer_guest_solo: bool = True,
     sample_count: int = 10,
 ) -> SelectedFrame | None:
     """Select the sharpest, cleanest guest portrait/two-shot frame in [start_s, end_s], or fallback to hero_pool."""
@@ -802,8 +1166,9 @@ def select_best_frame_for_interval(
             best_sf = sf
 
     # Check if we got a valid crisp guest-verified portrait/two-shot inside this interval
-    has_only_host = guest_profile is not None and best_sf is not None and bool(best_sf.faces) and all(f.is_guest is False for f in best_sf.faces)
-    if best_sf is not None and best_sf.faces and best_sf.score >= 1.2 and not has_only_host:
+    has_guest = best_sf is not None and any(f.is_guest is True for f in best_sf.faces)
+    guest_ok = (guest_profile is None) or has_guest
+    if best_sf is not None and best_sf.faces and best_sf.score >= 1.2 and guest_ok:
         chosen_raw = sample_dir / f"{cache_key}_selected.jpg"
         best_sf.image_path.replace(chosen_raw)
         for _, fp in cands:
