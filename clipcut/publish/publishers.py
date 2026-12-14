@@ -39,6 +39,8 @@ PLATFORM_LABELS = {
 }
 
 BILI_TITLE_MAX_CHARS = 80
+BILI_TAG_MAX_COUNT = 12
+BILI_TAG_MAX_CHARS = 20
 WECHAT_TITLE_MAX_CHARS = 16
 XHS_TITLE_MAX_CHARS = 20
 
@@ -177,6 +179,32 @@ def validate_publish_titles(platforms: list[str], *, title: str, wechat_title: s
         elif len(t) > XHS_TITLE_MAX_CHARS:
             errors.append(f"小红书标题当前 {len(t)} 字，超过 {XHS_TITLE_MAX_CHARS} 字上限")
     return errors
+
+
+def normalize_bilibili_tags(tags: list[str]) -> list[str]:
+    """Fit tags into Bilibili's count/length limits without dropping the whole set."""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        tag = str(raw or "").replace(",", " ").replace("，", " ").strip()
+        if not tag:
+            continue
+        if len(tag) > BILI_TAG_MAX_CHARS:
+            acronym = re.search(r"[（(]\s*([A-Za-z0-9]{2,20})\s*[)）]", tag)
+            if acronym:
+                tag = acronym.group(1)
+            else:
+                tag = tag[:BILI_TAG_MAX_CHARS].rstrip()
+        if not tag:
+            continue
+        key = tag.casefold()
+        if key in seen:
+            continue
+        normalized.append(tag)
+        seen.add(key)
+        if len(normalized) >= BILI_TAG_MAX_COUNT:
+            break
+    return normalized or ["人工智能", "AI"]
 
 _UNCONFIGURED_HINT = "未配置本地上传脚本（请在 config/local.yaml 或环境变量中配置）"
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -673,12 +701,18 @@ def _parse_publish_progress(
             return max(floor, 95.0), "提交分P", "分块传输完成，提交分P元数据..."
         if "分块上传完成" in clean or "进入封面" in clean:
             return max(floor, 96.0), "处理封面", "分块上传完成，准备上传封面..."
-        if "正在上传B站封面" in clean:
+        if "正在上传B站替换封面" in clean or "正在上传B站封面" in clean:
             return max(floor, 97.0), "传封面", "正在上传B站封面..."
         if "B站封面上传完成" in clean:
             return max(floor, 98.0), "封面完成", "B站封面上传完成"
-        if "正在提交B站发布请求" in clean or "B站发布请求已返回" in clean:
+        if (
+            "正在提交B站发布请求" in clean
+            or "正在提交B站稿件编辑" in clean
+            or "B站发布请求已返回" in clean
+        ):
             return max(floor, 99.0), "提交发布", clean.lstrip("> ")
+        if "正在读取B站原稿件信息" in clean:
+            return max(floor, 3.0), "读取原稿件", clean.lstrip("> ")
         m_wait = re.search(r"B站接口仍在等待响应[（(](\d+)\s*分钟", clean)
         if m_wait:
             mins = m_wait.group(1)
@@ -698,6 +732,8 @@ def _parse_publish_progress(
             return max(floor, 2.0), f"排队锁{secs}s", f"排队等待微信浏览器 profile 锁（已等 {secs} 秒）"
         if "已获得微信浏览器 profile 锁" in clean:
             return max(floor, 5.0), "启浏览器", "已获得浏览器锁，启动微信创作者页面..."
+        if "发现旧视频号草稿" in clean or "旧视频号草稿已删除" in clean or "未在草稿箱找到匹配的旧草稿" in clean:
+            return max(floor, 7.0), "清理旧草稿", clean.lstrip("> ")
         m_open = re.search(r"打开发布页面\s*\(尝试\s*(\d+)/(\d+)\)", clean)
         if m_open:
             attempt = int(m_open.group(1))
@@ -1065,6 +1101,13 @@ def _diagnose_publish_failure(
         )
 
     if plat == "bilibili":
+        if "21005" in combined or "Tag不能为空" in combined:
+            return (
+                "metadata_invalid",
+                "B站发布元数据不合规",
+                f"B站拒绝发布元数据（通常是标签为空、超过12个或单个超过20字）：{tail or (str(exc).strip() if exc else '') or f'退出码 {rc}'}"[:360],
+                "1) 检查发布标签，删除空标签和超过20字的标签后重试；2) 点击「复位状态」后单独重试 B站上传。",
+            )
         if any(k in combined for k in ("cookies.json", "-101", "未登录", "SESSDATA", "412", "Credential")):
             return (
                 "auth_expired",
@@ -1153,6 +1196,13 @@ def _default_target_metadata(manifest: ProjectManifest, target: str) -> tuple[Pa
     raise ValueError(f"未找到目标切片或 Remix: {target}")
 
 
+def _extract_bvid_from_record(rec: PublishRecord | None) -> str | None:
+    if rec is None:
+        return None
+    m = re.search(r"(BV[0-9A-Za-z]{10})", f"{rec.url_or_id or ''} {rec.message or ''}")
+    return m.group(1) if m else None
+
+
 def publish_to_platforms(
     *,
     store: ProjectStore,
@@ -1168,6 +1218,7 @@ def publish_to_platforms(
     tid: int | None = None,
     run_id: str | None = None,
     ui_schema: int | None = None,
+    force_reupload: bool = False,
     cancel_token: JobCancelToken | None = None,
 ) -> ProjectManifest:
     """Publish rendered ClipCut MP4 + companion cover JPG to selected platforms via AutoSub scripts."""
@@ -1241,6 +1292,8 @@ def publish_to_platforms(
     started_at = utc_now_iso()
 
     col_arg = (collection or "").strip()
+    prev_records_by_plat = {r.platform: r.model_copy(deep=True) for r in rec_list}
+    prev_draft = saved_draft.model_copy(deep=True) if saved_draft else None
 
     def _init_running_records(m: ProjectManifest) -> None:
         _, _, _, _, _, target_recs = _default_target_metadata(m, target)
@@ -1274,6 +1327,8 @@ def publish_to_platforms(
         for plat in selected_platforms:
             label = PLATFORM_LABELS.get(plat, plat)
             plat_title = final_wechat_title if plat == "wechat" else final_title
+            prev_rec = prev_records_by_plat.get(plat)
+            preserved_url = prev_rec.url_or_id if (plat == "bilibili" and prev_rec and prev_rec.url_or_id) else ""
             _upsert_record(
                 target_recs,
                 PublishRecord(
@@ -1281,6 +1336,7 @@ def publish_to_platforms(
                     status="running",
                     mode=mode_str,  # type: ignore[arg-type]
                     title=plat_title,
+                    url_or_id=preserved_url,
                     started_at=started_at,
                     updated_at=started_at,
                     progress_pct=0.0,
@@ -1343,6 +1399,21 @@ def publish_to_platforms(
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             plat_title = final_wechat_title if plat == "wechat" else final_title
+            prev_rec = prev_records_by_plat.get(plat)
+            prev_bvid = _extract_bvid_from_record(prev_rec) if plat == "bilibili" else None
+            preserved_url = (
+                f"https://www.bilibili.com/video/{prev_bvid}"
+                if (plat == "bilibili" and prev_bvid)
+                else (prev_rec.url_or_id if (plat == "bilibili" and prev_rec and prev_rec.url_or_id) else "")
+            )
+            replacing_bili = bool(force_reupload and plat == "bilibili" and prev_bvid)
+            replacing_wechat = bool(
+                force_reupload
+                and plat == "wechat"
+                and prev_rec is not None
+                and prev_rec.status in ("draft", "published")
+            )
+            bili_tags = normalize_bilibili_tags(final_tags)
             if plat == "bilibili":
                 cmd = [
                     *caff_prefix,
@@ -1357,8 +1428,11 @@ def publish_to_platforms(
                     "--desc",
                     final_desc,
                     "--tags",
-                    tags_csv or "人工智能,AI",
+                    ",".join(bili_tags),
                 ]
+                if replacing_bili and prev_bvid:
+                    cmd.extend(["--replace-bvid", prev_bvid])
+                    store.log(f"[publish/bilibili] 强制重传：在原稿件 {prev_bvid} 上原地替换影片与元数据")
                 if col_arg:
                     cmd.extend(["--season_name", col_arg])
                 if tid:
@@ -1392,6 +1466,15 @@ def publish_to_platforms(
                     tags_csv or "人工智能,AI",
                     "--headless",
                 ]
+                if replacing_wechat:
+                    cmd.append("--replace-existing")
+                    prev_desc_txt = (prev_draft.desc if prev_draft and prev_draft.desc else "").strip()
+                    if prev_desc_txt:
+                        cmd.extend(["--prev-desc", prev_desc_txt])
+                    prev_title_txt = (prev_rec.title if prev_rec and prev_rec.title else "").strip()
+                    if prev_title_txt:
+                        cmd.extend(["--prev-title", prev_title_txt])
+                    store.log("[publish/wechat] 强制重传：将先尝试删除草稿箱旧草稿再重新上传")
                 if effective_col:
                     cmd.extend(["--collection", effective_col])
                 if is_public:
@@ -1447,7 +1530,10 @@ def publish_to_platforms(
                     parsed = _parse_publish_progress(plat, line, state["pct"], state["stage"])
                     important = any(
                         k in line
-                        for k in ("错误", "失败", "异常", "超时", "❌", "⚠️", "BV", "profile", "锁", "重试", "等待响应", "分块", "线路")
+                        for k in (
+                            "错误", "失败", "异常", "超时", "❌", "⚠️", "BV", "profile",
+                            "锁", "重试", "等待响应", "分块", "线路", "替换", "删除旧", "旧草稿",
+                        )
                     )
                     if parsed is None:
                         if important:
@@ -1486,6 +1572,7 @@ def publish_to_platforms(
                             status="running",
                             mode=mode_str,  # type: ignore[arg-type]
                             title=plat_title,
+                            url_or_id=preserved_url,
                             started_at=started_at,
                             updated_at=utc_now_iso(),
                             progress_pct=pct,
@@ -1500,11 +1587,23 @@ def publish_to_platforms(
                     tail = out_lines[-8:] if out_lines else []
                     if rc == 0:
                         bv_m = re.search(r"(BV[0-9A-Za-z]{10})", combined) if plat == "bilibili" else None
-                        url_id = f"https://www.bilibili.com/video/{bv_m.group(1)}" if bv_m else ""
-                        done_status = "published" if is_public else "draft"
-                        summary_msg = f"{label}{'已发布' if is_public else '已存草稿/仅自己可见'}" + (
-                            f" ({bv_m.group(1)})" if bv_m else ""
+                        eff_bvid = bv_m.group(1) if bv_m else prev_bvid
+                        url_id = (
+                            f"https://www.bilibili.com/video/{eff_bvid}"
+                            if (plat == "bilibili" and eff_bvid)
+                            else ""
                         )
+                        done_status = "published" if is_public else "draft"
+                        if replacing_bili and eff_bvid:
+                            summary_msg = (
+                                f"B站已替换影片与元数据（{'已发布' if is_public else '仅自己可见'} · {eff_bvid}）"
+                            )
+                        elif replacing_wechat:
+                            summary_msg = f"视频号已重新上传（{'已发布' if is_public else '已存草稿'}）"
+                        else:
+                            summary_msg = f"{label}{'已发布' if is_public else '已存草稿/仅自己可见'}" + (
+                                f" ({eff_bvid})" if eff_bvid else ""
+                            )
                         if plat == "wechat" and (
                             "分享卡片可能仍是微信自动封面" in combined
                             or "分享卡片封面未确认生效" in combined
@@ -1541,6 +1640,8 @@ def publish_to_platforms(
                                 "collection": col_arg,
                                 "desc_preview": final_desc[:120],
                                 "url_or_id": url_id,
+                                "force_reupload": bool(force_reupload),
+                                "replaced_bvid": eff_bvid if replacing_bili else None,
                                 "tail": tail,
                             },
                         )
@@ -1561,6 +1662,7 @@ def publish_to_platforms(
                                 status="error",
                                 mode=mode_str,  # type: ignore[arg-type]
                                 title=plat_title,
+                                url_or_id=preserved_url,
                                 started_at=started_at,
                                 updated_at=utc_now_iso(),
                                 progress_pct=None,
@@ -1603,6 +1705,7 @@ def publish_to_platforms(
                             status="error",
                             mode=mode_str,  # type: ignore[arg-type]
                             title=plat_title,
+                            url_or_id=preserved_url,
                             started_at=started_at,
                             updated_at=utc_now_iso(),
                             progress_pct=None,
@@ -1643,6 +1746,7 @@ def publish_to_platforms(
                         status="error",
                         mode=mode_str,  # type: ignore[arg-type]
                         title=plat_title,
+                        url_or_id=preserved_url,
                         started_at=started_at,
                         updated_at=utc_now_iso(),
                         progress_pct=None,
@@ -1677,6 +1781,7 @@ def publish_batch_targets(
     is_public: bool = False,
     collection: str | None = None,
     skip_already_published: bool = True,
+    force_reupload: bool = False,
     tid: int | None = None,
     extra_tags: list[str] | None = None,
     run_id: str | None = None,
@@ -1706,7 +1811,7 @@ def publish_batch_targets(
         )
 
     store.log(
-        f"[publish/batch] 开始批量发布 {len(targets)} 条切片 -> {', '.join(PLATFORM_LABELS.get(p, p) for p in clean_platforms)}"
+        f"[publish/batch] 开始批量发布 {len(targets)} 个目标 -> {', '.join(PLATFORM_LABELS.get(p, p) for p in clean_platforms)}"
         + (f"（合集：{col_str}）" if col_str else "")
     )
 
@@ -1738,9 +1843,14 @@ def publish_batch_targets(
                 _emit_progress(None)
                 continue
 
-        merged_tags = list(dict.fromkeys(def_tags + clean_extra_tags))[:6] if clean_extra_tags else def_tags
         saved_draft = _get_target_publish_draft(manifest, tid_str)
+        base_tags = list(saved_draft.tags) if (saved_draft and saved_draft.tags) else def_tags
+        merged_tags = list(dict.fromkeys(base_tags + clean_extra_tags))[:6] if clean_extra_tags else base_tags
         eff_title = (saved_draft.title.strip() if saved_draft and saved_draft.title.strip() else def_title).strip()
+        eff_cover_title = (
+            saved_draft.cover_title.strip() if saved_draft and saved_draft.cover_title.strip() else def_cover_title
+        ).strip()
+        eff_desc = (saved_draft.desc.strip() if saved_draft and saved_draft.desc.strip() else def_desc).strip()
         if saved_draft and saved_draft.wechat_title.strip():
             eff_wechat_title = saved_draft.wechat_title.strip()
         elif "wechat" in target_platforms:
@@ -1763,14 +1873,15 @@ def publish_batch_targets(
                 platforms=target_platforms,
                 title=eff_title,
                 wechat_title=eff_wechat_title,
-                cover_title=def_cover_title,
-                desc=def_desc,
+                cover_title=eff_cover_title,
+                desc=eff_desc,
                 tags=merged_tags,
                 is_public=is_public,
                 collection=col_str,
                 tid=tid,
                 run_id=f"{rid}_{idx + 1:02d}",
                 ui_schema=2,
+                force_reupload=bool(force_reupload or (not skip_already_published)),
                 cancel_token=cancel_token,
             )
             _, _, _, _, _, after_recs = _default_target_metadata(updated_manifest, tid_str)

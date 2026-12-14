@@ -19,7 +19,9 @@ import type {
   SpliceSegment,
   SubtitleRepairItem,
   SubtitleRepairResponse,
+  TaskSelection,
   TrackBlurResponse,
+  TermSubstitutionRule,
   WechatCollectionsResponse,
 } from "./types";
 
@@ -76,6 +78,8 @@ export const api = {
       publish_jobs?: PublishJobInfo[];
       assets?: RenderedAssetsInfo;
       can_mask?: boolean;
+      substitute_block_reasons?: Record<string, string>;
+      effective_term_substitutions?: TermSubstitutionRule[];
     }>(`/api/projects/${projectId}`),
 
   runStages: (projectId: string, stages: string[], forceRender = false, renderTargets?: string[]) =>
@@ -88,6 +92,32 @@ export const api = {
       }),
     }),
 
+  patchTasks: (projectId: string, patch: Partial<TaskSelection>) =>
+    req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/tasks`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  runTasks: (
+    projectId: string,
+    payload: {
+      include_render?: boolean;
+      force_render?: boolean;
+      tasks?: TaskSelection;
+      render_targets?: string[];
+    }
+  ) =>
+    req<{ started: boolean; job_id: string; stages?: string[]; message?: string }>(
+      `/api/projects/${projectId}/run`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          stages: null,
+          ...payload,
+        }),
+      }
+    ),
+
   cancelJob: (projectId: string, payload?: { job_id?: string; target?: string }) =>
     req<{ cancelled: boolean; job_id?: string; message: string }>(`/api/projects/${projectId}/cancel`, {
       method: "POST",
@@ -99,7 +129,7 @@ export const api = {
 
   replanStrategy: (
     projectId: string,
-    payload: { delete_rendered_files: boolean; force_signals?: boolean }
+    payload: { delete_rendered_files: boolean; force_signals?: boolean; tasks?: TaskSelection }
   ) =>
     req<{
       started: boolean;
@@ -123,6 +153,7 @@ export const api = {
       cover_title?: string;
       start_utt?: number;
       end_utt?: number;
+      desensitize_enabled?: boolean;
       crop_override?: ClipCropOverride | null;
       blur_override?: ClipBlurOverride | null;
       splice_edit?: SpliceConfig | null;
@@ -209,9 +240,102 @@ export const api = {
       method: "POST",
     }),
 
+  patchClipPlan: (
+    projectId: string,
+    patch: {
+      mode?: "ai_auto" | "by_speaker" | "by_topic";
+      target_speakers?: string[];
+      speaker_min_seconds?: number;
+      merge_same_speaker_gap_s?: number;
+      exclude_filler_turns?: boolean;
+      topic_query?: string;
+      topic_min_seconds?: number;
+      topic_include_context?: boolean;
+    }
+  ) =>
+    req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/clip-plan`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  detectSpeakers: (
+    projectId: string,
+    payload: { force?: boolean; text_model?: string | null } = {}
+  ) =>
+    req<{ started: boolean; job_id: string }>(`/api/projects/${projectId}/speakers/detect`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  applySpeakerPlan: (
+    projectId: string,
+    payload: {
+      target_speakers?: string[];
+      speaker_min_seconds?: number;
+      merge_same_speaker_gap_s?: number;
+      exclude_filler_turns?: boolean;
+      force_detect?: boolean;
+      text_model?: string | null;
+    } = {}
+  ) =>
+    req<{ applied_sync: boolean; started: boolean; job_id?: string; manifest: ProjectManifest }>(
+      `/api/projects/${projectId}/clips/apply-speaker-plan`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  applyTopicPlan: (
+    projectId: string,
+    payload: {
+      topic_query: string;
+      topic_min_seconds?: number;
+      topic_include_context?: boolean;
+      text_model?: string | null;
+    }
+  ) =>
+    req<{ started: boolean; job_id: string; stages: string[]; manifest: ProjectManifest }>(
+      `/api/projects/${projectId}/clips/apply-topic-plan`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  desensitizeClips: (
+    projectId: string,
+    payload: {
+      clip_ids: string[];
+      sensitivity?: string;
+      political_action?: string;
+      force?: boolean;
+    }
+  ) =>
+    req<{
+      started: boolean;
+      already_desensitized?: boolean;
+      scope?: string;
+      job_id?: string;
+      clip_ids?: string[];
+      message?: string;
+      manifest?: ProjectManifest;
+    }>(`/api/projects/${projectId}/clips/desensitize`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   renderClip: (projectId: string, clipId: string, force = false) =>
     req<{ ok: boolean; output_file: string; manifest: ProjectManifest }>(
       `/api/projects/${projectId}/clips/${clipId}/render?force=${force}`,
+      {
+        method: "POST",
+      }
+    ),
+
+  suggestClipTitle: (projectId: string, clipId: string) =>
+    req<{ manifest: ProjectManifest; title: string }>(
+      `/api/projects/${projectId}/clips/${clipId}/suggest-title`,
       {
         method: "POST",
       }
@@ -238,6 +362,14 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
+  suggestRemixTitle: (projectId: string) =>
+    req<{ manifest: ProjectManifest; title: string }>(
+      `/api/projects/${projectId}/remix/suggest-title`,
+      {
+        method: "POST",
+      }
+    ),
+
   patchMetadata: (
     projectId: string,
     patch: { channel_zh?: string; guest_zh?: string; published_date?: string }
@@ -246,6 +378,15 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
+
+  extractMetadata: (projectId: string, force = true) =>
+    req<{ manifest: ProjectManifest; updated: boolean }>(
+      `/api/projects/${projectId}/metadata/extract`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force }),
+      }
+    ),
 
   renderRemix: (projectId: string, force = true) =>
     req<{ started: boolean; job_id: string }>(
@@ -276,7 +417,7 @@ export const api = {
 
   scanCleanCut: (
     projectId: string,
-    payload: { cut_ads?: boolean; cut_political_sensitive?: boolean; sensitivity?: string } = {}
+    payload: { cut_ads?: boolean; cut_political_sensitive?: boolean; sensitivity?: string; clip_ids?: string[] } = {}
   ) =>
     req<{ started: boolean; job_id: string }>(`/api/projects/${projectId}/clean-cut/scan`, {
       method: "POST",
@@ -284,7 +425,11 @@ export const api = {
     }),
 
   patchCleanCut: (projectId: string, patch: Record<string, unknown>) =>
-    req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/clean-cut`, {
+    req<{
+      manifest: ProjectManifest;
+      substitute_block_reasons?: Record<string, string>;
+      effective_term_substitutions?: TermSubstitutionRule[];
+    }>(`/api/projects/${projectId}/clean-cut`, {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
@@ -366,6 +511,7 @@ export const api = {
       is_public?: boolean;
       collection?: string;
       ui_schema?: number;
+      force_reupload?: boolean;
     }
   ) =>
     req<{ started: boolean; job_id: string; target: string; platforms: string[] }>(
@@ -396,6 +542,7 @@ export const api = {
       is_public?: boolean;
       collection?: string;
       skip_already_published?: boolean;
+      force_reupload?: boolean;
       extra_tags?: string[];
     }
   ) =>

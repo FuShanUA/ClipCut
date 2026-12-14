@@ -218,12 +218,15 @@ def test_blur_region_sanitize_precedence_and_filter_chain(tmp_path: Path):
 
 def test_blur_render_hashes_backward_compatible_and_reactive(tmp_path: Path):
     m = _make_manifest(tmp_path)
-    legacy_c1 = compute_clip_render_hash(m.clips[0], m.source.render_video, [], "")
+    bare_c1 = compute_clip_render_hash(m.clips[0], m.source.render_video, [], "")
+    assert compute_clip_render_hash(m.clips[0], m.source.render_video, [], "", blur_regions=[]) == bare_c1
+
+    legacy_c1 = compute_clip_render_hash(m.clips[0], m.source.render_video, [], "", manifest=m)
     legacy_comp = compute_compilation_render_hash(m)
     legacy_rmx = compute_remix_render_hash(m)
     legacy_cc = compute_clean_cut_render_hash(m)
 
-    assert compute_clip_render_hash(m.clips[0], m.source.render_video, [], "", blur_regions=[]) == legacy_c1
+    assert compute_clip_render_hash(m.clips[0], m.source.render_video, [], "", blur_regions=[], manifest=m) == legacy_c1
 
     m.clips[1].blur_override = ClipBlurOverride(
         mode="custom",
@@ -233,7 +236,7 @@ def test_blur_render_hashes_backward_compatible_and_reactive(tmp_path: Path):
     sync_all_render_hashes(m)
     c2_custom_hash = m.clips[1].render_hash
     c3_none_hash = m.clips[2].render_hash
-    assert c3_none_hash == compute_clip_render_hash(m.clips[2], m.source.render_video, [], "")
+    assert c3_none_hash == compute_clip_render_hash(m.clips[2], m.source.render_video, [], "", manifest=m)
 
     m.blur_mask = BlurMaskConfig(
         enabled=True,

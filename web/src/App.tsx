@@ -32,6 +32,7 @@ import type {
   ClipItem,
   ContentFilterConfig,
   CutSegment,
+  DesensitizeScope,
   DetectedTargetBox,
   NavigationConfig,
   PlatformStatus,
@@ -46,7 +47,10 @@ import type {
   RemixItem,
   RenderedAssetsInfo,
   ScanResult,
+  SpeakerInfo,
   SpliceSegment,
+  TaskSelection,
+  TermSubstitutionRule,
   VideoFileCandidate,
 } from "./types";
 
@@ -104,7 +108,7 @@ function resolveEffectiveBlurFrontend(
 
 interface ComplianceSegmentHit {
   seg: CutSegment;
-  effAction: "delete" | "mask" | "precise_mask" | "passed" | "off";
+  effAction: "delete" | "mask" | "precise_mask" | "substitute" | "passed" | "off";
   reasonLabel: string;
 }
 
@@ -112,6 +116,7 @@ interface ComplianceSummary {
   adDelS: number;
   polDelS: number;
   maskCount: number;
+  subCount: number;
   maskTermsCount: number;
   maskTermsPreview: string;
   passedBySensCount: number;
@@ -152,11 +157,63 @@ function resolveCutSegmentQuote(
   return (seg.quote || "").trim();
 }
 
+const DEFAULT_TERM_SUBSTITUTIONS_FALLBACK: TermSubstitutionRule[] = [
+  { rule_id: "sub_china", source_zh: "中国", target_zh: "东大", source_en: "China", target_en: "", enabled: true },
+  { rule_id: "sub_taiwan", source_zh: "台湾", target_zh: "台湾省", source_en: "Taiwan", target_en: "", enabled: true },
+];
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function textMatchesSubRules(text: string, rules: TermSubstitutionRule[]): boolean {
+  if (!text) return false;
+  for (const r of rules) {
+    if (!r.enabled) continue;
+    if (r.source_zh && r.target_zh) {
+      if (text.toLowerCase().includes(r.source_zh.toLowerCase())) return true;
+    }
+    if (r.source_en && r.target_en) {
+      const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(r.source_en)}(?![A-Za-z0-9])`, "i");
+      if (re.test(text)) return true;
+    }
+  }
+  return false;
+}
+
+function segmentMatchesSubRulesFrontend(
+  seg: CutSegment,
+  utterances: ProjectManifest["utterances"],
+  rules: TermSubstitutionRule[]
+): boolean {
+  const active = rules.filter((r) => r.enabled && ((r.source_zh && r.target_zh) || (r.source_en && r.target_en)));
+  if (active.length === 0) return false;
+  if (utterances && utterances.length > 0 && typeof seg.start_utt === "number" && typeof seg.end_utt === "number") {
+    const lo = Math.max(0, seg.start_utt);
+    const hi = Math.min(utterances.length - 1, seg.end_utt);
+    for (let i = lo; i <= hi; i++) {
+      const u = utterances[i];
+      if (textMatchesSubRules(u.zh || "", active) || textMatchesSubRules(u.en || "", active)) return true;
+    }
+  }
+  const pool = [
+    seg.quote || "",
+    ...(seg.sensitive_terms_zh || []),
+    ...(seg.precise_terms_zh || []),
+    ...(seg.sensitive_terms_en || []),
+    ...(seg.precise_terms_en || []),
+  ];
+  return pool.some((t) => textMatchesSubRules(t, active));
+}
+
 function resolveSegActionFrontend(
   seg: CutSegment,
   cc: CleanCutConfig | undefined,
-  canMask: boolean
-): "delete" | "mask" | "precise_mask" {
+  canMask: boolean,
+  blockReasons?: Record<string, string>,
+  subRules?: TermSubstitutionRule[],
+  utterances?: ProjectManifest["utterances"]
+): "delete" | "mask" | "precise_mask" | "substitute" {
   if (seg.kind !== "political_sensitive") return "delete";
   if (isVisualOcrSeg(seg)) {
     if (seg.action === "delete") return "delete";
@@ -164,23 +221,38 @@ function resolveSegActionFrontend(
     return cc?.political_action === "precise_mask" ? "precise_mask" : "mask";
   }
   if (!canMask) return "delete";
-  if (seg.action === "precise_mask" || seg.action === "mask" || seg.action === "delete") return seg.action;
+  const segAct = seg.action || "inherit";
   const g = cc?.political_action || "delete";
-  if (g === "precise_mask") return "precise_mask";
-  if (g === "mask") return "mask";
-  if (g === "auto") return seg.recommended_action === "mask" ? "mask" : "delete";
+  const chosen =
+    segAct === "precise_mask" || segAct === "mask" || segAct === "delete" || segAct === "substitute"
+      ? segAct
+      : g;
+  if (chosen === "substitute") {
+    const blocked =
+      Boolean(blockReasons?.[seg.cut_id]) ||
+      seg.substitute_allowed === false ||
+      (seg.severity || "high") === "high";
+    const hasMatch =
+      !subRules || !utterances ? true : segmentMatchesSubRulesFrontend(seg, utterances, subRules);
+    if (!blocked && hasMatch) return "substitute";
+    if ((seg.severity || "high") === "high" || seg.recommended_action === "delete") return "delete";
+    return "precise_mask";
+  }
+  if (chosen === "precise_mask") return "precise_mask";
+  if (chosen === "mask") return "mask";
+  if (chosen === "auto") return seg.recommended_action === "mask" ? "mask" : "delete";
   return "delete";
 }
 
 function getEffectiveMaskTerms(
   seg: CutSegment,
-  effAct: "delete" | "mask" | "precise_mask"
+  effAct: "delete" | "mask" | "precise_mask" | "substitute"
 ): { zh: string[]; en: string[] } {
   const pZh = seg.precise_terms_zh || [];
   const pEn = seg.precise_terms_en || [];
   const sZh = seg.sensitive_terms_zh || [];
   const sEn = seg.sensitive_terms_en || [];
-  if (effAct === "precise_mask") {
+  if (effAct === "precise_mask" || effAct === "substitute") {
     if (pZh.length > 0 || pEn.length > 0 || Boolean(seg.precise_terms_extracted)) {
       return { zh: pZh, en: pEn };
     }
@@ -229,7 +301,11 @@ function summarizeIntervalsCompliance(
   segs: CutSegment[],
   cc: CleanCutConfig | undefined,
   matchesSeg: (s: CutSegment) => boolean,
-  canMask: boolean
+  canMask: boolean,
+  blockReasons?: Record<string, string>,
+  subRules?: TermSubstitutionRule[],
+  utterances?: ProjectManifest["utterances"],
+  polActiveOverride?: boolean
 ): ComplianceSummary {
   const cleanIntervals = mergeSpanPairs(intervals, 0.01);
   const rawDurS = cleanIntervals.reduce((acc, [s, e]) => acc + (e - s), 0);
@@ -239,6 +315,7 @@ function summarizeIntervalsCompliance(
   const overlappingSegs: ComplianceSegmentHit[] = [];
 
   let maskCount = 0;
+  let subCount = 0;
   let passedBySensCount = 0;
   let unfilteredPolCount = 0;
   let unfilteredAdCount = 0;
@@ -264,15 +341,17 @@ function summarizeIntervalsCompliance(
       overlappingSegs.push({ seg, effAction: "passed", reasonLabel: "当前标准已放行" });
       continue;
     }
-    if (!cc?.cut_political_sensitive) {
+    const polActive = polActiveOverride !== undefined ? polActiveOverride : Boolean(cc?.cut_political_sensitive);
+    if (!polActive) {
       unfilteredPolCount += 1;
       overlappingSegs.push({ seg, effAction: "off", reasonLabel: "涉敏·未勾选脱敏" });
       continue;
     }
 
-    const act = resolveSegActionFrontend(seg, cc, canMask);
-    if (act === "mask" || act === "precise_mask") {
-      maskCount += 1;
+    const act = resolveSegActionFrontend(seg, cc, canMask, blockReasons, subRules, utterances);
+    if (act === "mask" || act === "precise_mask" || act === "substitute") {
+      if (act === "substitute") subCount += 1;
+      else maskCount += 1;
       if (!isVisualOcrSeg(seg)) {
         const effTerms = getEffectiveMaskTerms(seg, act);
         for (const tz of effTerms.zh) if (tz.trim()) maskTerms.add(tz.trim());
@@ -283,9 +362,11 @@ function summarizeIntervalsCompliance(
         effAction: act,
         reasonLabel: isVisualOcrSeg(seg)
           ? "脱敏·画面模糊"
-          : act === "precise_mask"
-            ? "脱敏·精准遮蔽"
-            : "脱敏·常规遮蔽",
+          : act === "substitute"
+            ? "脱敏·词级替代"
+            : act === "precise_mask"
+              ? "脱敏·精准遮蔽"
+              : "脱敏·常规遮蔽",
       });
     } else {
       polDelSpans.push([seg.start_s, seg.end_s]);
@@ -307,6 +388,7 @@ function summarizeIntervalsCompliance(
     adDelS,
     polDelS,
     maskCount,
+    subCount,
     maskTermsCount: previewArr.length,
     maskTermsPreview: previewArr.slice(0, 6).join(" / "),
     passedBySensCount,
@@ -370,6 +452,18 @@ function renderComplianceTags(comp: ComplianceSummary, isScanned: boolean) {
         }
       >
         脱敏·遮蔽 {comp.maskCount}处
+      </span>
+    );
+  }
+  if (comp.subCount > 0) {
+    tags.push(
+      <span
+        key="psub"
+        className="tag"
+        style={{ background: "rgba(16, 185, 129, 0.18)", color: "#6ee7b7" }}
+        title="将在干净原片重烧词级替代字幕并保留原声"
+      >
+        脱敏·替代 {comp.subCount}处
       </span>
     );
   }
@@ -475,6 +569,8 @@ const CAT_LABELS: Record<string, string> = {
   key_dialogue: "重点对话",
   exciting_dialogue: "精彩对话",
   hot_topic: "中国热点",
+  speaker_turn: "按发言人",
+  topic_focus: "按主题",
 };
 
 const BEAT_LABELS: Record<string, string> = {
@@ -913,18 +1009,36 @@ function hasRemixCardFor(m: ProjectManifest | null): boolean {
   );
 }
 
+function getTasks(m: ProjectManifest | null): TaskSelection {
+  return m?.tasks ?? { desensitize: true, remove_ads: true, clip: true };
+}
+
+function formatTaskLabel(t: TaskSelection): string {
+  const parts: string[] = [];
+  if (t.desensitize) parts.push("脱敏");
+  if (t.remove_ads) parts.push("去广告");
+  if (t.clip) parts.push("切片");
+  return parts.length > 0 ? parts.join("+") : "未选任务";
+}
+
 function hasCompilationCardFor(m: ProjectManifest | null): boolean {
   return Boolean(m && (m.clips.length > 0 || Boolean(m.compilation?.output_file)));
 }
 
 function hasCleanCutCardFor(m: ProjectManifest | null): boolean {
+  if (!m) return false;
+  const t = getTasks(m);
+  const cc = m.clean_cut;
+  const legacyBoth = Boolean(cc?.scanned_at && !cc?.ads_scanned_at && !cc?.political_scanned_at);
+  const anyScanned = Boolean(cc?.ads_scanned_at || cc?.political_scanned_at || legacyBoth);
   return Boolean(
-    m &&
-      ((m.cut_segments || []).length > 0 ||
-        Boolean(m.clean_cut?.output_file) ||
-        Boolean(m.crop?.enabled) ||
-        Boolean(m.blur_mask?.enabled && m.blur_mask.regions?.some((r) => r.enabled)) ||
-        Boolean(m.splice_edit?.enabled && m.splice_edit.segments?.some((s) => s.enabled)))
+    (m.cut_segments || []).length > 0 ||
+      Boolean(cc?.output_file) ||
+      Boolean(cc?.global_replace_enabled) ||
+      (!t.clip && anyScanned) ||
+      Boolean(m.crop?.enabled) ||
+      Boolean(m.blur_mask?.enabled && m.blur_mask.regions?.some((r) => r.enabled)) ||
+      Boolean(m.splice_edit?.enabled && m.splice_edit.segments?.some((s) => s.enabled))
   );
 }
 
@@ -1022,6 +1136,7 @@ export default function App() {
   const [spliceDraftDirty, setSpliceDraftDirty] = useState(false);
   const [spliceSaving, setSpliceSaving] = useState(false);
   const [previewSpliceOrder, setPreviewSpliceOrder] = useState(true);
+  const [focusWideCanvas, setFocusWideCanvas] = useState(false);
   const activeSpliceSegIdxRef = useRef<number>(0);
 
   // Right pane logs state (loaded only when opened / job running)
@@ -1040,13 +1155,37 @@ export default function App() {
   const replanDialogRef = useRef<HTMLDialogElement | null>(null);
   const policyDialogRef = useRef<HTMLDialogElement | null>(null);
   const metadataDialogRef = useRef<HTMLDialogElement | null>(null);
+  const clipDesensDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [clipDesensSelectedIds, setClipDesensSelectedIds] = useState<string[]>([]);
+  const [clipDesensSens, setClipDesensSens] = useState<"strict" | "balanced" | "loose">("strict");
+  const [clipDesensAction, setClipDesensAction] = useState<PoliticalAction>("delete");
+  const [clipDesensNotice, setClipDesensNotice] = useState<string | null>(null);
+  const [clipDesensSubmitting, setClipDesensSubmitting] = useState(false);
   const [metaChannelDraft, setMetaChannelDraft] = useState("");
   const [metaGuestDraft, setMetaGuestDraft] = useState("");
   const [metaDateDraft, setMetaDateDraft] = useState("");
   const [metaSaving, setMetaSaving] = useState(false);
+  const [metaExtracting, setMetaExtracting] = useState(false);
   const [replanAssets, setReplanAssets] = useState<RenderedAssetsInfo | null>(null);
   const [projectAssets, setProjectAssets] = useState<RenderedAssetsInfo | null>(null);
   const [canMask, setCanMask] = useState(true);
+  const [substituteBlockReasons, setSubstituteBlockReasons] = useState<Record<string, string>>({});
+  const [effectiveTermSubs, setEffectiveTermSubs] = useState<TermSubstitutionRule[] | null>(null);
+  const [newSubSrcZh, setNewSubSrcZh] = useState("");
+  const [newSubDstZh, setNewSubDstZh] = useState("");
+  const [newSubSrcEn, setNewSubSrcEn] = useState("");
+  const [newSubDstEn, setNewSubDstEn] = useState("");
+  const [newDefSubSrcZh, setNewDefSubSrcZh] = useState("");
+  const [newDefSubDstZh, setNewDefSubDstZh] = useState("");
+  const [newDefSubSrcEn, setNewDefSubSrcEn] = useState("");
+  const [newDefSubDstEn, setNewDefSubDstEn] = useState("");
+  const [speakerInput, setSpeakerInput] = useState("");
+  const [speakerMinSec, setSpeakerMinSec] = useState(20);
+  const [speakerApplying, setSpeakerApplying] = useState(false);
+  const [topicQueryInput, setTopicQueryInput] = useState("");
+  const [topicMinSec, setTopicMinSec] = useState(30);
+  const [topicIncludeContext, setTopicIncludeContext] = useState(true);
+  const [topicApplying, setTopicApplying] = useState(false);
   const [replanForceSignals, setReplanForceSignals] = useState(false);
   const [replanSubmitting, setReplanSubmitting] = useState(false);
 
@@ -1083,6 +1222,8 @@ export default function App() {
   const [coverReuploading, setCoverReuploading] = useState(false);
   const [coverReuploadMsg, setCoverReuploadMsg] = useState<string | null>(null);
   const [coverNonce, setCoverNonce] = useState(0);
+  const [clipTitleSuggesting, setClipTitleSuggesting] = useState(false);
+  const [remixTitleSuggesting, setRemixTitleSuggesting] = useState(false);
   const [compTitleSuggesting, setCompTitleSuggesting] = useState(false);
   const [cleanCutTitleSuggesting, setCleanCutTitleSuggesting] = useState(false);
   const [subtitleDrafts, setSubtitleDrafts] = useState<Record<number, { zh: string; en: string }>>({});
@@ -1106,9 +1247,15 @@ export default function App() {
   const [pubDescSuggesting, setPubDescSuggesting] = useState(false);
   const [pubTags, setPubTags] = useState("");
   const [pubPublic, setPubPublic] = useState(false);
+  const [pubForceReupload, setPubForceReupload] = useState(true);
   const [pubCollection, setPubCollection] = useState("");
   const [pubCollectionNewMode, setPubCollectionNewMode] = useState(false);
-  const pubFormDraftsRef = useRef<Record<string, PublishDraft>>({});
+  type LocalPublishDraft = PublishDraft & {
+    source_sig?: string;
+    base_title?: string;
+    base_cover_title?: string;
+  };
+  const pubFormDraftsRef = useRef<Record<string, LocalPublishDraft>>({});
   const [wxCollections, setWxCollections] = useState<string[]>([]);
   const [wxCollectionsUpdatedAt, setWxCollectionsUpdatedAt] = useState<string | null>(null);
   const [wxCollectionsLoading, setWxCollectionsLoading] = useState(false);
@@ -1187,6 +1334,13 @@ export default function App() {
       setManifest(data.manifest);
       setProjectAssets(data.assets ?? null);
       setCanMask(data.can_mask ?? true);
+      setSubstituteBlockReasons(data.substitute_block_reasons ?? {});
+      setEffectiveTermSubs(data.effective_term_substitutions ?? null);
+      setSpeakerInput((data.manifest.clip_plan?.target_speakers || []).join(", "));
+      setSpeakerMinSec(data.manifest.clip_plan?.speaker_min_seconds ?? 20);
+      setTopicQueryInput(data.manifest.clip_plan?.topic_query || "");
+      setTopicMinSec(data.manifest.clip_plan?.topic_min_seconds ?? 30);
+      setTopicIncludeContext(data.manifest.clip_plan?.topic_include_context ?? true);
       const running = Boolean(data.job?.running);
       setJobRunning(running);
       setJobCancelling(running && Boolean(data.job?.cancelling));
@@ -1223,6 +1377,8 @@ export default function App() {
         setManifest(data.manifest);
         if (data.assets) setProjectAssets(data.assets);
         if (typeof data.can_mask === "boolean") setCanMask(data.can_mask);
+        if (data.substitute_block_reasons) setSubstituteBlockReasons(data.substitute_block_reasons);
+        if (data.effective_term_substitutions) setEffectiveTermSubs(data.effective_term_substitutions);
         if (showLogs) refreshReceipts(pid, stageFilter);
         setJobCancelling(Boolean(data.job?.cancelling));
         if (data.job?.stages) setJobStages(data.job.stages);
@@ -1355,6 +1511,7 @@ export default function App() {
     setBlurPickedIds({});
     setSpliceEditing(false);
     setSpliceDraftDirty(false);
+    setFocusWideCanvas(false);
     activeSpliceSegIdxRef.current = 0;
   }, [manifest?.project_id, selectedId]);
 
@@ -1485,6 +1642,10 @@ export default function App() {
 
   function openVisualEditor(initialTool: "crop" | "blur", scopeOverride?: "project" | "clip") {
     if (!manifest) return;
+    if (visualEditing && drawTool === initialTool && !scopeOverride) {
+      handleCancelVisualEdits();
+      return;
+    }
     setSpliceEditing(false);
     setPlayMode("source");
     setDrawTool(initialTool);
@@ -1493,16 +1654,9 @@ export default function App() {
     }
 
     if (visualEditing) {
-      if (initialTool === "blur" && blurDraftRegions.length === 0) {
-        const initRegion = makeDefaultBlurRegion("bottom", liveCropForPreview);
-        setBlurDraftRegions([initRegion]);
-        setSelectedBlurId(initRegion.region_id);
-        setBlurDraftDirty(true);
-      }
       return;
     }
 
-    let resolvedCropForBlur: NormalizedCropRect | null = liveCropForPreview;
     if (!cropDraftDirty) {
       const nextCropScope: "project" | "clip" =
         scopeOverride ||
@@ -1522,7 +1676,6 @@ export default function App() {
       setCropEditScope(nextCropScope);
       setCropDraft(initCrop);
       if (seededDefaultCrop) setCropDraftDirty(true);
-      resolvedCropForBlur = isFullFrameRect(initCrop) ? null : initCrop;
     }
 
     if (!blurDraftDirty) {
@@ -1530,24 +1683,16 @@ export default function App() {
         scopeOverride ||
         (activeClip?.blur_override?.mode === "custom" ? "clip" : "project");
       let initRegions: BlurRegion[] = [];
-      let seededDefaultBlur = false;
       if (nextBlurScope === "clip" && activeClip?.blur_override?.mode === "custom") {
         initRegions = (activeClip.blur_override.regions || []).map((r) => ({ ...r }));
       } else if (nextBlurScope === "clip" && activeClip?.blur_override?.mode === "none") {
         initRegions = [];
-      } else if (manifest.blur_mask?.regions?.length && manifest.blur_mask.enabled) {
+      } else if (manifest.blur_mask?.enabled && manifest.blur_mask.regions?.length) {
         initRegions = manifest.blur_mask.regions.map((r) => ({ ...r }));
-      } else if (manifest.blur_mask?.regions?.length && initialTool === "blur") {
-        initRegions = manifest.blur_mask.regions.map((r) => ({ ...r }));
-      }
-      if (initRegions.length === 0 && initialTool === "blur") {
-        initRegions = [makeDefaultBlurRegion("bottom", resolvedCropForBlur)];
-        seededDefaultBlur = true;
       }
       setBlurEditScope(nextBlurScope);
       setBlurDraftRegions(initRegions);
       setSelectedBlurId(initRegions[0]?.region_id || null);
-      if (seededDefaultBlur) setBlurDraftDirty(true);
     }
 
     setEditPreviewCropped(false);
@@ -1559,11 +1704,8 @@ export default function App() {
     let nextRegions: BlurRegion[] = [];
     if (nextScope === "clip" && activeClip?.blur_override?.mode === "custom") {
       nextRegions = (activeClip.blur_override.regions || []).map((r) => ({ ...r }));
-    } else if (manifest?.blur_mask?.regions?.length) {
+    } else if (manifest?.blur_mask?.enabled && manifest.blur_mask.regions?.length) {
       nextRegions = manifest.blur_mask.regions.map((r) => ({ ...r }));
-    }
-    if (nextRegions.length === 0 && drawTool === "blur") {
-      nextRegions = [makeDefaultBlurRegion("bottom", liveCropForPreview)];
     }
     setBlurDraftRegions(nextRegions);
     setSelectedBlurId(nextRegions[0]?.region_id || null);
@@ -1817,6 +1959,7 @@ export default function App() {
     if (!saveCrop && !saveBlur) {
       setVisualEditing(false);
       setEditPreviewCropped(false);
+      setFocusWideCanvas(false);
       return;
     }
     setCropSaving(saveCrop);
@@ -1887,6 +2030,7 @@ export default function App() {
       setBlurDraftDirty(false);
       setVisualEditing(false);
       setEditPreviewCropped(false);
+      setFocusWideCanvas(false);
       setCandidateTargets([]);
       setBlurTrackMsg(null);
       setCropPreviewOnly(true);
@@ -1903,6 +2047,7 @@ export default function App() {
     setBlurDraftDirty(false);
     setVisualEditing(false);
     setEditPreviewCropped(false);
+    setFocusWideCanvas(false);
     setCandidateTargets([]);
     setBlurTrackMsg(null);
     setBlurPickedIds({});
@@ -2081,6 +2226,8 @@ export default function App() {
     setPlayMode("source");
     if (spliceEditing && !scopeOverride) {
       setSpliceEditing(false);
+      setSpliceDraftDirty(false);
+      setFocusWideCanvas(false);
       return;
     }
     const targetScope: "project" | "clip" = scopeOverride || (activeClip ? "clip" : "project");
@@ -2164,6 +2311,7 @@ export default function App() {
       setManifest(updatedManifest);
       setSpliceDraftDirty(false);
       setSpliceEditing(false);
+      setFocusWideCanvas(false);
       if (renderAfter) {
         if (spliceScope === "clip" && activeClip) {
           await handleRenderSingleClip(activeClip.clip_id);
@@ -2232,6 +2380,7 @@ export default function App() {
       setManifest(res.manifest);
       setSpliceDraftDirty(false);
       setSpliceEditing(false);
+      setFocusWideCanvas(false);
       setSelectedId(res.clip.clip_id);
       setPlayMode("source");
     } catch (err) {
@@ -2618,9 +2767,11 @@ export default function App() {
     setErrorMsg(null);
     setReplanSubmitting(true);
     try {
+      const tasks = getTasks(manifest);
       const res = await api.replanStrategy(manifest.project_id, {
         delete_rendered_files: deleteRenderedFiles,
         force_signals: replanForceSignals,
+        tasks,
       });
       replanDialogRef.current?.close();
       setReplanAssets(null);
@@ -2628,8 +2779,9 @@ export default function App() {
       setManifest(res.manifest);
       setSelectedId(null);
       setPlayMode("source");
+      clearProjectPublishFormDrafts(manifest.project_id);
       setJobCancelling(false);
-      setJobStages(res.stages || ["scan_cuts", "analyze", "verify_and_plan"]);
+      setJobStages(res.stages || []);
       setJobRunning(true);
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -2638,9 +2790,43 @@ export default function App() {
     }
   }
 
+  async function handlePatchTasks(patch: Partial<TaskSelection>) {
+    if (!manifest) return;
+    setErrorMsg(null);
+    try {
+      const res = await api.patchTasks(manifest.project_id, patch);
+      setManifest(res.manifest);
+      setSelectedId((prev) => reconcileSelectedId(prev, res.manifest));
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  }
+
+  async function handleRunTasks(includeRender: boolean) {
+    if (!manifest) return;
+    setErrorMsg(null);
+    try {
+      const res = await api.runTasks(manifest.project_id, { include_render: includeRender });
+      if (res.started) {
+        setJobCancelling(false);
+        setJobStages(res.stages || []);
+        setJobRunning(true);
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  }
+
   async function handlePatchClip(
     clipId: string,
-    patch: { enabled?: boolean; title?: string; cover_title?: string; start_utt?: number; end_utt?: number }
+    patch: {
+      enabled?: boolean;
+      title?: string;
+      cover_title?: string;
+      start_utt?: number;
+      end_utt?: number;
+      desensitize_enabled?: boolean;
+    }
   ) {
     if (!manifest) return;
     setErrorMsg(null);
@@ -2652,6 +2838,19 @@ export default function App() {
       }
       const res = await api.patchClip(manifest.project_id, clipId, patch);
       setManifest(res.manifest);
+      if (patch.title !== undefined || patch.cover_title !== undefined) {
+        const updatedClip = res.manifest.clips.find((c) => c.clip_id === clipId);
+        if (updatedClip) {
+          syncLocalPublishDraftTitles(
+            manifest.project_id,
+            clipId,
+            patch.title !== undefined ? updatedClip.title : undefined,
+            patch.cover_title !== undefined ? (updatedClip.cover_title || updatedClip.title) : (!updatedClip.cover_title ? updatedClip.title : undefined),
+            updatedClip.title,
+            updatedClip.cover_title || updatedClip.title
+          );
+        }
+      }
     } catch (err) {
       setErrorMsg((err as Error).message);
     }
@@ -2683,6 +2882,7 @@ export default function App() {
     const clipIds = reordered.map((c) => c.clip_id);
     try {
       const res = await api.reorderClips(manifest.project_id, clipIds);
+      clearProjectPublishFormDrafts(manifest.project_id);
       setManifest(res.manifest);
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -2693,6 +2893,7 @@ export default function App() {
     if (!manifest) return;
     try {
       const res = await api.resetClipOrder(manifest.project_id);
+      clearProjectPublishFormDrafts(manifest.project_id);
       setManifest(res.manifest);
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -2741,12 +2942,40 @@ export default function App() {
     }
   }
 
+  async function handleExtractMetadata(force = true) {
+    if (!manifest) return;
+    setMetaExtracting(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.extractMetadata(manifest.project_id, force);
+      setManifest(res.manifest);
+      setMetaChannelDraft(res.manifest.metadata.channel_zh || res.manifest.metadata.channel || "");
+      setMetaGuestDraft(res.manifest.metadata.guest_zh || "");
+      setMetaDateDraft(res.manifest.metadata.published_date || "");
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMetaExtracting(false);
+    }
+  }
+
   async function handlePatchRemix(patch: Record<string, unknown>) {
     if (!manifest) return;
     setErrorMsg(null);
     try {
       const res = await api.patchRemix(manifest.project_id, patch);
       setManifest(res.manifest);
+      if ("title" in patch || "cover_title" in patch) {
+        const r = res.manifest.remix;
+        syncLocalPublishDraftTitles(
+          manifest.project_id,
+          "remix",
+          "title" in patch ? r.title : undefined,
+          "cover_title" in patch ? (r.cover_title || r.title) : (!r.cover_title ? r.title : undefined),
+          r.title,
+          r.cover_title || r.title
+        );
+      }
     } catch (err) {
       setErrorMsg((err as Error).message);
     }
@@ -2758,6 +2987,19 @@ export default function App() {
     try {
       const res = await api.patchCompilation(manifest.project_id, patch);
       setManifest(res.manifest);
+      if ("title" in patch || "cover_title" in patch) {
+        const cmp = res.manifest.compilation;
+        if (cmp) {
+          syncLocalPublishDraftTitles(
+            manifest.project_id,
+            "compilation",
+            "title" in patch ? cmp.title : undefined,
+            "cover_title" in patch ? (cmp.cover_title || cmp.title) : (!cmp.cover_title ? cmp.title : undefined),
+            cmp.title,
+            cmp.cover_title || cmp.title
+          );
+        }
+      }
     } catch (err) {
       setErrorMsg((err as Error).message);
     }
@@ -2792,10 +3034,13 @@ export default function App() {
   async function handleScanCleanCut() {
     if (!manifest) return;
     setErrorMsg(null);
+    const t = getTasks(manifest);
+    const scanAds = t.remove_ads || !t.desensitize;
+    const scanPol = t.desensitize || !t.remove_ads;
     try {
       await api.scanCleanCut(manifest.project_id, {
-        cut_ads: true,
-        cut_political_sensitive: true,
+        cut_ads: scanAds,
+        cut_political_sensitive: scanPol,
         sensitivity: manifest.clean_cut?.sensitivity ?? "strict",
       });
       setJobCancelling(false);
@@ -2806,17 +3051,189 @@ export default function App() {
     }
   }
 
+  function openClipDesensDialog(preselectIds?: string[]) {
+    if (!manifest) return;
+    const initial =
+      preselectIds && preselectIds.length > 0
+        ? preselectIds
+        : manifest.clips.some((c) => c.enabled)
+          ? manifest.clips.filter((c) => c.enabled).map((c) => c.clip_id)
+          : activeClip
+            ? [activeClip.clip_id]
+            : manifest.clips.map((c) => c.clip_id);
+    setClipDesensSelectedIds(initial);
+    setClipDesensSens(manifest.clean_cut?.sensitivity ?? "strict");
+    setClipDesensAction((manifest.clean_cut?.political_action as PoliticalAction) || "delete");
+    setClipDesensNotice(null);
+    clipDesensDialogRef.current?.showModal();
+  }
+
+  async function handleDesensitizeClips(
+    clipIds: string[],
+    opts?: { sensitivity?: string; political_action?: string; closeDialog?: boolean }
+  ) {
+    if (!manifest) return;
+    const cleaned = Array.from(new Set(clipIds.map((x) => x.trim()).filter(Boolean)));
+    if (cleaned.length === 0) {
+      setClipDesensNotice("请至少选择 1 个切片");
+      return;
+    }
+    setErrorMsg(null);
+    setClipDesensNotice(null);
+    setClipDesensSubmitting(true);
+    try {
+      const res = await api.desensitizeClips(manifest.project_id, {
+        clip_ids: cleaned,
+        sensitivity: opts?.sensitivity || manifest.clean_cut?.sensitivity || "strict",
+        political_action: opts?.political_action || manifest.clean_cut?.political_action || "delete",
+      });
+      if (res.already_desensitized) {
+        if (res.manifest) setManifest(res.manifest);
+        setClipDesensNotice(res.message || "全片已完成脱敏，所有切片均已自动脱敏，无需重复扫描");
+        return;
+      }
+      if (opts?.closeDialog) {
+        clipDesensDialogRef.current?.close();
+      }
+      setJobCancelling(false);
+      setJobStages(["clean_cut_scan"]);
+      setJobRunning(true);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setClipDesensSubmitting(false);
+    }
+  }
+
   async function handlePatchCleanCut(patch: Record<string, unknown>) {
     if (!manifest) return;
     setErrorMsg(null);
     try {
       const res = await api.patchCleanCut(manifest.project_id, patch);
       setManifest(res.manifest);
+      if (res.substitute_block_reasons) setSubstituteBlockReasons(res.substitute_block_reasons);
+      if (res.effective_term_substitutions) setEffectiveTermSubs(res.effective_term_substitutions);
       if ("title" in patch || "cover_title" in patch) {
         setCoverNonce((n) => n + 1);
+        const cc = res.manifest.clean_cut;
+        if (cc) {
+          syncLocalPublishDraftTitles(
+            manifest.project_id,
+            "clean_cut",
+            "title" in patch ? cc.title : undefined,
+            "cover_title" in patch ? (cc.cover_title || cc.title) : (!cc.cover_title ? cc.title : undefined),
+            cc.title,
+            cc.cover_title || cc.title
+          );
+        }
       }
     } catch (err) {
       setErrorMsg((err as Error).message);
+    }
+  }
+
+  async function handlePatchClipPlan(patch: {
+    mode?: "ai_auto" | "by_speaker" | "by_topic";
+    target_speakers?: string[];
+    speaker_min_seconds?: number;
+    merge_same_speaker_gap_s?: number;
+    exclude_filler_turns?: boolean;
+    topic_query?: string;
+    topic_min_seconds?: number;
+    topic_include_context?: boolean;
+  }) {
+    if (!manifest) return;
+    setErrorMsg(null);
+    try {
+      const res = await api.patchClipPlan(manifest.project_id, patch);
+      setManifest(res.manifest);
+      if (res.manifest.clip_plan) {
+        setSpeakerInput((res.manifest.clip_plan.target_speakers || []).join(", "));
+        setSpeakerMinSec(res.manifest.clip_plan.speaker_min_seconds ?? 20);
+        setTopicQueryInput(res.manifest.clip_plan.topic_query || "");
+        setTopicMinSec(res.manifest.clip_plan.topic_min_seconds ?? 30);
+        setTopicIncludeContext(res.manifest.clip_plan.topic_include_context ?? true);
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  }
+
+  async function handleApplyTopicPlan() {
+    if (!manifest) return;
+    const q = topicQueryInput.trim();
+    if (!q) {
+      setErrorMsg("请先输入需要围绕切片的主题条件");
+      return;
+    }
+    setErrorMsg(null);
+    setTopicApplying(true);
+    try {
+      const res = await api.applyTopicPlan(manifest.project_id, {
+        topic_query: q,
+        topic_min_seconds: Math.max(10, Number(topicMinSec) || 30),
+        topic_include_context: topicIncludeContext,
+        text_model: textModelSpec,
+      });
+      setManifest(res.manifest);
+      clearProjectPublishFormDrafts(manifest.project_id);
+      if (res.started) {
+        setJobCancelling(false);
+        setJobStages(res.stages || ["analyze", "verify_and_plan"]);
+        setJobRunning(true);
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setTopicApplying(false);
+    }
+  }
+
+  async function handleDetectSpeakers(force = false) {
+    if (!manifest) return;
+    setErrorMsg(null);
+    try {
+      await api.detectSpeakers(manifest.project_id, { force, text_model: textModelSpec });
+      setJobCancelling(false);
+      setJobStages(["analyze"]);
+      setJobRunning(true);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  }
+
+  async function handleApplySpeakerPlan(overrideSpeakers?: string[], forceDetect = false) {
+    if (!manifest) return;
+    setErrorMsg(null);
+    setSpeakerApplying(true);
+    try {
+      const targets =
+        overrideSpeakers !== undefined
+          ? overrideSpeakers
+          : speakerInput
+              .split(/[,，、]/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+      const res = await api.applySpeakerPlan(manifest.project_id, {
+        target_speakers: targets,
+        speaker_min_seconds: Math.max(5, Number(speakerMinSec) || 20),
+        force_detect: forceDetect,
+        text_model: textModelSpec,
+      });
+      setManifest(res.manifest);
+      clearProjectPublishFormDrafts(manifest.project_id);
+      setSpeakerInput((res.manifest.clip_plan?.target_speakers || []).join(", "));
+      if (res.started) {
+        setJobCancelling(false);
+        setJobStages(["analyze", "verify_and_plan"]);
+        setJobRunning(true);
+      } else {
+        setSelectedId((prev) => reconcileSelectedId(prev, res.manifest));
+      }
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setSpeakerApplying(false);
     }
   }
 
@@ -2833,6 +3250,64 @@ export default function App() {
     }
   }
 
+  async function handleSuggestClipTitle(clipId: string) {
+    if (!manifest) return;
+    setErrorMsg(null);
+    setClipTitleSuggesting(true);
+    try {
+      const res = await api.suggestClipTitle(manifest.project_id, clipId);
+      setManifest(res.manifest);
+      const updatedClip = res.manifest.clips.find((c) => c.clip_id === clipId);
+      const nextT = res.title || updatedClip?.title || "";
+      if (activeClip?.clip_id === clipId) {
+        setTitleDraft(nextT);
+      }
+      if (updatedClip) {
+        syncLocalPublishDraftTitles(
+          manifest.project_id,
+          clipId,
+          updatedClip.title,
+          updatedClip.cover_title || updatedClip.title,
+          updatedClip.title,
+          updatedClip.cover_title || updatedClip.title
+        );
+      }
+      setCoverNonce((n) => n + 1);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setClipTitleSuggesting(false);
+    }
+  }
+
+  async function handleSuggestRemixTitle() {
+    if (!manifest) return;
+    setErrorMsg(null);
+    setRemixTitleSuggesting(true);
+    try {
+      const res = await api.suggestRemixTitle(manifest.project_id);
+      setManifest(res.manifest);
+      const r = res.manifest.remix;
+      const nextT = res.title || r.title || "高光混剪集锦";
+      if (selectedId === "REMIX") {
+        setTitleDraft(nextT);
+      }
+      syncLocalPublishDraftTitles(
+        manifest.project_id,
+        "remix",
+        r.title,
+        r.cover_title || r.title,
+        r.title,
+        r.cover_title || r.title
+      );
+      setCoverNonce((n) => n + 1);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setRemixTitleSuggesting(false);
+    }
+  }
+
   async function handleSuggestCompilationTitle() {
     if (!manifest) return;
     setErrorMsg(null);
@@ -2840,7 +3315,16 @@ export default function App() {
     try {
       const res = await api.suggestCompilationTitle(manifest.project_id);
       setManifest(res.manifest);
-      setTitleDraft(res.title || res.manifest.compilation?.title || "切片精选集");
+      const nextT = res.title || res.manifest.compilation?.title || "切片精选集";
+      setTitleDraft(nextT);
+      syncLocalPublishDraftTitles(
+        manifest.project_id,
+        "compilation",
+        nextT,
+        res.manifest.compilation?.cover_title || nextT,
+        nextT,
+        res.manifest.compilation?.cover_title || nextT
+      );
       setCoverNonce((n) => n + 1);
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -2856,7 +3340,16 @@ export default function App() {
     try {
       const res = await api.suggestCleanCutTitle(manifest.project_id);
       setManifest(res.manifest);
-      setTitleDraft(res.title || res.manifest.clean_cut?.title || "全片（净版）");
+      const nextT = res.title || res.manifest.clean_cut?.title || "全片（净版）";
+      setTitleDraft(nextT);
+      syncLocalPublishDraftTitles(
+        manifest.project_id,
+        "clean_cut",
+        nextT,
+        res.manifest.clean_cut?.cover_title || nextT,
+        nextT,
+        res.manifest.clean_cut?.cover_title || nextT
+      );
       setCoverNonce((n) => n + 1);
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -2880,6 +3373,14 @@ export default function App() {
         } else {
           setManifest(res.manifest);
         }
+        syncLocalPublishDraftTitles(
+          manifest.project_id,
+          "remix",
+          undefined,
+          nextText || manifest.remix.title,
+          undefined,
+          nextText || manifest.remix.title
+        );
       } else if (selectedId === "COMPILATION") {
         const prevCt = (manifest.compilation?.cover_title || "").trim();
         const res = await api.patchCompilation(manifest.project_id, { cover_title: nextText });
@@ -2889,6 +3390,14 @@ export default function App() {
         } else {
           setManifest(res.manifest);
         }
+        syncLocalPublishDraftTitles(
+          manifest.project_id,
+          "compilation",
+          undefined,
+          nextText || manifest.compilation?.title || "",
+          undefined,
+          nextText || manifest.compilation?.title || ""
+        );
       } else if (selectedId === "CLEAN_CUT") {
         const prevCt = (manifest.clean_cut?.cover_title || "").trim();
         const res = await api.patchCleanCut(manifest.project_id, { cover_title: nextText });
@@ -2898,6 +3407,14 @@ export default function App() {
         } else {
           setManifest(res.manifest);
         }
+        syncLocalPublishDraftTitles(
+          manifest.project_id,
+          "clean_cut",
+          undefined,
+          nextText || manifest.clean_cut?.title || "",
+          undefined,
+          nextText || manifest.clean_cut?.title || ""
+        );
       } else if (activeClip) {
         const prevCt = (activeClip.cover_title || "").trim();
         const res = await api.patchClip(manifest.project_id, activeClip.clip_id, { cover_title: nextText });
@@ -2907,6 +3424,14 @@ export default function App() {
         } else {
           setManifest(res.manifest);
         }
+        syncLocalPublishDraftTitles(
+          manifest.project_id,
+          activeClip.clip_id,
+          undefined,
+          nextText || activeClip.title,
+          undefined,
+          nextText || activeClip.title
+        );
       }
       setCoverNonce((n) => n + 1);
     } catch (err) {
@@ -3015,13 +3540,19 @@ export default function App() {
       setContentFilterCfg({
         default_sensitivity: saved.default_sensitivity,
         default_political_action: saved.default_political_action,
+        default_global_replace_enabled: saved.default_global_replace_enabled,
+        term_substitutions: saved.term_substitutions,
         political_profiles: saved.political_profiles,
       });
       policyDialogRef.current?.close();
       if (manifest) {
         api
           .patchCleanCut(manifest.project_id, {})
-          .then((r) => setManifest(r.manifest))
+          .then((r) => {
+            setManifest(r.manifest);
+            if (r.substitute_block_reasons) setSubstituteBlockReasons(r.substitute_block_reasons);
+            if (r.effective_term_substitutions) setEffectiveTermSubs(r.effective_term_substitutions);
+          })
           .catch(() => {});
       }
     } catch (err) {
@@ -3039,6 +3570,8 @@ export default function App() {
       const nextCfg: ContentFilterConfig = {
         default_sensitivity: res.default_sensitivity,
         default_political_action: res.default_political_action,
+        default_global_replace_enabled: res.default_global_replace_enabled,
+        term_substitutions: res.term_substitutions,
         political_profiles: res.political_profiles,
       };
       setContentFilterCfg(nextCfg);
@@ -3046,7 +3579,11 @@ export default function App() {
       if (manifest) {
         api
           .patchCleanCut(manifest.project_id, {})
-          .then((r) => setManifest(r.manifest))
+          .then((r) => {
+            setManifest(r.manifest);
+            if (r.substitute_block_reasons) setSubstituteBlockReasons(r.substitute_block_reasons);
+            if (r.effective_term_substitutions) setEffectiveTermSubs(r.effective_term_substitutions);
+          })
           .catch(() => {});
       }
     } catch (err) {
@@ -3076,6 +3613,8 @@ export default function App() {
     try {
       const res = await api.patchCleanCut(manifest.project_id, { political_action: nextAction });
       setManifest(res.manifest);
+      if (res.substitute_block_reasons) setSubstituteBlockReasons(res.substitute_block_reasons);
+      if (res.effective_term_substitutions) setEffectiveTermSubs(res.effective_term_substitutions);
       const missingCount = (res.manifest.cut_segments || []).filter(
         (s) =>
           s.kind === "political_sensitive" &&
@@ -3098,8 +3637,29 @@ export default function App() {
       setContentFilterCfg({
         default_sensitivity: saved.default_sensitivity,
         default_political_action: saved.default_political_action,
+        default_global_replace_enabled: saved.default_global_replace_enabled,
+        term_substitutions: saved.term_substitutions,
         political_profiles: saved.political_profiles,
       });
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  }
+
+  async function handleSaveDefaultTermSubs(nextRules: TermSubstitutionRule[]) {
+    setErrorMsg(null);
+    try {
+      const saved = await api.saveContentFilterConfig({ term_substitutions: nextRules });
+      setContentFilterCfg({
+        default_sensitivity: saved.default_sensitivity,
+        default_political_action: saved.default_political_action,
+        default_global_replace_enabled: saved.default_global_replace_enabled,
+        term_substitutions: saved.term_substitutions,
+        political_profiles: saved.political_profiles,
+      });
+      if (manifest && manifest.clean_cut?.term_substitutions == null) {
+        setEffectiveTermSubs(saved.term_substitutions ?? null);
+      }
     } catch (err) {
       setErrorMsg((err as Error).message);
     }
@@ -3112,6 +3672,8 @@ export default function App() {
       setContentFilterCfg({
         default_sensitivity: saved.default_sensitivity,
         default_political_action: saved.default_political_action,
+        default_global_replace_enabled: saved.default_global_replace_enabled,
+        term_substitutions: saved.term_substitutions,
         political_profiles: saved.political_profiles,
       });
     } catch (err) {
@@ -3194,7 +3756,7 @@ export default function App() {
     return selId;
   }
 
-  function readAllLocalPubDrafts(): Record<string, PublishDraft> {
+  function readAllLocalPubDrafts(): Record<string, LocalPublishDraft> {
     if (Object.keys(pubFormDraftsRef.current).length > 0) {
       return pubFormDraftsRef.current;
     }
@@ -3203,7 +3765,7 @@ export default function App() {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
-          pubFormDraftsRef.current = parsed as Record<string, PublishDraft>;
+          pubFormDraftsRef.current = parsed as Record<string, LocalPublishDraft>;
         }
       }
     } catch {
@@ -3212,7 +3774,7 @@ export default function App() {
     return pubFormDraftsRef.current;
   }
 
-  function writeAllLocalPubDrafts(nextMap: Record<string, PublishDraft>) {
+  function writeAllLocalPubDrafts(nextMap: Record<string, LocalPublishDraft>) {
     const entries = Object.entries(nextMap);
     const trimmed =
       entries.length > 40
@@ -3230,7 +3792,23 @@ export default function App() {
     }
   }
 
-  function savePublishFormDraft(projectId: string, targetKey: string, draft: PublishDraft) {
+  function computePublishTargetSignature(m: ProjectManifest, selId: string): string {
+    if (selId === "REMIX") {
+      return `remix:${m.remix.items.map((x) => `${x.start_utt}-${x.end_utt}`).join(",")}`;
+    }
+    if (selId === "COMPILATION") {
+      const ids = m.compilation?.clip_ids || m.clips.filter((c) => c.enabled).map((c) => c.clip_id);
+      return `comp:${ids.join(",")}`;
+    }
+    if (selId === "CLEAN_CUT") {
+      return `clean:${Math.round(m.source.duration_s || 0)}`;
+    }
+    const c = m.clips.find((x) => x.clip_id === selId);
+    if (!c) return `clip:${selId}:none`;
+    return `clip:${Math.round(c.start_s)}:${Math.round(c.end_s)}:${c.start_utt}:${c.end_utt}`;
+  }
+
+  function savePublishFormDraft(projectId: string, targetKey: string, draft: LocalPublishDraft) {
     const key = `${projectId}:${targetKey}`;
     const all = readAllLocalPubDrafts();
     writeAllLocalPubDrafts({
@@ -3239,7 +3817,7 @@ export default function App() {
     });
   }
 
-  function loadPublishFormDraft(projectId: string, targetKey: string): PublishDraft | null {
+  function loadPublishFormDraft(projectId: string, targetKey: string): LocalPublishDraft | null {
     const all = readAllLocalPubDrafts();
     return all[`${projectId}:${targetKey}`] || null;
   }
@@ -3252,6 +3830,50 @@ export default function App() {
       delete next[key];
       writeAllLocalPubDrafts(next);
     }
+  }
+
+  function clearProjectPublishFormDrafts(projectId: string) {
+    const all = readAllLocalPubDrafts();
+    const prefix = `${projectId}:`;
+    let changed = false;
+    const next: Record<string, LocalPublishDraft> = {};
+    for (const [k, v] of Object.entries(all)) {
+      if (k.startsWith(prefix)) {
+        changed = true;
+      } else {
+        next[k] = v;
+      }
+    }
+    if (changed) {
+      writeAllLocalPubDrafts(next);
+    }
+  }
+
+  function syncLocalPublishDraftTitles(
+    projectId: string,
+    targetKey: string,
+    nextTitle?: string,
+    nextCoverTitle?: string,
+    nextBaseTitle?: string,
+    nextBaseCoverTitle?: string
+  ) {
+    const existing = loadPublishFormDraft(projectId, targetKey);
+    if (!existing) return;
+    const updated: LocalPublishDraft = { ...existing };
+    if (nextTitle !== undefined) {
+      updated.title = nextTitle;
+      updated.wechat_title = "";
+    }
+    if (nextCoverTitle !== undefined) {
+      updated.cover_title = nextCoverTitle;
+    }
+    if (nextBaseTitle !== undefined) {
+      updated.base_title = nextBaseTitle;
+    }
+    if (nextBaseCoverTitle !== undefined) {
+      updated.base_cover_title = nextBaseCoverTitle;
+    }
+    savePublishFormDraft(projectId, targetKey, updated);
   }
 
   function getManifestPublishDraft(m: ProjectManifest, targetKey: string): PublishDraft | null {
@@ -3330,9 +3952,11 @@ export default function App() {
     collection?: string;
     is_public?: boolean;
   }) {
-    if (!manifest) return;
+    if (!manifest || !selectedId) return;
     const tKey = getPublishTargetKey(selectedId);
     if (!tKey) return;
+    const defaults = computeDefaultPublishForm(manifest, selectedId);
+    const sourceSig = computePublishTargetSignature(manifest, selectedId);
     const rawTags = patch.tags !== undefined ? patch.tags : pubTags;
     const tagsArr = rawTags
       .split(/[,，、]/)
@@ -3346,6 +3970,9 @@ export default function App() {
       tags: tagsArr,
       collection: patch.collection !== undefined ? patch.collection : pubCollection,
       is_public: patch.is_public !== undefined ? patch.is_public : pubPublic,
+      source_sig: sourceSig,
+      base_title: defaults.title,
+      base_cover_title: defaults.cover_title,
     });
   }
 
@@ -3627,12 +4254,31 @@ export default function App() {
     }
 
     const defaults = computeDefaultPublishForm(manifest, selectedId);
-    const localDraft = loadPublishFormDraft(manifest.project_id, targetKey);
+    const currentSig = computePublishTargetSignature(manifest, selectedId);
+    const rawLocal = loadPublishFormDraft(manifest.project_id, targetKey);
+    let validLocal: LocalPublishDraft | null = null;
+    if (rawLocal) {
+      if (!rawLocal.source_sig || rawLocal.source_sig !== currentSig) {
+        clearPublishFormDraft(manifest.project_id, targetKey);
+      } else {
+        validLocal = rawLocal;
+      }
+    }
     const manifestDraft = getManifestPublishDraft(manifest, targetKey);
-    const saved = localDraft || manifestDraft;
+    const saved = validLocal || manifestDraft;
 
-    const initTitle = (saved?.title || defaults.title).trim();
-    const savedWx = (saved?.wechat_title || "").trim();
+    const titleChangedInMain = Boolean(
+      validLocal && validLocal.base_title !== undefined && validLocal.base_title !== defaults.title
+    );
+    const coverChangedInMain = Boolean(
+      (validLocal &&
+        validLocal.base_cover_title !== undefined &&
+        validLocal.base_cover_title !== defaults.cover_title) ||
+        (coverTitleDraft.trim() && coverTitleDraft.trim() !== (saved?.cover_title || "").trim())
+    );
+
+    const initTitle = (titleChangedInMain ? defaults.title : saved?.title || defaults.title).trim();
+    const savedWx = titleChangedInMain ? "" : (saved?.wechat_title || "").trim();
     setPubTitle(initTitle);
     if (savedWx) {
       pubWechatDirtyRef.current = true;
@@ -3644,7 +4290,12 @@ export default function App() {
         void triggerSmartShortenWechatTitle(initTitle, targetKey, { onlyIfNotDirty: true });
       }
     }
-    setPubCoverTitle(saved?.cover_title || defaults.cover_title);
+    const initCoverTitle = (
+      coverChangedInMain || titleChangedInMain
+        ? defaults.cover_title
+        : saved?.cover_title || defaults.cover_title
+    ).trim();
+    setPubCoverTitle(initCoverTitle);
     setPubDesc(saved && typeof saved.desc === "string" && saved.desc.trim() ? saved.desc : defaults.desc);
     setPubTags(
       saved && Array.isArray(saved.tags)
@@ -3656,6 +4307,7 @@ export default function App() {
     );
     setPubCollectionNewMode(false);
     setPubPublic(saved ? Boolean(saved.is_public) : defaults.is_public);
+    setPubForceReupload(true);
     void loadWechatCollections(false, true);
     publishDialogRef.current?.showModal();
   }
@@ -3703,11 +4355,9 @@ export default function App() {
     if (!pubLoginWatchPlat) setPubLoginNotice(null);
     handleRefreshPublishStatus();
     const initPick: Record<string, boolean> = {};
-    manifest.clips
-      .filter((c) => c.enabled)
-      .forEach((c) => {
-        initPick[c.clip_id] = Boolean(c.output_file);
-      });
+    selectedBatchPublishTargets.forEach((t) => {
+      initPick[t.id] = t.ready;
+    });
     setBatchClipPick(initPick);
     setBatchCollection((prev) => prev || defaultCollectionName(manifest));
     setBatchCollectionNewMode(false);
@@ -3722,36 +4372,6 @@ export default function App() {
     [pubPlatforms, pubTitle, pubWechatTitle]
   );
 
-  const batchTitleErrors = useMemo(() => {
-    if (!manifest) return [] as string[];
-    const errs: string[] = [];
-    const chosenClips = manifest.clips.filter((c) => c.enabled && Boolean(c.output_file) && batchClipPick[c.clip_id]);
-    for (const c of chosenClips) {
-      const longT = (c.publish_draft?.title || c.title || c.cover_title || "").trim();
-      const savedWx = (c.publish_draft?.wechat_title || "").trim();
-      const wxT = savedWx || smartShortenWechatTitleLocal(longT);
-      if (batchPlatforms.bilibili) {
-        if (!longT) errs.push(`#${String(c.index).padStart(2, "0")} B站标题不能为空`);
-        else if (longT.length > BILI_TITLE_MAX) {
-          errs.push(`#${String(c.index).padStart(2, "0")} B站标题 ${longT.length} 字（限${BILI_TITLE_MAX}字）`);
-        }
-      }
-      if (batchPlatforms.wechat) {
-        if (!wxT) errs.push(`#${String(c.index).padStart(2, "0")} 视频号标题不能为空`);
-        else if (wxT.length > WECHAT_TITLE_MAX) {
-          errs.push(`#${String(c.index).padStart(2, "0")} 视频号标题 ${wxT.length} 字（限${WECHAT_TITLE_MAX}字）`);
-        }
-      }
-      if (batchPlatforms.xiaohongshu) {
-        if (!longT) errs.push(`#${String(c.index).padStart(2, "0")} 小红书标题不能为空`);
-        else if (longT.length > XHS_TITLE_MAX) {
-          errs.push(`#${String(c.index).padStart(2, "0")} 小红书标题 ${longT.length} 字（限${XHS_TITLE_MAX}字）`);
-        }
-      }
-    }
-    return errs;
-  }, [manifest, batchClipPick, batchPlatforms]);
-
   async function handleConfirmBatchPublish() {
     if (!manifest) return;
     const chosenPlatforms = Object.entries(batchPlatforms)
@@ -3761,11 +4381,11 @@ export default function App() {
       setErrorMsg("请至少选择一个发布平台");
       return;
     }
-    const chosenTargets = manifest.clips
-      .filter((c) => c.enabled && Boolean(c.output_file) && batchClipPick[c.clip_id])
-      .map((c) => c.clip_id);
+    const chosenTargets = selectedBatchPublishTargets
+      .filter((t) => t.ready && batchClipPick[t.id])
+      .map((t) => t.id);
     if (chosenTargets.length === 0) {
-      setErrorMsg("请至少选择 1 个已渲染的独立切片");
+      setErrorMsg("请至少选择 1 个已渲染的发布目标");
       return;
     }
     if (batchTitleErrors.length > 0) {
@@ -3782,6 +4402,7 @@ export default function App() {
         is_public: batchPublic,
         collection: colName,
         skip_already_published: batchSkipPublished,
+        force_reupload: !batchSkipPublished,
       });
       batchPublishDialogRef.current?.close();
       setPublishJobs((prev) => [
@@ -3916,6 +4537,12 @@ export default function App() {
         collection: pubCollection.trim(),
         is_public: pubPublic,
       });
+      const selectedUploadedCount = chosen.filter((plat) => {
+        const rec = activePublishRecords.find((r) => r.platform === plat);
+        if (!rec) return false;
+        if (rec.status === "published" || rec.status === "draft") return true;
+        return plat === "bilibili" && /BV[0-9A-Za-z]{10}/.test(`${rec.url_or_id || ""} ${rec.message || ""}`);
+      }).length;
       const res = await api.publishTarget(manifest.project_id, {
         target: targetKey,
         platforms: chosen,
@@ -3927,6 +4554,7 @@ export default function App() {
         is_public: pubPublic,
         collection: pubCollection.trim(),
         ui_schema: 2,
+        force_reupload: pubForceReupload && selectedUploadedCount > 0,
       });
       publishDialogRef.current?.close();
       setPublishJobs((prev) => [
@@ -4084,9 +4712,36 @@ export default function App() {
     return n;
   }, [manifest]);
 
+  const activeTermSubs: TermSubstitutionRule[] = useMemo(() => {
+    if (manifest?.clean_cut?.term_substitutions != null) {
+      return manifest.clean_cut.term_substitutions;
+    }
+    if (effectiveTermSubs != null) {
+      return effectiveTermSubs;
+    }
+    if (contentFilterCfg?.term_substitutions != null) {
+      return contentFilterCfg.term_substitutions;
+    }
+    return DEFAULT_TERM_SUBSTITUTIONS_FALLBACK;
+  }, [manifest?.clean_cut?.term_substitutions, effectiveTermSubs, contentFilterCfg?.term_substitutions]);
+
+  const globalSubHitCount = useMemo(() => {
+    const utts = manifest?.utterances || [];
+    const active = activeTermSubs.filter((r) => r.enabled && ((r.source_zh && r.target_zh) || (r.source_en && r.target_en)));
+    if (utts.length === 0 || active.length === 0) return 0;
+    let cnt = 0;
+    for (const u of utts) {
+      if (textMatchesSubRules(u.zh || "", active) || textMatchesSubRules(u.en || "", active)) {
+        cnt += 1;
+      }
+    }
+    return cnt;
+  }, [manifest?.utterances, activeTermSubs]);
+
   const cleanCutStats = useMemo(() => {
     const segs = manifest?.cut_segments || [];
     const cc = manifest?.clean_cut;
+    const utts = manifest?.utterances || [];
     const sens = (cc?.sensitivity || contentFilterCfg?.default_sensitivity || "balanced") as
       | "strict"
       | "balanced"
@@ -4108,20 +4763,39 @@ export default function App() {
     const polTotal = matchedPolSegs.length;
     const hasAds = adTotal > 0;
     const hasPol = polTotal > 0;
-    const isScanned = Boolean(cc?.scanned_at || manifest?.stages?.scan_cuts?.status === "completed");
+    const legacyBoth = Boolean(cc?.scanned_at && !cc?.ads_scanned_at && !cc?.political_scanned_at);
+    const adsScanned = Boolean(cc?.ads_scanned_at || legacyBoth);
+    const polScanned = Boolean(cc?.political_scanned_at || legacyBoth);
+    const desensitizeScope = (cc?.desensitize_scope || "full_video") as DesensitizeScope;
+    const desensitizedClipCount = (manifest?.clips || []).filter((c) => Boolean(c.desensitize_enabled)).length;
+    const fullVideoDesensitized = Boolean(
+      polScanned &&
+        desensitizeScope === "full_video" &&
+        ((manifest?.tasks?.desensitize ?? true) || Boolean(cc?.cut_political_sensitive))
+    );
+    const isScanned = adsScanned || polScanned || manifest?.stages?.scan_cuts?.status === "completed";
     const active = segs.filter(
       (s) =>
         s.enabled &&
         matchesSeg(s) &&
         ((s.kind === "ad" && Boolean(cc?.cut_ads)) ||
-          (s.kind === "political_sensitive" && Boolean(cc?.cut_political_sensitive)))
+          (s.kind === "political_sensitive" && Boolean(cc?.cut_political_sensitive) && desensitizeScope === "full_video"))
     );
     const adCount = active.filter((s) => s.kind === "ad").length;
     const polActive = active.filter((s) => s.kind === "political_sensitive");
     const polCount = polActive.length;
-    const delActive = active.filter((s) => resolveSegActionFrontend(s, cc, canMask) === "delete");
-    const normalMaskActive = active.filter((s) => resolveSegActionFrontend(s, cc, canMask) === "mask");
-    const preciseMaskActive = active.filter((s) => resolveSegActionFrontend(s, cc, canMask) === "precise_mask");
+    const delActive = active.filter(
+      (s) => resolveSegActionFrontend(s, cc, canMask, substituteBlockReasons, activeTermSubs, utts) === "delete"
+    );
+    const normalMaskActive = active.filter(
+      (s) => resolveSegActionFrontend(s, cc, canMask, substituteBlockReasons, activeTermSubs, utts) === "mask"
+    );
+    const preciseMaskActive = active.filter(
+      (s) => resolveSegActionFrontend(s, cc, canMask, substituteBlockReasons, activeTermSubs, utts) === "precise_mask"
+    );
+    const subActive = active.filter(
+      (s) => resolveSegActionFrontend(s, cc, canMask, substituteBlockReasons, activeTermSubs, utts) === "substitute"
+    );
     const maskActive = [...normalMaskActive, ...preciseMaskActive];
     const missingPreciseCount = allPolSegs.filter(
       (s) =>
@@ -4130,7 +4804,7 @@ export default function App() {
         !(s.precise_terms_zh && s.precise_terms_zh.length > 0) &&
         !(s.precise_terms_en && s.precise_terms_en.length > 0)
     ).length;
-    const delPolCount = Math.max(0, polCount - maskActive.length);
+    const delPolCount = Math.max(0, polCount - maskActive.length - subActive.length);
     const spans = delActive
       .map((s) => [Math.max(0, s.start_s), Math.max(0, s.end_s)] as [number, number])
       .filter(([s, e]) => e > s);
@@ -4157,30 +4831,39 @@ export default function App() {
         }, 0))
       : Math.max(0, totalS - cutS);
     const politicalAction = (cc?.political_action || contentFilterCfg?.default_political_action || "auto") as PoliticalAction;
+    const globalReplaceActive = Boolean(cc?.global_replace_enabled) && canMask && globalSubHitCount > 0;
+    const globalTag = globalReplaceActive ? " · 统一替换" : "";
     const hasGlobalCrop = Boolean(manifest?.crop?.enabled);
     const hasGlobalBlur = Boolean(manifest?.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled));
     const hasProjectSplice = Boolean(projSpliceSegs && projSpliceSegs.length > 0);
     const spliceTag = hasProjectSplice ? ` · 剪接${projSpliceSegs!.length}段` : "";
+    const subTag = subActive.length > 0 ? ` · 替代${subActive.length}` : "";
     const summaryLabel =
       active.length > 0
-        ? `广告${adCount}/${adTotal} · 删敏${delPolCount} · ${preciseMaskActive.length > 0 && normalMaskActive.length === 0 ? "精准" : "遮蔽"}${maskActive.length}${spliceTag}`
-        : !isScanned && segs.length === 0
-          ? hasProjectSplice
-            ? `直接剪接${projSpliceSegs!.length}段`
-            : hasGlobalCrop
-              ? "仅画面裁剪"
-              : hasGlobalBlur
-                ? "仅画面遮蔽"
-                : "待分析"
-          : polAllTotal > 0
-            ? `广告${adCount}/${adTotal} · 当前标准放行${polAllTotal}段${spliceTag}`
-            : hasProjectSplice
+        ? `广告${adCount}/${adTotal} · 删敏${delPolCount} · ${preciseMaskActive.length > 0 && normalMaskActive.length === 0 ? "精准" : "遮蔽"}${maskActive.length}${subTag}${globalTag}${spliceTag}`
+        : globalReplaceActive
+          ? `全局统一替换（命中${globalSubHitCount}句）${spliceTag}`
+          : !isScanned && segs.length === 0
+            ? hasProjectSplice
               ? `直接剪接${projSpliceSegs!.length}段`
               : hasGlobalCrop
-                ? "画面裁剪"
+                ? "仅画面裁剪"
                 : hasGlobalBlur
-                  ? "画面遮蔽"
-                  : "无广告/敏感";
+                  ? "仅画面遮蔽"
+                  : "待分析"
+            : polAllTotal > 0
+              ? `广告${adCount}/${adTotal} · 当前标准放行${polAllTotal}段${spliceTag}`
+              : hasProjectSplice
+                ? `直接剪接${projSpliceSegs!.length}段`
+                : hasGlobalCrop
+                  ? "画面裁剪"
+                  : hasGlobalBlur
+                    ? "画面遮蔽"
+                    : adsScanned && !polScanned
+                      ? "无广告"
+                      : polScanned && !adsScanned
+                        ? "无敏感内容"
+                        : "无广告/敏感";
     return {
       total: segs.length,
       adTotal,
@@ -4188,15 +4871,19 @@ export default function App() {
       polAllTotal,
       hasAds,
       hasPol,
+      adsScanned,
+      polScanned,
       isScanned,
       activeCount: active.length,
       adCount,
       polCount,
       delPolCount,
       maskCount: maskActive.length,
+      subCount: subActive.length,
       normalMaskCount: normalMaskActive.length,
       preciseCount: preciseMaskActive.length,
       missingPreciseCount,
+      globalReplaceActive,
       hasProjectSplice,
       spliceCount: projSpliceSegs?.length || 0,
       cutS: Math.max(0, totalS - keptS),
@@ -4206,8 +4893,11 @@ export default function App() {
       matchesSeg,
       sensitivity: sens,
       politicalAction,
+      desensitizeScope,
+      desensitizedClipCount,
+      fullVideoDesensitized,
     };
-  }, [manifest, contentFilterCfg, canMask]);
+  }, [manifest, contentFilterCfg, canMask, substituteBlockReasons, activeTermSubs, globalSubHitCount]);
 
   const remixCompliance = useMemo(() => {
     const empty = summarizeIntervalsCompliance([], [], manifest?.clean_cut, cleanCutStats.matchesSeg, canMask);
@@ -4215,14 +4905,22 @@ export default function App() {
     const intervals = manifest.remix.items
       .filter((it) => it.enabled)
       .map((it) => [it.start_s, it.end_s] as [number, number]);
+    const rmxPolActive =
+      cleanCutStats.desensitizeScope === "full_video"
+        ? Boolean(manifest.clean_cut?.apply_to_clips && manifest.clean_cut?.cut_political_sensitive)
+        : (manifest.clips || []).some((c) => Boolean(c.desensitize_enabled));
     return summarizeIntervalsCompliance(
       intervals,
       manifest.cut_segments || [],
       manifest.clean_cut,
       cleanCutStats.matchesSeg,
-      canMask
+      canMask,
+      substituteBlockReasons,
+      activeTermSubs,
+      manifest.utterances,
+      rmxPolActive
     );
-  }, [manifest, cleanCutStats.matchesSeg, canMask]);
+  }, [manifest, cleanCutStats.matchesSeg, cleanCutStats.desensitizeScope, canMask, substituteBlockReasons, activeTermSubs]);
 
   const compilationClips: ClipItem[] = useMemo(() => {
     if (!manifest) return [];
@@ -4238,26 +4936,42 @@ export default function App() {
     const empty = summarizeIntervalsCompliance([], [], manifest?.clean_cut, cleanCutStats.matchesSeg, canMask);
     if (!manifest) return empty;
     const intervals = compilationClips.map((c) => [c.start_s, c.end_s] as [number, number]);
+    const compPolActive =
+      cleanCutStats.desensitizeScope === "full_video"
+        ? Boolean(manifest.clean_cut?.apply_to_clips && manifest.clean_cut?.cut_political_sensitive)
+        : compilationClips.some((c) => Boolean(c.desensitize_enabled));
     return summarizeIntervalsCompliance(
       intervals,
       manifest.cut_segments || [],
       manifest.clean_cut,
       cleanCutStats.matchesSeg,
-      canMask
+      canMask,
+      substituteBlockReasons,
+      activeTermSubs,
+      manifest.utterances,
+      compPolActive
     );
-  }, [manifest, compilationClips, cleanCutStats.matchesSeg, canMask]);
+  }, [manifest, compilationClips, cleanCutStats.matchesSeg, cleanCutStats.desensitizeScope, canMask, substituteBlockReasons, activeTermSubs]);
 
   const activeClipCompliance = useMemo(() => {
     const empty = summarizeIntervalsCompliance([], [], manifest?.clean_cut, cleanCutStats.matchesSeg, canMask);
     if (!manifest || !activeClip) return empty;
+    const clipPolActive =
+      cleanCutStats.desensitizeScope === "full_video"
+        ? Boolean(manifest.clean_cut?.apply_to_clips && manifest.clean_cut?.cut_political_sensitive)
+        : Boolean(activeClip.desensitize_enabled);
     return summarizeIntervalsCompliance(
       [[activeClip.start_s, activeClip.end_s]],
       manifest.cut_segments || [],
       manifest.clean_cut,
       cleanCutStats.matchesSeg,
-      canMask
+      canMask,
+      substituteBlockReasons,
+      activeTermSubs,
+      manifest.utterances,
+      clipPolActive
     );
-  }, [manifest, activeClip, cleanCutStats.matchesSeg, canMask]);
+  }, [manifest, activeClip, cleanCutStats.matchesSeg, cleanCutStats.desensitizeScope, canMask, substituteBlockReasons, activeTermSubs]);
 
   const enabledClipCount = useMemo(() => {
     return manifest ? manifest.clips.filter((c) => c.enabled).length : 0;
@@ -4309,6 +5023,175 @@ export default function App() {
     manifest?.clean_cut?.enabled && (cleanCutStats.activeCount > 0 || hasGlobalCrop || hasGlobalBlur || hasProjectSplice)
   );
 
+  const tasks = useMemo(() => getTasks(manifest), [manifest]);
+  const tasksEmpty = !tasks.desensitize && !tasks.remove_ads && !tasks.clip;
+  const taskLabel = useMemo(() => formatTaskLabel(tasks), [tasks]);
+  const clipPlanDone = Boolean(
+    manifest?.stages?.analyze?.status === "completed" &&
+      manifest?.stages?.verify_and_plan?.status === "completed"
+  );
+  const pendingTaskPlan = useMemo(() => {
+    if (!manifest) {
+      return { needAdsScan: false, needPolScan: false, needClipPlan: false, hasPendingPlan: false, pendingParts: [] as string[] };
+    }
+    const needPolScan = Boolean(
+      tasks.desensitize &&
+        cleanCutStats.desensitizeScope === "full_video" &&
+        hasSubtitles &&
+        !cleanCutStats.polScanned
+    );
+    const needAdsScan = Boolean(tasks.remove_ads && hasSubtitles && !cleanCutStats.adsScanned);
+    const needClipPlan = Boolean(tasks.clip && hasSubtitles && !clipPlanDone);
+    const pendingParts: string[] = [];
+    if (needPolScan) pendingParts.push("脱敏");
+    if (needAdsScan) pendingParts.push("去广告");
+    if (needClipPlan) pendingParts.push("切片");
+    return {
+      needAdsScan,
+      needPolScan,
+      needClipPlan,
+      hasPendingPlan: needPolScan || needAdsScan || needClipPlan,
+      pendingParts,
+    };
+  }, [manifest, tasks, hasSubtitles, cleanCutStats.adsScanned, cleanCutStats.polScanned, cleanCutStats.desensitizeScope, clipPlanDone]);
+
+  const cleanCutBadgeLabel = useMemo(() => {
+    if (cleanCutStats.activeCount === 0 && hasProjectSplice) return "直接剪接";
+    if (cleanCutStats.activeCount === 0 && hasGlobalCrop) return "画面裁剪";
+    if (cleanCutStats.adCount > 0 && cleanCutStats.polCount === 0) return "全片去广告";
+    if (cleanCutStats.polCount > 0 && cleanCutStats.adCount === 0) return "全片脱敏";
+    if (!tasks.remove_ads && tasks.desensitize) return "全片脱敏";
+    if (tasks.remove_ads && !tasks.desensitize) return "全片去广告";
+    return "全片净版";
+  }, [cleanCutStats.activeCount, cleanCutStats.adCount, cleanCutStats.polCount, hasProjectSplice, hasGlobalCrop, tasks.remove_ads, tasks.desensitize]);
+
+  const selectedBatchPublishTargets = useMemo(() => {
+    if (!manifest) {
+      return [] as Array<{
+        id: string;
+        badge: string;
+        longTitle: string;
+        wechatTitle: string;
+        ready: boolean;
+        publishRecords: PublishRecord[];
+      }>;
+    }
+    const items: Array<{
+      id: string;
+      badge: string;
+      longTitle: string;
+      wechatTitle: string;
+      ready: boolean;
+      publishRecords: PublishRecord[];
+    }> = [];
+    if (hasActiveRemixTarget || (manifest.remix.enabled && Boolean(manifest.remix.output_file))) {
+      const rmx = manifest.remix;
+      const longT = (
+        rmx.publish_draft?.title ||
+        rmx.title ||
+        manifest.metadata.original_theme_zh ||
+        rmx.cover_title ||
+        "高光混剪"
+      ).trim();
+      const wxT = (rmx.publish_draft?.wechat_title || "").trim() || smartShortenWechatTitleLocal(longT);
+      items.push({
+        id: "remix",
+        badge: "AI混剪",
+        longTitle: longT,
+        wechatTitle: wxT,
+        ready: Boolean(rmx.output_file),
+        publishRecords: rmx.publish_records || [],
+      });
+    }
+    if (hasActiveCompilationTarget || (manifest.compilation?.enabled && Boolean(manifest.compilation?.output_file))) {
+      const cmp = manifest.compilation;
+      const longT = (
+        cmp?.publish_draft?.title ||
+        cmp?.title ||
+        manifest.metadata.original_theme_zh ||
+        cmp?.cover_title ||
+        "切片精选集"
+      ).trim();
+      const wxT = (cmp?.publish_draft?.wechat_title || "").trim() || smartShortenWechatTitleLocal(longT);
+      items.push({
+        id: "compilation",
+        badge: "精选集",
+        longTitle: longT,
+        wechatTitle: wxT,
+        ready: Boolean(cmp?.output_file),
+        publishRecords: cmp?.publish_records || [],
+      });
+    }
+    if (hasActiveCleanCutTarget || (manifest.clean_cut?.enabled && Boolean(manifest.clean_cut?.output_file))) {
+      const cc = manifest.clean_cut;
+      const fallbackT = `${manifest.metadata.original_theme_zh || manifest.metadata.original_title || "全片"}（净版）`;
+      const longT = (cc?.publish_draft?.title || cc?.title || cc?.cover_title || fallbackT).trim();
+      const wxT = (cc?.publish_draft?.wechat_title || "").trim() || smartShortenWechatTitleLocal(longT);
+      items.push({
+        id: "clean_cut",
+        badge: cleanCutBadgeLabel,
+        longTitle: longT,
+        wechatTitle: wxT,
+        ready: Boolean(cc?.output_file),
+        publishRecords: cc?.publish_records || [],
+      });
+    }
+    for (const c of selectedStandaloneClips) {
+      const longT = (c.publish_draft?.title || c.title || c.cover_title || "").trim();
+      const wxT = (c.publish_draft?.wechat_title || "").trim() || smartShortenWechatTitleLocal(longT);
+      items.push({
+        id: c.clip_id,
+        badge: `#${String(c.index).padStart(2, "0")}`,
+        longTitle: longT,
+        wechatTitle: wxT,
+        ready: Boolean(c.output_file),
+        publishRecords: c.publish_records || [],
+      });
+    }
+    return items;
+  }, [
+    manifest,
+    hasActiveRemixTarget,
+    hasActiveCompilationTarget,
+    hasActiveCleanCutTarget,
+    cleanCutBadgeLabel,
+    selectedStandaloneClips,
+  ]);
+
+  const readyBatchPublishTargets = useMemo(
+    () => selectedBatchPublishTargets.filter((t) => t.ready),
+    [selectedBatchPublishTargets]
+  );
+
+  const batchTitleErrors = useMemo(() => {
+    if (!manifest) return [] as string[];
+    const errs: string[] = [];
+    const chosenTargets = selectedBatchPublishTargets.filter((t) => t.ready && batchClipPick[t.id]);
+    for (const t of chosenTargets) {
+      const longT = t.longTitle;
+      const wxT = t.wechatTitle;
+      if (batchPlatforms.bilibili) {
+        if (!longT) errs.push(`${t.badge} B站标题不能为空`);
+        else if (longT.length > BILI_TITLE_MAX) {
+          errs.push(`${t.badge} B站标题 ${longT.length} 字（限${BILI_TITLE_MAX}字）`);
+        }
+      }
+      if (batchPlatforms.wechat) {
+        if (!wxT) errs.push(`${t.badge} 视频号标题不能为空`);
+        else if (wxT.length > WECHAT_TITLE_MAX) {
+          errs.push(`${t.badge} 视频号标题 ${wxT.length} 字（限${WECHAT_TITLE_MAX}字）`);
+        }
+      }
+      if (batchPlatforms.xiaohongshu) {
+        if (!longT) errs.push(`${t.badge} 小红书标题不能为空`);
+        else if (longT.length > XHS_TITLE_MAX) {
+          errs.push(`${t.badge} 小红书标题 ${longT.length} 字（限${XHS_TITLE_MAX}字）`);
+        }
+      }
+    }
+    return errs;
+  }, [manifest, selectedBatchPublishTargets, batchClipPick, batchPlatforms]);
+
   const renderTargetSummary = useMemo(() => {
     if (!manifest) return "0 项";
     const parts: string[] = [];
@@ -4321,11 +5204,15 @@ export default function App() {
           ? "原片剪接"
           : cleanCutStats.activeCount === 0 && hasGlobalCrop
             ? "画面裁剪"
-            : "全片净版"
+            : cleanCutStats.adCount > 0 && cleanCutStats.polCount === 0
+              ? "全片去广告"
+              : cleanCutStats.polCount > 0 && cleanCutStats.adCount === 0
+                ? "全片脱敏"
+                : "全片净版"
       );
     }
     return parts.join(" + ") || "0 项";
-  }, [manifest, enabledClipCount, hasActiveRemixTarget, hasActiveCompilationTarget, hasActiveCleanCutTarget, cleanCutStats.activeCount, hasGlobalCrop, hasProjectSplice]);
+  }, [manifest, enabledClipCount, hasActiveRemixTarget, hasActiveCompilationTarget, hasActiveCleanCutTarget, cleanCutStats.activeCount, cleanCutStats.adCount, cleanCutStats.polCount, hasGlobalCrop, hasProjectSplice]);
 
   const isRendering = Boolean(jobRunning && (jobStages.includes("render") || manifest?.stages?.render?.status === "running"));
   const isPlanningRunning = Boolean(manifest && jobRunning && !isRendering);
@@ -4413,6 +5300,9 @@ export default function App() {
     return null;
   }, [manifest, selectedId, activeClip, coverNonce]);
 
+  const isFocusEditing = playMode === "source" && (visualEditing || spliceEditing);
+  const isWideCanvas = isFocusEditing && focusWideCanvas;
+
   return (
     <div className="app-shell">
       {/* Compact Top Bar */}
@@ -4449,29 +5339,33 @@ export default function App() {
           <button
             type="button"
             className={isPlanningRunning ? "danger" : "primary"}
-            disabled={isPlanningRunning ? jobCancelling : (!manifest || jobRunning || !hasSubtitles)}
+            disabled={isPlanningRunning ? jobCancelling : (!manifest || jobRunning || !hasSubtitles || tasksEmpty)}
             onClick={() =>
               isPlanningRunning
                 ? handleCancelJob()
-                : hasStrategy
-                  ? openReplanDialog()
-                  : handleRun(["signals", "scan_cuts", "analyze", "verify_and_plan"])
+                : pendingTaskPlan.hasPendingPlan
+                  ? handleRunTasks(false)
+                  : openReplanDialog()
             }
             title={
               isPlanningRunning
-                ? "点击立即中止当前规划任务"
+                ? "点击立即中止当前执行任务"
                 : manifest && !hasSubtitles
-                  ? "当前视频未载入字幕文件，无法执行 AI 切片分析；请直接点击播放器下方「裁剪画面」框选并导出成片"
-                : hasStrategy
-                  ? "重新执行广告/敏感分析、AI 选片与 Remix 规划，并检查是否删除已有成片彻底重做"
-                  : "第一步：AI声画测绘、广告/敏感分析、三类选片与Remix规划（不消耗重型算力渲染）"
+                  ? "当前视频未载入字幕文件，无法执行 AI 扫描与切片分析；请直接点击播放器下方「裁剪画面」框选并导出成片"
+                  : tasksEmpty
+                    ? "请先在下方勾选至少一项任务（脱敏 / 去广告 / 切片）"
+                    : pendingTaskPlan.hasPendingPlan
+                      ? `执行当前勾选任务：${pendingTaskPlan.pendingParts.join("+")}（不执行重型渲染）`
+                      : `重新执行「${taskLabel}」分析，并检查是否删除已有成片彻底重做`
             }
           >
             {isPlanningRunning
-              ? (jobCancelling ? "正在中止..." : "规划中 · 中止")
-              : hasStrategy
-                ? "重新制定切片策略"
-                : "生成切片策略"}
+              ? (jobCancelling ? "正在中止..." : "执行中 · 中止")
+              : !hasStrategy
+                ? (tasksEmpty ? "请选择任务" : `开始${taskLabel}`)
+                : pendingTaskPlan.hasPendingPlan
+                  ? `补充${pendingTaskPlan.pendingParts.join("+")}`
+                  : (tasksEmpty ? "请选择任务" : `重跑${taskLabel}`)}
           </button>
           <button
             type="button"
@@ -4485,12 +5379,14 @@ export default function App() {
           <button
             type="button"
             className="sm"
-            disabled={!manifest || jobRunning || !hasSubtitles}
-            onClick={() => handleRun(["signals", "scan_cuts", "analyze", "verify_and_plan", "render"])}
+            disabled={!manifest || jobRunning || !hasSubtitles || tasksEmpty}
+            onClick={() => handleRunTasks(true)}
             title={
               manifest && !hasSubtitles
                 ? "当前视频未载入字幕文件，仅支持手动「裁剪画面」并导出"
-                : "全自动无人值守：全流程跑完包含全量渲染"
+                : tasksEmpty
+                  ? "请先在下方勾选至少一项任务（脱敏 / 去广告 / 切片）"
+                  : `全自动无人值守：执行「${taskLabel}」并直接渲染输出对应成片`
             }
           >
             全自动跑完
@@ -4524,92 +5420,181 @@ export default function App() {
               {Object.entries(STAGE_SHORT_LABELS).map(([k, label]) => {
                 const st = manifest?.stages?.[k];
                 const status = st?.status || "idle";
+                const excludedByTask =
+                  Boolean(manifest) &&
+                  ((k === "scan_cuts" && !tasks.desensitize && !tasks.remove_ads) ||
+                    ((k === "analyze" || k === "verify_and_plan") && !tasks.clip));
                 return (
-                  <span key={k} className={`stage-pill ${status}`} title={st?.message || ""}>
+                  <span
+                    key={k}
+                    className={`stage-pill ${status}`}
+                    style={excludedByTask ? { opacity: 0.4 } : undefined}
+                    title={excludedByTask ? `${label}：当前任务组合未勾选此阶段` : st?.message || ""}
+                  >
                     <span>{label}</span>
                   </span>
                 );
               })}
             </div>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 8, paddingLeft: 8, borderLeft: "1px solid var(--border)", flexWrap: "wrap" }}>
-              <span style={{ fontSize: 11, color: "var(--text-2)", fontWeight: 600 }}>全局:</span>
+              <span style={{ fontSize: 11, color: "var(--text-2)", fontWeight: 600 }}>任务:</span>
               <label
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
                   gap: 4,
-                  opacity: manifest && cleanCutStats.hasAds ? 1 : 0.45,
-                  cursor: manifest && cleanCutStats.hasAds && !jobRunning ? "pointer" : "not-allowed",
+                  opacity: manifest ? 1 : 0.45,
+                  cursor: manifest && !jobRunning ? "pointer" : "not-allowed",
                 }}
                 title={
                   !manifest
-                    ? "请先打开视频并生成切片策略"
-                    : cleanCutStats.hasAds
-                      ? `已识别 ${cleanCutStats.adTotal} 段广告，全局勾选后自动从净版及各切片/混剪/精选集中删去`
-                      : cleanCutStats.isScanned
-                        ? "本片未检测到广告片段，不适用此项"
-                        : "点击「生成切片策略」自动分析广告片段"
-                }
-              >
-                <input
-                  type="checkbox"
-                  disabled={!manifest || !cleanCutStats.hasAds || jobRunning}
-                  checked={Boolean(manifest && cleanCutStats.hasAds && manifest.clean_cut?.cut_ads)}
-                  onChange={(e) => handlePatchCleanCut({ cut_ads: e.target.checked })}
-                />
-                <span>去除广告</span>
-                <span style={{ fontSize: 11, color: "var(--text-2)" }}>
-                  ({!manifest ? "未载入" : cleanCutStats.hasAds ? `${cleanCutStats.adTotal}段` : cleanCutStats.isScanned ? "无" : "待分析"})
-                </span>
-              </label>
-              <label
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  opacity: manifest && cleanCutStats.hasPol ? 1 : 0.45,
-                  cursor: manifest && cleanCutStats.hasPol && !jobRunning ? "pointer" : "not-allowed",
-                }}
-                title={
-                  !manifest
-                    ? "请先打开视频并生成切片策略"
+                    ? "请先打开视频"
                     : cleanCutStats.hasPol
-                      ? `当前标准命中 ${cleanCutStats.polTotal} 段政治敏感内容（总扫出 ${cleanCutStats.polAllTotal} 段），全局联动净版与全部切片/混剪/精选集`
+                      ? `政治敏感脱敏：当前标准命中 ${cleanCutStats.polTotal} 段（总扫出 ${cleanCutStats.polAllTotal} 段），可单独执行或与去广告/切片组合`
                       : cleanCutStats.polAllTotal > 0
                         ? `已扫出 ${cleanCutStats.polAllTotal} 段边缘内容，当前政审标准下已全部放行`
-                        : cleanCutStats.isScanned
-                          ? "本片未检测到政治敏感内容，不适用此项"
-                          : "点击「生成切片策略」自动分析政治敏感内容"
+                        : cleanCutStats.polScanned
+                          ? "已完成脱敏扫描：本片未检测到政治敏感内容"
+                          : "勾选后执行政治敏感内容识别与脱敏（可单独运行或与去广告/切片组合）"
                 }
               >
                 <input
                   type="checkbox"
-                  disabled={!manifest || !cleanCutStats.hasPol || jobRunning}
-                  checked={Boolean(manifest && cleanCutStats.hasPol && manifest.clean_cut?.cut_political_sensitive)}
-                  onChange={(e) => handlePatchCleanCut({ cut_political_sensitive: e.target.checked })}
+                  disabled={!manifest || jobRunning}
+                  checked={Boolean(manifest && tasks.desensitize)}
+                  onChange={(e) => handlePatchTasks({ desensitize: e.target.checked })}
                 />
-                <span>去除政治敏感</span>
+                <span>脱敏</span>
                 <span style={{ fontSize: 11, color: "var(--text-2)" }}>
                   (
                   {!manifest
                     ? "未载入"
-                    : cleanCutStats.hasPol
-                      ? `${cleanCutStats.polTotal}段`
-                      : cleanCutStats.polAllTotal > 0
-                        ? `放行${cleanCutStats.polAllTotal}段`
-                        : cleanCutStats.isScanned
-                          ? "无"
-                          : "待分析"}
+                    : cleanCutStats.desensitizeScope === "clips"
+                      ? cleanCutStats.fullVideoDesensitized
+                        ? "全片已脱敏"
+                        : cleanCutStats.desensitizedClipCount > 0
+                          ? `已脱${cleanCutStats.desensitizedClipCount}支`
+                          : "按切片"
+                      : cleanCutStats.hasPol
+                        ? `${cleanCutStats.polTotal}段`
+                        : cleanCutStats.polAllTotal > 0
+                          ? `放行${cleanCutStats.polAllTotal}段`
+                          : cleanCutStats.polScanned
+                            ? "无"
+                            : tasks.desensitize
+                              ? "待扫"
+                              : "未选"}
                   )
                 </span>
               </label>
+              <select
+                aria-label="脱敏模式"
+                disabled={!manifest || jobRunning}
+                value={cleanCutStats.desensitizeScope}
+                onChange={(e) => handlePatchCleanCut({ desensitize_scope: e.target.value as DesensitizeScope })}
+                title={
+                  cleanCutStats.fullVideoDesensitized
+                    ? "全片已完成脱敏，所有切片自动继承脱敏；可切换回「按切片」单独管理单个切片"
+                    : "选择脱敏范围：全片脱敏（自动涵盖全部切片）或按切片脱敏（单独选择1个或多个切片脱敏）"
+                }
+                style={{ padding: "2px 6px", fontSize: 11, opacity: manifest && (tasks.desensitize || cleanCutStats.hasPol || cleanCutStats.desensitizedClipCount > 0) ? 1 : 0.6 }}
+              >
+                <option value="full_video">脱敏:全片</option>
+                <option value="clips">脱敏:按切片</option>
+              </select>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  opacity: manifest ? 1 : 0.45,
+                  cursor: manifest && !jobRunning ? "pointer" : "not-allowed",
+                }}
+                title={
+                  !manifest
+                    ? "请先打开视频"
+                    : cleanCutStats.hasAds
+                      ? `去除广告：已识别 ${cleanCutStats.adTotal} 段广告，可单独输出去广告全片或与脱敏/切片组合`
+                      : cleanCutStats.adsScanned
+                        ? "已完成去广告扫描：本片未检测到广告片段"
+                        : "勾选后识别赞助口播/中插广告并删去（可单独运行或与脱敏/切片组合）"
+                }
+              >
+                <input
+                  type="checkbox"
+                  disabled={!manifest || jobRunning}
+                  checked={Boolean(manifest && tasks.remove_ads)}
+                  onChange={(e) => handlePatchTasks({ remove_ads: e.target.checked })}
+                />
+                <span>去广告</span>
+                <span style={{ fontSize: 11, color: "var(--text-2)" }}>
+                  (
+                  {!manifest
+                    ? "未载入"
+                    : cleanCutStats.hasAds
+                      ? `${cleanCutStats.adTotal}段`
+                      : cleanCutStats.adsScanned
+                        ? "无"
+                        : tasks.remove_ads
+                          ? "待扫"
+                          : "未选"}
+                  )
+                </span>
+              </label>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  opacity: manifest ? 1 : 0.45,
+                  cursor: manifest && !jobRunning ? "pointer" : "not-allowed",
+                }}
+                title={
+                  !manifest
+                    ? "请先打开视频"
+                    : clipPlanDone
+                      ? `切片策划已完成：共 ${manifest.clips.length} 支独立切片；取消勾选可仅执行脱敏或去广告，跳过切片分析`
+                      : "勾选后执行声画测绘、AI 选片、混剪与精选集策划（可与脱敏/去广告自由组合）"
+                }
+              >
+                <input
+                  type="checkbox"
+                  disabled={!manifest || jobRunning}
+                  checked={Boolean(manifest && tasks.clip)}
+                  onChange={(e) => handlePatchTasks({ clip: e.target.checked })}
+                />
+                <span>切片</span>
+                <span style={{ fontSize: 11, color: "var(--text-2)" }}>
+                  (
+                  {!manifest
+                    ? "未载入"
+                    : clipPlanDone
+                      ? `${manifest.clips.length}支`
+                      : tasks.clip
+                        ? "待析"
+                        : "未选"}
+                  )
+                </span>
+              </label>
+              <select
+                aria-label="切片方式"
+                disabled={!manifest || jobRunning || !tasks.clip}
+                value={manifest?.clip_plan?.mode || "ai_auto"}
+                onChange={(e) => handlePatchClipPlan({ mode: e.target.value as "ai_auto" | "by_speaker" | "by_topic" })}
+                title="选择切片方式：AI 自动按话题切分、按发言人轮次切分或围绕指定主题语义切分"
+                style={{ padding: "2px 6px", fontSize: 11, opacity: manifest && tasks.clip ? 1 : 0.55 }}
+              >
+                <option value="ai_auto">切片:AI自动切</option>
+                <option value="by_speaker">切片:按发言人切</option>
+                <option value="by_topic">切片:按主题切</option>
+              </select>
               <select
                 aria-label="顶部政审标准"
                 disabled={!manifest || jobRunning}
                 value={cleanCutStats.sensitivity}
                 onChange={(e) => handlePatchCleanCut({ sensitivity: e.target.value })}
                 title="调整政审 Level，联动改变受影响切片与命中状态"
-                style={{ padding: "2px 6px", fontSize: 11 }}
+                style={{ padding: "2px 6px", fontSize: 11, opacity: tasks.desensitize || cleanCutStats.hasPol ? 1 : 0.55 }}
               >
                 {(["strict", "balanced", "loose"] as const).map((k) => (
                   <option key={k} value={k}>
@@ -4621,16 +5606,20 @@ export default function App() {
                 type="button"
                 className="sm"
                 onClick={() => settingsDialogRef.current?.showModal()}
-                title="当前脱敏策略（点击前往右上角「设置」调整脱敏策略与政审规则）"
+                title="当前脱敏策略（点击前往右上角「设置」调整脱敏策略、词级替代规则与政审规则）"
+                style={tasks.desensitize || cleanCutStats.hasPol || cleanCutStats.globalReplaceActive ? undefined : { opacity: 0.55 }}
               >
                 策略:
-                {cleanCutStats.politicalAction === "precise_mask"
-                  ? "精准遮蔽"
-                  : cleanCutStats.politicalAction === "mask"
-                    ? "常规遮蔽"
-                    : cleanCutStats.politicalAction === "delete"
-                      ? "删段"
-                      : "智能"}
+                {cleanCutStats.politicalAction === "substitute"
+                  ? "词级替代"
+                  : cleanCutStats.politicalAction === "precise_mask"
+                    ? "精准遮蔽"
+                    : cleanCutStats.politicalAction === "mask"
+                      ? "常规遮蔽"
+                      : cleanCutStats.politicalAction === "delete"
+                        ? "删段"
+                        : "智能"}
+                {manifest?.clean_cut?.global_replace_enabled ? " · 统一替换" : ""}
               </button>
               {manifest && cleanCutStats.total > 0 && (
                 <button
@@ -4668,6 +5657,15 @@ export default function App() {
               >
                 编辑元数据
               </button>
+              <button
+                type="button"
+                className="sm"
+                disabled={metaExtracting || jobRunning}
+                onClick={() => void handleExtractMetadata(true)}
+                title="调用 AI 根据原片字幕与介绍自动识别/补全中文频道、嘉宾、中文主题与全片梗概"
+              >
+                {metaExtracting ? "识别中..." : "AI识别元数据"}
+              </button>
             </div>
           )}
         </div>
@@ -4682,7 +5680,9 @@ export default function App() {
       ) : (
         <main
           ref={workbenchRef}
-          className={`workbench ${showLogs ? "" : "no-right"} ${resizingAxis ? "is-resizing" : ""}`}
+          className={`workbench ${showLogs ? "" : "no-right"} ${resizingAxis ? "is-resizing" : ""} ${
+            isWideCanvas ? "focus-wide" : ""
+          }`}
           style={{ "--left-pane-w": `${leftPaneWidth}px` } as CSSProperties}
         >
           {/* LEFT PANE: Compact Clips & Remix List */}
@@ -4737,6 +5737,23 @@ export default function App() {
                 >
                   复原时间轴
                 </button>
+                <button
+                  type="button"
+                  className="sm"
+                  disabled={manifest.clips.length === 0 || jobRunning || !hasSubtitles}
+                  onClick={() => openClipDesensDialog()}
+                  title={
+                    cleanCutStats.fullVideoDesensitized
+                      ? "全片已完成脱敏，所有切片均已自动脱敏"
+                      : "选择 1 个或多个独立切片单独执行脱敏（全片未脱敏时按切片扫描）"
+                  }
+                >
+                  {cleanCutStats.fullVideoDesensitized
+                    ? "切片已随全片脱敏"
+                    : cleanCutStats.desensitizedClipCount > 0
+                      ? `切片脱敏 (${cleanCutStats.desensitizedClipCount})`
+                      : "切片脱敏"}
+                </button>
                 {activeBatchPublishJob ? (
                   <button
                     type="button"
@@ -4756,18 +5773,18 @@ export default function App() {
                 ) : (
                   <button
                     type="button"
-                    className={readySelectedClips.length > 0 ? "sm primary" : "sm"}
-                    disabled={readySelectedClips.length === 0 || jobRunning}
+                    className={readyBatchPublishTargets.length > 0 ? "sm primary" : "sm"}
+                    disabled={readyBatchPublishTargets.length === 0 || jobRunning}
                     onClick={openBatchPublishModal}
                     title={
-                      readySelectedClips.length > 0
-                        ? `将当前选中的 ${readySelectedClips.length} 支已渲染独立切片批量发布到同一合集`
-                        : selectedStandaloneClips.length > 0
-                          ? "请先点击「渲染选中」生成所选切片的成片后再批量发布"
-                          : "请先勾选至少 1 支独立切片并完成渲染"
+                      readyBatchPublishTargets.length > 0
+                        ? `将当前选中的 ${readyBatchPublishTargets.length} 支已渲染内容（含混剪/精选集/切片）批量发布到同一合集`
+                        : selectedBatchPublishTargets.length > 0
+                          ? "请先点击「渲染选中」生成所选内容的成片后再批量发布"
+                          : "请先勾选至少 1 项内容并完成渲染"
                     }
                   >
-                    批量发布选中 ({readySelectedClips.length})
+                    批量发布选中 ({readyBatchPublishTargets.length})
                   </button>
                 )}
               </div>
@@ -4787,7 +5804,14 @@ export default function App() {
                   }}
                 >
                   <span>
-                    队列：{activeBatchPublishJob.current_target || "收尾中"}
+                    队列：
+                    {activeBatchPublishJob.current_target === "remix"
+                      ? "AI混剪"
+                      : activeBatchPublishJob.current_target === "compilation"
+                        ? "精选集"
+                        : activeBatchPublishJob.current_target === "clean_cut"
+                          ? cleanCutBadgeLabel
+                          : activeBatchPublishJob.current_target || "收尾中"}
                     {activeBatchPublishJob.collection ? ` · 合集「${activeBatchPublishJob.collection}」` : ""}
                   </span>
                   <span className="mono">
@@ -4796,6 +5820,195 @@ export default function App() {
                       ? ` · 败 ${activeBatchPublishJob.failed_targets.length}`
                       : ""}
                   </span>
+                </div>
+              )}
+              {manifest.clip_plan?.mode === "by_speaker" && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid var(--border)",
+                    background: "var(--bg-2)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: 11,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 600, color: "var(--text-0)" }}>
+                      按发言人切片 ({(manifest.speakers || []).length} 位已识别)
+                    </span>
+                    <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 3, color: "var(--text-2)" }}>
+                        最短
+                        <input
+                          type="number"
+                          aria-label="发言人切片最短秒数"
+                          min={5}
+                          max={600}
+                          value={speakerMinSec}
+                          disabled={jobRunning || speakerApplying}
+                          onChange={(e) => setSpeakerMinSec(Math.max(5, Number(e.target.value) || 20))}
+                          style={{ width: 46, padding: "1px 4px", fontSize: 11 }}
+                        />
+                        秒
+                      </label>
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={jobRunning || speakerApplying || !hasSubtitles}
+                        onClick={() => handleDetectSpeakers((manifest.speakers || []).length > 0)}
+                      >
+                        {(manifest.speakers || []).length > 0 ? "重新识别" : "识别发言人"}
+                      </button>
+                      <button
+                        type="button"
+                        className="sm primary"
+                        disabled={jobRunning || speakerApplying || !hasSubtitles}
+                        onClick={() => handleApplySpeakerPlan()}
+                      >
+                        {speakerApplying ? "切分中..." : "按所选发言人切"}
+                      </button>
+                    </div>
+                  </div>
+                  {(manifest.speakers || []).length > 0 && (
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className={`sm ${(manifest.clip_plan?.target_speakers || []).length === 0 ? "primary" : ""}`}
+                        disabled={jobRunning || speakerApplying}
+                        onClick={() => {
+                          setSpeakerInput("");
+                          handleApplySpeakerPlan([]);
+                        }}
+                      >
+                        全部发言人
+                      </button>
+                      {(manifest.speakers || []).map((sp: SpeakerInfo) => {
+                        const selectedList = manifest.clip_plan?.target_speakers || [];
+                        const isPicked = selectedList.some((q) => {
+                          const ql = q.trim().toLowerCase();
+                          return ql === sp.name.toLowerCase() || ql === sp.speaker_id.toLowerCase();
+                        });
+                        const roleMap: Record<string, string> = {
+                          host: "主持",
+                          guest: "嘉宾",
+                          panelist: "圆桌",
+                          narrator: "旁白",
+                          audience: "观众",
+                          other: "其他",
+                        };
+                        return (
+                          <button
+                            key={sp.speaker_id}
+                            type="button"
+                            className={`sm ${isPicked ? "primary" : ""}`}
+                            disabled={jobRunning || speakerApplying}
+                            title={`${sp.name}（${roleMap[sp.role] || sp.role} · ${sp.turn_count}轮 · ${fmtTime(sp.total_duration_s)}）\n代表语录：${sp.sample_quote || "无"}`}
+                            onClick={() => {
+                              const next = isPicked
+                                ? selectedList.filter((q) => q.trim().toLowerCase() !== sp.name.toLowerCase() && q.trim().toLowerCase() !== sp.speaker_id.toLowerCase())
+                                : [...selectedList, sp.name];
+                              setSpeakerInput(next.join(", "));
+                              handleApplySpeakerPlan(next);
+                            }}
+                          >
+                            {sp.name} · {fmtTime(sp.total_duration_s)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    aria-label="自定义指定发言人"
+                    value={speakerInput}
+                    disabled={jobRunning || speakerApplying}
+                    placeholder="自定义指定发言人（逗号分隔，留空=全部发言人）"
+                    onChange={(e) => setSpeakerInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleApplySpeakerPlan();
+                      }
+                    }}
+                    style={{ width: "100%", padding: "3px 6px", fontSize: 11 }}
+                  />
+                </div>
+              )}
+              {manifest.clip_plan?.mode === "by_topic" && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    border: "1px solid var(--border)",
+                    background: "var(--bg-2)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: 11,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontWeight: 600, color: "var(--text-0)" }}>按主题语义切片</span>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 3, color: "var(--text-2)" }}>
+                        最短
+                        <input
+                          type="number"
+                          aria-label="主题切片最短秒数"
+                          min={10}
+                          max={600}
+                          value={topicMinSec}
+                          disabled={jobRunning || topicApplying}
+                          onChange={(e) => setTopicMinSec(Math.max(10, Number(e.target.value) || 30))}
+                          style={{ width: 46, padding: "1px 4px", fontSize: 11 }}
+                        />
+                        秒
+                      </label>
+                      <label
+                        style={{ display: "inline-flex", alignItems: "center", gap: 3, color: "var(--text-2)", cursor: "pointer" }}
+                        title="切片开头包含引出该主题的主持人提问或前提，结尾包含完整回答收尾"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={topicIncludeContext}
+                          disabled={jobRunning || topicApplying}
+                          onChange={(e) => setTopicIncludeContext(e.target.checked)}
+                        />
+                        含提问/收尾上下文
+                      </label>
+                      <button
+                        type="button"
+                        className="sm primary"
+                        disabled={jobRunning || topicApplying || !hasSubtitles || !topicQueryInput.trim()}
+                        onClick={handleApplyTopicPlan}
+                      >
+                        {topicApplying ? "提交中..." : "按主题切片"}
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    aria-label="切片主题条件"
+                    value={topicQueryInput}
+                    disabled={jobRunning || topicApplying}
+                    placeholder="输入主题条件，如：Palantir股票相关、Palantir或数据治理技术相关"
+                    onChange={(e) => setTopicQueryInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleApplyTopicPlan();
+                      }
+                    }}
+                    style={{ width: "100%", padding: "4px 6px", fontSize: 11 }}
+                  />
+                  <div style={{ color: "var(--text-2)", lineHeight: 1.4 }}>
+                    语义匹配隐含关联（如本体→Palantir、结构化数据→数据治理），自动排除仅顺带提及的片段，支持联合与限定条件。
+                  </div>
                 </div>
               )}
             </div>
@@ -4889,7 +6102,7 @@ export default function App() {
               })()}
 
               {/* 3. Clean Cut Card (Ad & Political-Sensitive Removal, Global Crop/Blur, or Direct Splice; Hidden when nothing active) */}
-              {(cleanCutStats.activeCount > 0 || hasGlobalCrop || hasGlobalBlur || hasProjectSplice || Boolean(manifest.clean_cut?.output_file)) && (
+              {hasCleanCutCardFor(manifest) && (
               <div
                 className={`clip-card ${selectedId === "CLEAN_CUT" ? "active" : ""} ${!manifest.clean_cut?.enabled ? "disabled" : ""}`}
                 onClick={() => {
@@ -4913,11 +6126,7 @@ export default function App() {
                       borderColor: "rgba(239, 68, 68, 0.55)",
                     }}
                   >
-                    {cleanCutStats.activeCount === 0 && hasProjectSplice
-                      ? "直接剪接"
-                      : cleanCutStats.activeCount === 0 && hasGlobalCrop
-                        ? "画面裁剪"
-                        : "全片净版"}
+                    {cleanCutBadgeLabel}
                   </span>
                   <div className="clip-title" style={{ color: "#fecaca" }}>
                     {manifest.clean_cut?.title ||
@@ -4967,20 +6176,37 @@ export default function App() {
                     ? hasGlobalCrop
                       ? "当前为无字幕裁剪模式：已启用全局画面裁剪，点击右侧「渲染裁剪成片」或上方「渲染选中」即可导出裁剪视频。"
                       : "当前视频未附带 .srt/.vtt 字幕，已自动进入纯画面裁剪模式：请点击播放器下方「裁剪画面」框选保留区域并「应用裁剪」后直接导出。"
-                    : hasStrategy
-                    ? "当前暂无独立切片。点击上方「重新制定切片策略」从头重新规划，或点击「全自动跑完」一次完成规划与渲染。"
-                    : "点击上方「生成切片策略」完成广告/敏感分析与选片，再点「渲染选中」输出成片与封面（或直接点「全自动跑完」）。"}
+                    : !tasks.clip
+                      ? cleanCutStats.isScanned
+                        ? `当前任务为「${taskLabel}」（未勾选切片）。可点击上方「${cleanCutBadgeLabel}」查看/微调区间并导出，或在上方「任务」中补充勾选「切片」。`
+                        : `当前任务为「${taskLabel}」（已跳过切片）。点击上方「开始${taskLabel}」或「全自动跑完」即可直接处理。`
+                      : hasStrategy
+                        ? `当前暂无独立切片。点击上方「重跑${taskLabel}」重新分析，或点击「全自动跑完」一次完成分析与渲染。`
+                        : `点击上方「开始${taskLabel}」完成所选任务分析，再点「渲染选中」输出成片与封面（或直接点「全自动跑完」）。`}
                 </div>
               ) : (
                 manifest.clips.map((c, idx) => {
+                  const clipPolActive =
+                    cleanCutStats.desensitizeScope === "full_video"
+                      ? Boolean(manifest.clean_cut?.apply_to_clips && manifest.clean_cut?.cut_political_sensitive)
+                      : Boolean(c.desensitize_enabled);
+                  const clipIsScanned =
+                    cleanCutStats.fullVideoDesensitized ||
+                    Boolean(c.desensitize_scanned_at) ||
+                    cleanCutStats.adsScanned ||
+                    (cleanCutStats.desensitizeScope === "full_video" && cleanCutStats.isScanned);
                   const clipComp = summarizeIntervalsCompliance(
                     [[c.start_s, c.end_s]],
                     manifest.cut_segments || [],
                     manifest.clean_cut,
                     cleanCutStats.matchesSeg,
-                    canMask
+                    canMask,
+                    substituteBlockReasons,
+                    activeTermSubs,
+                    manifest.utterances,
+                    clipPolActive
                   );
-                  const rb = getRenderBadge(c, clipComp, cleanCutStats.isScanned, "待切");
+                  const rb = getRenderBadge(c, clipComp, clipIsScanned, "待切");
                   return (
                     <div
                       key={c.clip_id}
@@ -5034,7 +6260,30 @@ export default function App() {
                         <span className="mono">
                           {fmtTime(c.start_s)}–{fmtTime(c.end_s)}
                         </span>
-                        {renderComplianceTags(clipComp, cleanCutStats.isScanned)}
+                        {renderComplianceTags(clipComp, clipIsScanned)}
+                        {cleanCutStats.fullVideoDesensitized &&
+                          manifest.clean_cut?.apply_to_clips &&
+                          clipComp.polDelS <= 0.3 &&
+                          clipComp.maskCount === 0 &&
+                          clipComp.subCount === 0 &&
+                          !clipComp.isFullyCut && (
+                            <span
+                              className="tag"
+                              style={{ background: "rgba(16, 185, 129, 0.14)", color: "#6ee7b7" }}
+                              title="全片已完成脱敏，本切片已自动脱敏"
+                            >
+                              全片已脱敏
+                            </span>
+                          )}
+                        {cleanCutStats.desensitizeScope === "clips" && c.desensitize_enabled && (
+                          <span
+                            className="tag"
+                            style={{ background: "rgba(56, 189, 248, 0.16)", color: "#7dd3fc" }}
+                            title="已针对此切片独立启用脱敏"
+                          >
+                            切片脱敏
+                          </span>
+                        )}
                         {c.curation_tag && (
                           <span
                             className="tag highlight"
@@ -5053,6 +6302,23 @@ export default function App() {
                             ⭐ {c.score.toFixed(1)}
                           </span>
                         )}
+                        {c.speaker && (
+                          <span
+                            className="tag"
+                            style={{ background: "rgba(168, 85, 247, 0.16)", color: "#d8b4fe", borderColor: "rgba(168, 85, 247, 0.4)" }}
+                          >
+                            发言人: {c.speaker}
+                          </span>
+                        )}
+                        {(c.matched_topics || []).map((mt) => (
+                          <span
+                            key={mt}
+                            className="tag"
+                            style={{ background: "rgba(20, 184, 166, 0.16)", color: "#5eead4", borderColor: "rgba(20, 184, 166, 0.4)" }}
+                          >
+                            主题: {mt}
+                          </span>
+                        ))}
                         {c.categories.map((cat) => (
                           <span key={cat} className={`tag ${cat}`}>
                             {CAT_LABELS[cat] || cat}
@@ -5117,9 +6383,147 @@ export default function App() {
           {/* CENTER PANE: Player + Cover Title & Publish Card + Collapsible Controls */}
           <section
             ref={centerPaneRef}
-            className="pane center-pane"
+            className={`pane center-pane ${isFocusEditing ? "focus-editing" : ""}`}
             style={{ "--bottom-pane-h": `${bottomPaneHeight}px` } as CSSProperties}
           >
+            <div className="player-toolbar">
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className={`sm ${playMode === "source" && !isFocusEditing ? "primary" : ""}`}
+                  onClick={() => {
+                    if (visualEditing) handleCancelVisualEdits();
+                    if (spliceEditing) {
+                      setSpliceEditing(false);
+                      setSpliceDraftDirty(false);
+                      setFocusWideCanvas(false);
+                    }
+                    setPlayMode("source");
+                  }}
+                >
+                  原片
+                </button>
+                <button
+                  type="button"
+                  className={`sm ${playMode === "rendered" ? "primary" : ""}`}
+                  disabled={
+                    selectedId === "REMIX"
+                      ? !manifest.remix.output_file
+                      : selectedId === "COMPILATION"
+                      ? !manifest.compilation?.output_file
+                      : selectedId === "CLEAN_CUT"
+                      ? !manifest.clean_cut?.output_file
+                      : !activeClip?.output_file
+                  }
+                  onClick={() => {
+                    setVisualEditing(false);
+                    setEditPreviewCropped(false);
+                    setSpliceEditing(false);
+                    setFocusWideCanvas(false);
+                    setPlayMode("rendered");
+                  }}
+                >
+                  播成品
+                </button>
+                <span className="toolbar-sep" />
+                <button
+                  type="button"
+                  aria-pressed={playMode === "source" && visualEditing && drawTool === "crop"}
+                  className={`sm mode-btn ${playMode === "source" && visualEditing && drawTool === "crop" ? "primary" : ""} ${
+                    liveCropForPreview ? "has-dot-cyan" : ""
+                  }`}
+                  disabled={jobRunning}
+                  onClick={() => openVisualEditor("crop")}
+                  title={
+                    liveCropForPreview
+                      ? "调整裁剪框（再次点击退出编辑）"
+                      : "在同画面中框选保留区域，去除原视频硬字幕（再次点击退出编辑）"
+                  }
+                >
+                  裁剪画面
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={playMode === "source" && visualEditing && drawTool === "blur"}
+                  className={`sm mode-btn ${playMode === "source" && visualEditing && drawTool === "blur" ? "primary" : ""} ${
+                    liveBlursForPreview.length > 0 ? "has-dot-amber" : ""
+                  }`}
+                  disabled={jobRunning}
+                  onClick={() => openVisualEditor("blur")}
+                  title={
+                    liveBlursForPreview.length > 0
+                      ? `调整遮蔽（当前 ${liveBlursForPreview.length} 处，再次点击退出编辑）`
+                      : "在同画面中添加或调整磨砂/模糊/马赛克遮蔽区（再次点击退出编辑）"
+                  }
+                >
+                  模糊遮蔽
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={playMode === "source" && spliceEditing}
+                  className={`sm mode-btn ${playMode === "source" && spliceEditing ? "primary" : ""} ${
+                    activeClip?.splice_edit?.enabled || (selectedId === "CLEAN_CUT" && manifest.splice_edit?.enabled)
+                      ? "has-dot-cyan"
+                      : ""
+                  }`}
+                  disabled={jobRunning}
+                  onClick={() => openSpliceEditor()}
+                  title="在原片或当前切片时间轴上直接删段、切分与拖拽重排拼接（再次点击退出编辑）"
+                >
+                  剪接片段
+                </button>
+                <span className="toolbar-sep" />
+                <span className="mono">{fmtTime(currentTime)}</span>
+                {!isFocusEditing && liveCropForPreview && !visualEditing && playMode === "source" && (
+                  <>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => setCropPreviewOnly((v) => !v)}
+                      title="切换仅看裁剪框内合成画面，或对照原画查看裁剪与遮蔽位置"
+                    >
+                      {cropPreviewOnly ? "仅看框内" : "原画对照"}
+                    </button>
+                    {effectiveCropDims && (
+                      <span className="mono" style={{ color: "#22d3ee", fontSize: 11 }}>
+                        {effectiveCropDims.pw}×{effectiveCropDims.ph}
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                {isFocusEditing ? (
+                  <button
+                    type="button"
+                    className={`sm ${focusWideCanvas ? "primary" : ""}`}
+                    onClick={() => setFocusWideCanvas((v) => !v)}
+                    title="收起或恢复左右侧栏，最大化视频编辑画布"
+                  >
+                    {focusWideCanvas ? "显示侧栏" : "宽屏画布"}
+                  </button>
+                ) : (
+                  !spliceEditing &&
+                  activeSpliceEnabledSegs.length > 0 &&
+                  playMode === "source" && (
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={previewSpliceOrder}
+                        onChange={(e) => setPreviewSpliceOrder(e.target.checked)}
+                      />
+                      <span>按剪接顺序预览</span>
+                    </label>
+                  )
+                )}
+                {activeClip && (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                    <input type="checkbox" checked={loopClip} onChange={(e) => setLoopClip(e.target.checked)} />
+                    <span>区间循环</span>
+                  </label>
+                )}
+              </div>
+            </div>
             <div className="player-wrap">
               <VideoCropOverlay
                 videoRef={videoRef}
@@ -5158,121 +6562,6 @@ export default function App() {
                   }
                 }}
               />
-              <div className="player-controls">
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                  <span className="mono">{fmtTime(currentTime)}</span>
-                  <button
-                    type="button"
-                    className={`sm ${playMode === "source" ? "primary" : ""}`}
-                    onClick={() => setPlayMode("source")}
-                  >
-                    原片
-                  </button>
-                  <button
-                    type="button"
-                    className={`sm ${playMode === "rendered" ? "primary" : ""}`}
-                    disabled={
-                      selectedId === "REMIX"
-                        ? !manifest.remix.output_file
-                        : selectedId === "COMPILATION"
-                        ? !manifest.compilation?.output_file
-                        : selectedId === "CLEAN_CUT"
-                        ? !manifest.clean_cut?.output_file
-                        : !activeClip?.output_file
-                    }
-                    onClick={() => {
-                      setVisualEditing(false);
-                      setEditPreviewCropped(false);
-                      setPlayMode("rendered");
-                    }}
-                  >
-                    播成品
-                  </button>
-                  <button
-                    type="button"
-                    className="sm"
-                    disabled={!downloadHref}
-                    onClick={() => downloadHref && window.location.assign(downloadHref)}
-                    title="将当前已渲染的片段或成片保存到本地"
-                  >
-                    {downloadLabel}
-                  </button>
-                  <button
-                    type="button"
-                    className={`sm ${visualEditing && drawTool === "crop" ? "primary" : ""}`}
-                    disabled={jobRunning}
-                    onClick={() => openVisualEditor("crop")}
-                    title="在同画面中框选保留区域，去除原视频硬字幕（与模糊遮蔽同步生效）"
-                  >
-                    {visualEditing && drawTool === "crop"
-                      ? "裁剪框 (编辑中)"
-                      : liveCropForPreview
-                      ? "调整裁剪框"
-                      : "裁剪画面"}
-                  </button>
-                  <button
-                    type="button"
-                    className={`sm ${visualEditing && drawTool === "blur" ? "primary" : ""}`}
-                    disabled={jobRunning}
-                    onClick={() => openVisualEditor("blur")}
-                    title="在同画面中添加或调整磨砂/模糊/马赛克遮蔽区（与裁剪画面同步生效）"
-                  >
-                    {visualEditing && drawTool === "blur"
-                      ? "遮蔽区 (编辑中)"
-                      : liveBlursForPreview.length > 0
-                      ? `调整遮蔽 (${liveBlursForPreview.length})`
-                      : "模糊遮蔽"}
-                  </button>
-                  <button
-                    type="button"
-                    className={`sm ${spliceEditing ? "primary" : ""}`}
-                    disabled={jobRunning}
-                    onClick={() => openSpliceEditor()}
-                    title="在原片或当前切片时间轴上直接删段、切分与拖拽重排拼接"
-                  >
-                    {spliceEditing
-                      ? "剪接片段 (编辑中)"
-                      : (activeClip?.splice_edit?.enabled || (selectedId === "CLEAN_CUT" && manifest.splice_edit?.enabled))
-                      ? "调整剪接"
-                      : "剪接片段"}
-                  </button>
-                  {liveCropForPreview && !visualEditing && playMode === "source" && (
-                    <>
-                      <button
-                        type="button"
-                        className="sm"
-                        onClick={() => setCropPreviewOnly((v) => !v)}
-                        title="切换仅看裁剪框内合成画面，或对照原画查看裁剪与遮蔽位置"
-                      >
-                        {cropPreviewOnly ? "仅看框内" : "原画对照"}
-                      </button>
-                      {effectiveCropDims && (
-                        <span className="mono" style={{ color: "#22d3ee", fontSize: 11 }}>
-                          {effectiveCropDims.pw}×{effectiveCropDims.ph}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </div>
-                <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-                  {!spliceEditing && activeSpliceEnabledSegs.length > 0 && playMode === "source" && (
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={previewSpliceOrder}
-                        onChange={(e) => setPreviewSpliceOrder(e.target.checked)}
-                      />
-                      <span>按剪接顺序预览</span>
-                    </label>
-                  )}
-                  {activeClip && (
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                      <input type="checkbox" checked={loopClip} onChange={(e) => setLoopClip(e.target.checked)} />
-                      <span>区间循环</span>
-                    </label>
-                  )}
-                </div>
-              </div>
               {spliceEditing && playMode === "source" && (
                 <SpliceTimelineEditor
                   scope={spliceScope}
@@ -5300,396 +6589,434 @@ export default function App() {
                   onClose={() => {
                     setSpliceEditing(false);
                     setSpliceDraftDirty(false);
+                    setFocusWideCanvas(false);
                   }}
                 />
               )}
               {visualEditing && playMode === "source" && (
-                <div className="visual-edit-panel">
-                  <div className="visual-edit-row">
-                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                      <span style={{ color: "var(--text-1)", fontWeight: 600 }}>拖拽绘图工具：</span>
-                      <button
-                        type="button"
-                        className={`sm ${drawTool === "crop" && !editPreviewCropped ? "primary" : ""}`}
-                        onClick={() => {
-                          setDrawTool("crop");
-                          setEditPreviewCropped(false);
-                        }}
-                        title="在画面拖拽框选或移动裁剪区域（所有遮蔽效果同步显示且可直接拖角点调整）"
-                      >
-                        裁剪框
-                      </button>
-                      <button
-                        type="button"
-                        className={`sm ${drawTool === "blur" ? "primary" : ""}`}
-                        onClick={() => setDrawTool("blur")}
-                        title="在画面拖拽新增或调整磨砂/模糊区域（裁剪框边线与角点仍可直接拖拽）"
-                      >
-                        遮蔽区
-                      </button>
-                      {liveCropForPreview && (
-                        <button
-                          type="button"
-                          className={`sm ${editPreviewCropped ? "primary" : ""}`}
-                          onClick={() => {
-                            const next = !editPreviewCropped;
-                            setEditPreviewCropped(next);
-                            if (next) setDrawTool("blur");
-                          }}
-                          title="切换同画全景编辑，或直接查看裁剪+遮蔽最终合帧效果"
-                        >
-                          {editPreviewCropped ? "← 返回同画编辑" : "预览框内合成效果"}
-                        </button>
-                      )}
-                    </div>
-                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="sm primary"
-                        disabled={cropSaving || blurSaving}
-                        onClick={handleApplyVisualEdits}
-                      >
-                        {cropSaving || blurSaving ? "保存中..." : "应用裁剪与遮蔽"}
-                      </button>
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={cropSaving || blurSaving}
-                        onClick={handleCancelVisualEdits}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="visual-edit-row visual-edit-row-sub">
-                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                      <span className="visual-edit-tag visual-edit-tag-crop">裁剪框</span>
-                      {effectiveCropDims ? (
-                        <span className="mono" style={{ color: "#22d3ee", fontSize: 11 }}>
-                          {effectiveCropDims.pw}×{effectiveCropDims.ph} px
-                        </span>
-                      ) : (
-                        <span style={{ color: "var(--text-2)", fontSize: 11 }}>未裁剪（全画幅）</span>
-                      )}
-                      {activeClip && (
-                        <>
-                          <select
-                            value={cropEditScope}
-                            onChange={(e) => handleCropScopeChange(e.target.value as "project" | "clip")}
-                            disabled={cropSaving}
-                            style={{ fontSize: 11, padding: "2px 6px" }}
-                          >
-                            <option value="project">全局裁剪</option>
-                            <option value="clip">当前切片单独裁剪</option>
-                          </select>
-                          {activeClip.crop_override && (
-                            <button
-                              type="button"
-                              className="sm"
+                <div className="visual-edit-panel visual-edit-compact">
+                  {drawTool === "crop" ? (
+                    <div className="visual-edit-row">
+                      <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                        <span className="visual-edit-tag visual-edit-tag-crop">裁剪</span>
+                        {effectiveCropDims ? (
+                          <span className="mono" style={{ color: "#22d3ee", fontSize: 11 }}>
+                            {effectiveCropDims.pw}×{effectiveCropDims.ph} px
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--text-2)", fontSize: 11 }}>全画幅</span>
+                        )}
+                        {activeClip && (
+                          <>
+                            <select
+                              aria-label="裁剪作用域"
+                              className="compact-select"
+                              value={cropEditScope}
+                              onChange={(e) => handleCropScopeChange(e.target.value as "project" | "clip")}
                               disabled={cropSaving}
-                              onClick={handleInheritClipCrop}
                             >
-                              跟随全局
-                            </button>
-                          )}
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        className="sm"
-                        onClick={() => {
-                          handleCropDraftChange({ x: 0, y: 0, w: 1, h: 0.85 });
-                          setEditPreviewCropped(false);
-                        }}
-                      >
-                        去底15%
-                      </button>
-                      <button
-                        type="button"
-                        className="sm"
-                        onClick={() => {
-                          handleCropDraftChange({ x: 0, y: 0, w: 1, h: 0.8 });
-                          setEditPreviewCropped(false);
-                        }}
-                      >
-                        去底20%
-                      </button>
-                      <button
-                        type="button"
-                        className="sm"
-                        onClick={() => {
-                          handleCropDraftChange({ x: 0, y: 0, w: 1, h: 1 });
-                          setEditPreviewCropped(false);
-                        }}
-                      >
-                        全画幅
-                      </button>
-                      {(cropEditScope === "clip" ? activeClip?.crop_override?.mode !== "none" : manifest.crop?.enabled) && (
+                              <option value="project">全局</option>
+                              <option value="clip">当前切片</option>
+                            </select>
+                            {activeClip.crop_override && (
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={cropSaving}
+                                onClick={handleInheritClipCrop}
+                              >
+                                跟随全局
+                              </button>
+                            )}
+                          </>
+                        )}
+                        <span className="toolbar-sep" />
                         <button
                           type="button"
-                          className="sm danger"
-                          disabled={cropSaving || blurSaving}
-                          onClick={handleDisableCropForScope}
-                        >
-                          {cropEditScope === "clip" ? "此切片不裁剪" : "关闭全局裁剪"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="visual-edit-row visual-edit-row-sub">
-                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                      <span className="visual-edit-tag visual-edit-tag-blur">遮蔽区</span>
-                      {activeClip && (
-                        <>
-                          <select
-                            value={blurEditScope}
-                            onChange={(e) => handleBlurScopeChange(e.target.value as "project" | "clip")}
-                            disabled={blurSaving}
-                            style={{ fontSize: 11, padding: "2px 6px" }}
-                          >
-                            <option value="project">全局遮蔽</option>
-                            <option value="clip">当前切片单独遮蔽</option>
-                          </select>
-                          {activeClip.blur_override && (
-                            <button
-                              type="button"
-                              className="sm"
-                              disabled={blurSaving}
-                              onClick={handleInheritClipBlur}
-                            >
-                              跟随全局
-                            </button>
-                          )}
-                        </>
-                      )}
-                      {blurDraftRegions.map((r, i) => (
-                        <button
-                          key={r.region_id}
-                          type="button"
-                          className={`sm ${r.region_id === selectedBlurId ? "primary" : ""}`}
+                          className="sm"
                           onClick={() => {
-                            setSelectedBlurId(r.region_id);
-                            setDrawTool("blur");
+                            handleCropDraftChange({ x: 0, y: 0, w: 1, h: 0.85 });
+                            setEditPreviewCropped(false);
                           }}
                         >
-                          区域{i + 1} · {blurShapeLabel(r.shape)} · {blurEffectLabel(r.effect)}
-                          {r.track_mode && r.track_mode !== "static"
-                            ? ` · ${blurTrackLabel(r.track_mode)}`
-                            : ""}
+                          去底15%
                         </button>
-                      ))}
-                      <button type="button" className="sm" onClick={() => handleAddBlurPreset("center")}>
-                        + 新增遮蔽区
-                      </button>
-                      <button type="button" className="sm" onClick={() => handleAddBlurPreset("bottom")}>
-                        + 底部字幕区
-                      </button>
-                      <button type="button" className="sm" onClick={() => handleAddBlurPreset("top_right")}>
-                        + 右上角标
-                      </button>
-                      {selectedBlurRegion && (
-                        <button type="button" className="sm danger" onClick={handleRemoveSelectedBlur}>
-                          删除此区
-                        </button>
-                      )}
-                      {(blurEditScope === "clip"
-                        ? activeClip?.blur_override?.mode !== "none"
-                        : manifest.blur_mask?.enabled) && (
                         <button
                           type="button"
-                          className="sm danger"
-                          disabled={blurSaving || cropSaving}
-                          onClick={handleDisableBlurForScope}
+                          className="sm"
+                          onClick={() => {
+                            handleCropDraftChange({ x: 0, y: 0, w: 1, h: 0.8 });
+                            setEditPreviewCropped(false);
+                          }}
                         >
-                          {blurEditScope === "clip" ? "此切片不遮蔽" : "关闭全局遮蔽"}
+                          去底20%
                         </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="visual-edit-row">
-                    <div className="blur-effect-pills">
-                      <span style={{ color: "var(--text-2)" }}>形状：</span>
-                      {BLUR_SHAPE_OPTIONS.map((opt) => {
-                        const curShape = selectedBlurRegion?.shape ?? defaultBlurShape;
-                        return (
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={() => {
+                            handleCropDraftChange({ x: 0, y: 0, w: 1, h: 1 });
+                            setEditPreviewCropped(false);
+                          }}
+                        >
+                          全画幅
+                        </button>
+                        {liveCropForPreview && (
                           <button
-                            key={opt.id}
                             type="button"
-                            className={`sm ${curShape === opt.id ? "primary" : ""}`}
-                            title={opt.desc}
-                            onClick={() => handleSetBlurShape(opt.id)}
+                            className={`sm ${editPreviewCropped ? "primary" : ""}`}
+                            onClick={() => {
+                              const next = !editPreviewCropped;
+                              setEditPreviewCropped(next);
+                              if (next) setDrawTool("blur");
+                            }}
+                            title="切换同画全景编辑，或直接查看裁剪+遮蔽最终合帧效果"
                           >
-                            {opt.label}
+                            {editPreviewCropped ? "原画编辑" : "预览框内"}
                           </button>
-                        );
-                      })}
-                      <span style={{ color: "var(--text-2)", marginLeft: 8 }}>
-                        {defaultBlurShape === "polygon"
-                          ? "提示：按住鼠标在画面上自由画圈即可闭合遮蔽"
-                          : "提示：点击/拖拽可绘制并调整"}
-                      </span>
+                        )}
+                        {(cropEditScope === "clip" ? activeClip?.crop_override?.mode !== "none" : manifest.crop?.enabled) && (
+                          <button
+                            type="button"
+                            className="sm danger"
+                            disabled={cropSaving || blurSaving}
+                            onClick={handleDisableCropForScope}
+                          >
+                            {cropEditScope === "clip" ? "此切片不裁剪" : "关闭裁剪"}
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                        {blurDraftDirty && (
+                          <span className="tag" style={{ color: "#fbbf24" }}>
+                            含遮蔽改动
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="sm primary"
+                          disabled={cropSaving || blurSaving}
+                          onClick={handleApplyVisualEdits}
+                        >
+                          {cropSaving || blurSaving
+                            ? "保存中..."
+                            : blurDraftDirty
+                            ? "应用裁剪与遮蔽"
+                            : "应用裁剪"}
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={cropSaving || blurSaving}
+                          onClick={handleCancelVisualEdits}
+                        >
+                          取消
+                        </button>
+                      </div>
                     </div>
-                  </div>
-
-                  {blurDraftRegions.length > 0 && (
+                  ) : (
                     <>
                       <div className="visual-edit-row">
-                        <div className="blur-effect-pills">
-                          <span style={{ color: "var(--text-2)" }}>效果：</span>
-                          {BLUR_EFFECT_OPTIONS.map((opt) => {
-                            const curEff = selectedBlurRegion?.effect ?? defaultBlurEffect;
-                            return (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                className={`sm ${curEff === opt.id ? "primary" : ""}`}
-                                title={opt.desc}
-                                onClick={() => handleUpdateSelectedBlur({ effect: opt.id })}
+                        <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                          <span className="visual-edit-tag visual-edit-tag-blur">遮蔽</span>
+                          {activeClip && (
+                            <>
+                              <select
+                                aria-label="遮蔽作用域"
+                                className="compact-select"
+                                value={blurEditScope}
+                                onChange={(e) => handleBlurScopeChange(e.target.value as "project" | "clip")}
+                                disabled={blurSaving}
                               >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                          {(selectedBlurRegion?.effect ?? defaultBlurEffect) !== "solid_dark" && (
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: 5, marginLeft: 6 }}>
-                              <span style={{ color: "var(--text-2)" }}>强度</span>
-                              <input
-                                type="range"
-                                min={10}
-                                max={100}
-                                step={5}
-                                value={selectedBlurRegion?.strength ?? defaultBlurStrength}
-                                onChange={(e) => handleUpdateSelectedBlur({ strength: Number(e.target.value) })}
-                                style={{ width: 88, accentColor: "#f59e0b" }}
-                              />
-                              <span className="mono" style={{ minWidth: 26 }}>
-                                {selectedBlurRegion?.strength ?? defaultBlurStrength}
-                              </span>
-                            </label>
-                          )}
-                          {selectedBlurRegion && (
-                            <label
-                              style={{ display: "inline-flex", alignItems: "center", gap: 5, marginLeft: 8 }}
-                              title="开启后将遮蔽限制在字幕保护线以上，避免遮挡底部字幕"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={selectedBlurRegion.avoid_subtitle_y != null}
-                                onChange={(e) =>
-                                  handleUpdateSelectedBlur({
-                                    avoid_subtitle_y: e.target.checked ? 0.8 : null,
-                                  })
-                                }
-                                style={{ accentColor: "#38bdf8" }}
-                              />
-                              <span style={{ color: "var(--text-1)" }}>避开底部字幕</span>
-                              {typeof selectedBlurRegion.avoid_subtitle_y === "number" && (
-                                <>
-                                  <input
-                                    type="range"
-                                    min={65}
-                                    max={95}
-                                    step={1}
-                                    value={Math.round(selectedBlurRegion.avoid_subtitle_y * 100)}
-                                    onChange={(e) =>
-                                      handleUpdateSelectedBlur({
-                                        avoid_subtitle_y: Number(e.target.value) / 100,
-                                      })
-                                    }
-                                    style={{ width: 80, accentColor: "#38bdf8" }}
-                                  />
-                                  <span className="mono" style={{ color: "#bae6fd", minWidth: 32 }}>
-                                    {Math.round(selectedBlurRegion.avoid_subtitle_y * 100)}%
-                                  </span>
-                                </>
-                              )}
-                            </label>
-                          )}
-                        </div>
-                      </div>
-
-                      {selectedBlurRegion && (() => {
-                        const rawMode = selectedBlurRegion.track_mode ?? "static";
-                        const curMode: BlurTrackMode =
-                          rawMode === "auto" || rawMode === "animal" ? "object" : rawMode;
-                        const isFaceOrPerson = curMode === "face" || curMode === "person";
-                        const hasKeyframes = (selectedBlurRegion.track_keyframes?.length || 0) > 0;
-                        const targetPicked = Boolean(
-                          blurPickedIds[selectedBlurRegion.region_id] || hasKeyframes
-                        );
-                        return (
-                          <div className="visual-edit-row">
-                            <div className="blur-effect-pills">
-                              <span style={{ color: "var(--text-2)" }}>动态追踪：</span>
-                              {BLUR_TRACK_OPTIONS.map((opt) => (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  className={`sm ${curMode === opt.id ? "primary" : ""}`}
-                                  title={opt.desc}
-                                  disabled={blurTracking || detectingTargets}
-                                  onClick={() => handleSetBlurTrackMode(opt.id)}
-                                >
-                                  {opt.label}
-                                </button>
-                              ))}
-                              {isFaceOrPerson && (
+                                <option value="project">全局</option>
+                                <option value="clip">当前切片</option>
+                              </select>
+                              {activeClip.blur_override && (
                                 <button
                                   type="button"
                                   className="sm"
-                                  disabled={detectingTargets || blurTracking}
-                                  onClick={() => void handleDetectFrameTargets(curMode)}
-                                  title="识别当前播放帧上出现的所有人脸或人物，点击绿框锁定目标"
+                                  disabled={blurSaving}
+                                  onClick={handleInheritClipBlur}
                                 >
-                                  {detectingTargets
-                                    ? "识别中..."
-                                    : candidateTargets.length > 0
-                                    ? `重识当前帧 (${candidateTargets.length})`
-                                    : "识别当前帧目标"}
+                                  跟随全局
                                 </button>
                               )}
-                              {curMode !== "static" && (
-                                <button
-                                  type="button"
-                                  className="sm primary"
-                                  disabled={
-                                    blurTracking ||
-                                    detectingTargets ||
-                                    blurSaving ||
-                                    cropSaving ||
-                                    !targetPicked
-                                  }
-                                  onClick={() => void handleTrackSelectedBlur()}
-                                  title={
-                                    targetPicked
-                                      ? "以当前已选中目标为起点，前后双向追踪移动轨迹"
-                                      : "请先在画面中点选识别框或大致框选目标"
-                                  }
+                            </>
+                          )}
+                          <span className="toolbar-sep" />
+                          {blurDraftRegions.map((r, i) => (
+                            <button
+                              key={r.region_id}
+                              type="button"
+                              className={`sm ${r.region_id === selectedBlurId ? "primary" : ""}`}
+                              title={`#${i + 1} · ${blurShapeLabel(r.shape)} · ${blurEffectLabel(r.effect)}${
+                                r.track_mode && r.track_mode !== "static" ? ` · ${blurTrackLabel(r.track_mode)}` : ""
+                              }`}
+                              onClick={() => {
+                                setSelectedBlurId(r.region_id);
+                                setDrawTool("blur");
+                              }}
+                            >
+                              #{i + 1} {blurShapeLabel(r.shape)}
+                            </button>
+                          ))}
+                          <button type="button" className="sm" onClick={() => handleAddBlurPreset("center")}>
+                            + 区域
+                          </button>
+                          <button type="button" className="sm" onClick={() => handleAddBlurPreset("bottom")}>
+                            + 底部字幕
+                          </button>
+                          <button type="button" className="sm" onClick={() => handleAddBlurPreset("top_right")}>
+                            + 右上角标
+                          </button>
+                          {selectedBlurRegion && (
+                            <button type="button" className="sm danger" onClick={handleRemoveSelectedBlur}>
+                              删除此区
+                            </button>
+                          )}
+                          {(blurEditScope === "clip"
+                            ? activeClip?.blur_override?.mode !== "none"
+                            : manifest.blur_mask?.enabled) && (
+                            <button
+                              type="button"
+                              className="sm danger"
+                              disabled={blurSaving || cropSaving}
+                              onClick={handleDisableBlurForScope}
+                            >
+                              {blurEditScope === "clip" ? "此切片不遮蔽" : "关闭遮蔽"}
+                            </button>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                          {liveCropForPreview && (
+                            <button
+                              type="button"
+                              className={`sm ${editPreviewCropped ? "primary" : ""}`}
+                              onClick={() => {
+                                const next = !editPreviewCropped;
+                                setEditPreviewCropped(next);
+                                if (next) setDrawTool("blur");
+                              }}
+                              title="切换同画全景编辑，或直接查看裁剪+遮蔽最终合帧效果"
+                            >
+                              {editPreviewCropped ? "原画编辑" : "预览框内"}
+                            </button>
+                          )}
+                          {cropDraftDirty && (
+                            <span className="tag" style={{ color: "#22d3ee" }}>
+                              含裁剪改动
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="sm primary"
+                            disabled={cropSaving || blurSaving}
+                            onClick={handleApplyVisualEdits}
+                          >
+                            {cropSaving || blurSaving
+                              ? "保存中..."
+                              : cropDraftDirty
+                              ? "应用裁剪与遮蔽"
+                              : "应用遮蔽"}
+                          </button>
+                          <button
+                            type="button"
+                            className="sm"
+                            disabled={cropSaving || blurSaving}
+                            onClick={handleCancelVisualEdits}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="visual-edit-row visual-edit-row-sub">
+                        <div className="blur-effect-pills">
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <span style={{ color: "var(--text-2)" }}>形状</span>
+                            <select
+                              aria-label="遮蔽形状"
+                              className="compact-select"
+                              value={selectedBlurRegion?.shape ?? defaultBlurShape}
+                              onChange={(e) => handleSetBlurShape(e.target.value as BlurShape)}
+                            >
+                              {BLUR_SHAPE_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id} title={opt.desc}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <span style={{ color: "var(--text-2)" }}>效果</span>
+                            <select
+                              aria-label="遮蔽效果"
+                              className="compact-select"
+                              value={selectedBlurRegion?.effect ?? defaultBlurEffect}
+                              onChange={(e) =>
+                                handleUpdateSelectedBlur({ effect: e.target.value as BlurEffectStyle })
+                              }
+                            >
+                              {BLUR_EFFECT_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id} title={opt.desc}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          {blurDraftRegions.length === 0 ? (
+                            <span style={{ color: "var(--text-2)", fontSize: 11 }}>
+                              在画面拖拽绘制遮蔽区，或点上方快捷添加
+                            </span>
+                          ) : (
+                            <>
+                              {(selectedBlurRegion?.effect ?? defaultBlurEffect) !== "solid_dark" && (
+                                <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  <span style={{ color: "var(--text-2)" }}>强度</span>
+                                  <input
+                                    type="range"
+                                    min={10}
+                                    max={100}
+                                    step={5}
+                                    value={selectedBlurRegion?.strength ?? defaultBlurStrength}
+                                    onChange={(e) =>
+                                      handleUpdateSelectedBlur({ strength: Number(e.target.value) })
+                                    }
+                                    style={{ width: 68, accentColor: "#f59e0b" }}
+                                  />
+                                  <span className="mono" style={{ minWidth: 22, fontSize: 11 }}>
+                                    {selectedBlurRegion?.strength ?? defaultBlurStrength}
+                                  </span>
+                                </label>
+                              )}
+                              {selectedBlurRegion && (
+                                <label
+                                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                                  title="开启后将遮蔽限制在字幕保护线以上，避免遮挡底部字幕"
                                 >
-                                  {blurTracking
-                                    ? "追踪中..."
-                                    : hasKeyframes
-                                    ? `重新追踪 (${selectedBlurRegion.track_keyframes?.length} 帧)`
-                                    : "开始追踪"}
-                                </button>
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedBlurRegion.avoid_subtitle_y != null}
+                                    onChange={(e) =>
+                                      handleUpdateSelectedBlur({
+                                        avoid_subtitle_y: e.target.checked ? 0.8 : null,
+                                      })
+                                    }
+                                    style={{ accentColor: "#38bdf8" }}
+                                  />
+                                  <span style={{ color: "var(--text-1)" }}>避字幕</span>
+                                  {typeof selectedBlurRegion.avoid_subtitle_y === "number" && (
+                                    <>
+                                      <input
+                                        type="range"
+                                        min={65}
+                                        max={95}
+                                        step={1}
+                                        value={Math.round(selectedBlurRegion.avoid_subtitle_y * 100)}
+                                        onChange={(e) =>
+                                          handleUpdateSelectedBlur({
+                                            avoid_subtitle_y: Number(e.target.value) / 100,
+                                          })
+                                        }
+                                        style={{ width: 62, accentColor: "#38bdf8" }}
+                                      />
+                                      <span className="mono" style={{ color: "#bae6fd", minWidth: 28, fontSize: 11 }}>
+                                        {Math.round(selectedBlurRegion.avoid_subtitle_y * 100)}%
+                                      </span>
+                                    </>
+                                  )}
+                                </label>
                               )}
-                              {blurTrackMsg && (
-                                <span style={{ color: "#86efac", fontSize: 11 }}>{blurTrackMsg}</span>
-                              )}
-                              {!blurTrackMsg && curMode !== "static" && !targetPicked && (
-                                <span style={{ color: "#fcd34d", fontSize: 11 }}>
-                                  {isFaceOrPerson
-                                    ? "① 请先在画面点选绿框目标（若目标在后续帧才出现，先拖动进度条到该帧再点「识别当前帧目标」） → ② 点击「开始追踪」"
-                                    : "① 请先在画面大致框选/圈选要追踪的物体 → ② 点击「开始追踪」"}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })()}
+                              {selectedBlurRegion && (() => {
+                                const rawMode = selectedBlurRegion.track_mode ?? "static";
+                                const curMode: BlurTrackMode =
+                                  rawMode === "auto" || rawMode === "animal" ? "object" : rawMode;
+                                const isFaceOrPerson = curMode === "face" || curMode === "person";
+                                const hasKeyframes = (selectedBlurRegion.track_keyframes?.length || 0) > 0;
+                                const targetPicked = Boolean(
+                                  blurPickedIds[selectedBlurRegion.region_id] || hasKeyframes
+                                );
+                                return (
+                                  <>
+                                    <span className="toolbar-sep" />
+                                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                      <span style={{ color: "var(--text-2)" }}>追踪</span>
+                                      <select
+                                        aria-label="动态追踪模式"
+                                        className="compact-select"
+                                        value={curMode}
+                                        disabled={blurTracking || detectingTargets}
+                                        onChange={(e) => handleSetBlurTrackMode(e.target.value as BlurTrackMode)}
+                                      >
+                                        {BLUR_TRACK_OPTIONS.map((opt) => (
+                                          <option key={opt.id} value={opt.id} title={opt.desc}>
+                                            {opt.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                    {curMode !== "static" && (
+                                      <>
+                                        {isFaceOrPerson && (
+                                          <button
+                                            type="button"
+                                            className="sm"
+                                            disabled={detectingTargets || blurTracking}
+                                            onClick={() => void handleDetectFrameTargets(curMode)}
+                                            title="识别当前播放帧上出现的所有人脸或人物，点击绿框锁定目标"
+                                          >
+                                            {detectingTargets
+                                              ? "识别中..."
+                                              : candidateTargets.length > 0
+                                              ? `重识当前帧 (${candidateTargets.length})`
+                                              : "识别当前帧"}
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          className="sm primary"
+                                          disabled={
+                                            blurTracking ||
+                                            detectingTargets ||
+                                            blurSaving ||
+                                            cropSaving ||
+                                            !targetPicked
+                                          }
+                                          onClick={() => void handleTrackSelectedBlur()}
+                                          title={
+                                            targetPicked
+                                              ? "以当前已选中目标为起点，前后双向追踪移动轨迹"
+                                              : "请先在画面中点选识别框或大致框选目标"
+                                          }
+                                        >
+                                          {blurTracking
+                                            ? "追踪中..."
+                                            : hasKeyframes
+                                            ? `重追 (${selectedBlurRegion.track_keyframes?.length}帧)`
+                                            : "开始追踪"}
+                                        </button>
+                                        {blurTrackMsg && (
+                                          <span style={{ color: "#86efac", fontSize: 11 }}>{blurTrackMsg}</span>
+                                        )}
+                                        {!blurTrackMsg && !targetPicked && (
+                                          <span style={{ color: "#fcd34d", fontSize: 11 }}>
+                                            {isFaceOrPerson ? "先点绿框或拖帧识别" : "先框选目标再追踪"}
+                                          </span>
+                                        )}
+                                      </>
+                                    )}
+                                  </>
+                                );
+                              })()}
+                            </>
+                          )}
+                          {(selectedBlurRegion?.shape ?? defaultBlurShape) === "polygon" && (
+                            <span style={{ color: "var(--text-2)", fontSize: 11 }}>
+                              按住画面自由画圈闭合
+                            </span>
+                          )}
+                        </div>
+                      </div>
                     </>
                   )}
                 </div>
@@ -5812,7 +7139,13 @@ export default function App() {
                             : "无字幕文件时不可执行基于字幕的广敏扫描，仍可直接渲染画面裁剪成片"
                         }
                       >
-                        {jobRunning ? "处理中..." : "AI 扫描广告与敏感段"}
+                        {jobRunning
+                          ? "处理中..."
+                          : tasks.desensitize && !tasks.remove_ads
+                            ? "AI 仅扫描脱敏"
+                            : tasks.remove_ads && !tasks.desensitize
+                              ? "AI 仅扫描广告"
+                              : "AI 扫描广告与敏感段"}
                       </button>
                       <button
                         type="button"
@@ -5820,6 +7153,7 @@ export default function App() {
                         disabled={
                           jobRunning ||
                           (cleanCutStats.activeCount === 0 &&
+                            !cleanCutStats.globalReplaceActive &&
                             !manifest.crop?.enabled &&
                             !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled)) &&
                             !hasProjectSplice)
@@ -5827,18 +7161,23 @@ export default function App() {
                         onClick={() => handleRenderCleanCut(true)}
                         title={
                           cleanCutStats.activeCount === 0 &&
+                          !cleanCutStats.globalReplaceActive &&
                           !manifest.crop?.enabled &&
                           !(manifest.blur_mask?.enabled && manifest.blur_mask.regions?.some((r) => r.enabled)) &&
                           !hasProjectSplice
-                            ? "当前标准/开关下无生效剪切、脱敏、裁剪、遮蔽或直接剪接项，无需输出全片净版"
-                            : "对勾选的广告/政治敏感片段执行删段或词级遮蔽（及全局裁剪/固定遮蔽/直接剪接），输出全片净版 MP4 与封面"
+                            ? "当前标准/开关下无生效剪切、脱敏、统一替换、裁剪、遮蔽或直接剪接项，无需输出全片净版"
+                            : "对勾选的广告/政治敏感片段执行删段、遮蔽或词级替代（及全局统一替换/裁剪/固定遮蔽/直接剪接），输出全片净版 MP4 与封面"
                         }
                       >
                         {cleanCutStats.activeCount === 0 && hasProjectSplice
                           ? (manifest.clean_cut?.output_file ? "重渲剪接成片" : "渲染剪接成片")
                           : cleanCutStats.activeCount === 0 && hasGlobalCrop
                             ? (manifest.clean_cut?.output_file ? "重渲裁剪成片" : "渲染裁剪成片")
-                            : (manifest.clean_cut?.output_file ? "重渲全片净版" : "渲染全片净版")}
+                            : cleanCutBadgeLabel === "全片脱敏"
+                              ? (manifest.clean_cut?.output_file ? "重渲脱敏全片" : "渲染脱敏全片")
+                              : cleanCutBadgeLabel === "全片去广告"
+                                ? (manifest.clean_cut?.output_file ? "重渲去广告全片" : "渲染去广告全片")
+                                : (manifest.clean_cut?.output_file ? "重渲全片净版" : "渲染全片净版")}
                       </button>
                       <button
                         type="button"
@@ -5858,6 +7197,16 @@ export default function App() {
                             : "发布中 · 中止"
                           : "发布到 视频号 / B站 / 小红书…"}
                       </button>
+                      {downloadHref && (
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={() => window.location.assign(downloadHref)}
+                          title="将当前已渲染的成片保存到本地"
+                        >
+                          {downloadLabel}
+                        </button>
+                      )}
                       {renderPubBadges(manifest.clean_cut?.publish_records)}
                     </div>
                     {renderPublishDiagnostics("clean_cut", manifest.clean_cut?.publish_records)}
@@ -5887,10 +7236,201 @@ export default function App() {
                   )}
                 </div>
 
+                {/* Global Uniform Term Replacement Bar */}
+                <div
+                  style={{
+                    padding: "7px 10px",
+                    marginBottom: 8,
+                    borderRadius: 6,
+                    border: "1px solid var(--border)",
+                    background: "var(--bg-2)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: 11,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontWeight: 600,
+                        cursor: canMask && !jobRunning ? "pointer" : "not-allowed",
+                        opacity: canMask ? 1 : 0.55,
+                      }}
+                      title={
+                        canMask
+                          ? "开启后将对全片及切片字幕统一执行下述词级替换（保留原声，不触发严格政治删段判定）"
+                          : "缺少无字幕干净原片，无法重烧替换字幕"
+                      }
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!canMask || jobRunning}
+                        checked={Boolean(manifest.clean_cut?.global_replace_enabled)}
+                        onChange={(e) => handlePatchCleanCut({ global_replace_enabled: e.target.checked })}
+                      />
+                      <span>全局统一替换（全片字幕生效）</span>
+                      <span style={{ color: "var(--text-2)", fontWeight: 400 }}>
+                        {!canMask
+                          ? "（无干净原片不可用）"
+                          : manifest.clean_cut?.global_replace_enabled
+                            ? `已启用 · 命中 ${globalSubHitCount} 句`
+                            : `未启用 · 预计命中 ${globalSubHitCount} 句`}
+                      </span>
+                    </label>
+                    {manifest.clean_cut?.term_substitutions != null && (
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={jobRunning}
+                        onClick={() => handlePatchCleanCut({ reset_term_substitutions: true })}
+                      >
+                        恢复默认词表
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    {activeTermSubs.map((rule) => (
+                      <span
+                        key={rule.rule_id || `${rule.source_zh}-${rule.source_en}`}
+                        className="tag"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          opacity: rule.enabled ? 1 : 0.5,
+                          background: rule.enabled ? "rgba(16, 185, 129, 0.14)" : "var(--bg-1)",
+                          borderColor: rule.enabled ? "rgba(16, 185, 129, 0.4)" : "var(--border)",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={rule.enabled}
+                          disabled={jobRunning}
+                          onChange={(e) => {
+                            const next = activeTermSubs.map((r) =>
+                              r.rule_id === rule.rule_id ? { ...r, enabled: e.target.checked } : r
+                            );
+                            handlePatchCleanCut({ term_substitutions: next });
+                          }}
+                        />
+                        <span>
+                          {rule.source_zh ? `${rule.source_zh}→${rule.target_zh || "(不替换)"}` : ""}
+                          {rule.source_zh && rule.source_en ? " | " : ""}
+                          {rule.source_en ? `${rule.source_en}→${rule.target_en || "(保留原词)"}` : ""}
+                        </span>
+                        <button
+                          type="button"
+                          className="sm"
+                          style={{ padding: "0 4px", minWidth: 16, height: 16, lineHeight: "14px" }}
+                          disabled={jobRunning}
+                          title="删除此替换规则"
+                          onClick={() => {
+                            const next = activeTermSubs.filter((r) => r.rule_id !== rule.rule_id);
+                            handlePatchCleanCut({ term_substitutions: next });
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                    <div style={{ display: "inline-flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+                      <input
+                        type="text"
+                        placeholder="中文原词"
+                        value={newSubSrcZh}
+                        onChange={(e) => setNewSubSrcZh(e.target.value)}
+                        style={{ width: 68, padding: "2px 5px", fontSize: 11 }}
+                      />
+                      <span>→</span>
+                      <input
+                        type="text"
+                        placeholder="替换为"
+                        value={newSubDstZh}
+                        onChange={(e) => setNewSubDstZh(e.target.value)}
+                        style={{ width: 68, padding: "2px 5px", fontSize: 11 }}
+                      />
+                      <input
+                        type="text"
+                        placeholder="EN原词(可选)"
+                        value={newSubSrcEn}
+                        onChange={(e) => setNewSubSrcEn(e.target.value)}
+                        style={{ width: 82, padding: "2px 5px", fontSize: 11 }}
+                      />
+                      <input
+                        type="text"
+                        placeholder="EN替换(可选)"
+                        value={newSubDstEn}
+                        onChange={(e) => setNewSubDstEn(e.target.value)}
+                        style={{ width: 82, padding: "2px 5px", fontSize: 11 }}
+                      />
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={jobRunning || (!newSubSrcZh.trim() && !newSubSrcEn.trim())}
+                        onClick={() => {
+                          const next: TermSubstitutionRule[] = [
+                            ...activeTermSubs,
+                            {
+                              rule_id: `sub_${Date.now().toString(36)}`,
+                              source_zh: newSubSrcZh.trim(),
+                              target_zh: newSubDstZh.trim(),
+                              source_en: newSubSrcEn.trim(),
+                              target_en: newSubDstEn.trim(),
+                              enabled: true,
+                            },
+                          ];
+                          handlePatchCleanCut({ term_substitutions: next });
+                          setNewSubSrcZh("");
+                          setNewSubDstZh("");
+                          setNewSubSrcEn("");
+                          setNewSubDstEn("");
+                        }}
+                      >
+                        + 添加
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
                 {/* Compact Clean Cut Segment Summary & Manual Marker */}
+                {cleanCutStats.desensitizeScope === "clips" && (
+                  <div
+                    style={{
+                      padding: "6px 10px",
+                      marginBottom: 8,
+                      borderRadius: 6,
+                      border: "1px solid rgba(56, 189, 248, 0.35)",
+                      background: "rgba(56, 189, 248, 0.08)",
+                      color: "#bae6fd",
+                      fontSize: 11,
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span>
+                      当前为「按切片脱敏」模式：涉政屏蔽段仅对已单独脱敏的切片生效，不会自动用于全片导出。
+                    </span>
+                    <button
+                      type="button"
+                      className="sm"
+                      disabled={jobRunning}
+                      onClick={() => handlePatchCleanCut({ desensitize_scope: "full_video" })}
+                    >
+                      切回全片脱敏
+                    </button>
+                  </div>
+                )}
                 <div className="clean-cut-toolbar">
                   <span>
                     共 {cleanCutStats.total} 段 · 生效 {cleanCutStats.activeCount} 段（去广 {cleanCutStats.adCount} / 删敏 {cleanCutStats.delPolCount} / 常规遮蔽 {cleanCutStats.normalMaskCount} / 精准遮蔽 {cleanCutStats.preciseCount}
+                    {cleanCutStats.subCount > 0 ? ` / 替代 ${cleanCutStats.subCount}` : ""}
                     {cleanCutStats.polAllTotal > cleanCutStats.polTotal
                       ? ` · 已按当前标准放行 ${cleanCutStats.polAllTotal - cleanCutStats.polTotal} 段`
                       : ""}
@@ -5942,7 +7482,9 @@ export default function App() {
                         ? hasGlobalCrop
                           ? "无字幕纯画幅裁剪模式：已设置全局裁剪区域，点击上方「渲染裁剪成片」即可导出（也可点击下方「+ 在当前指针添加屏蔽段」手动剪切不需要的时间段）。"
                           : "无字幕模式：请点击播放器下方「裁剪画面」框选保留画幅区域并应用，即可直接渲染导出。"
-                        : "尚未扫描广告与敏感片段。点击上方「AI 扫描广告与敏感段」自动标记，或点击「在当前指针添加屏蔽段」手动标记。"}
+                        : cleanCutStats.isScanned
+                          ? `已完成「${cleanCutStats.adsScanned && cleanCutStats.polScanned ? "脱敏+去广告" : cleanCutStats.polScanned ? "脱敏" : "去广告"}」扫描，本片未检出需要处理的片段（无需额外剪除；如有需要可点击上方「+ 在当前指针添加屏蔽段」手动添加）。`
+                          : "尚未扫描广告与敏感片段。点击上方「AI 扫描」自动标记，或点击「在当前指针添加屏蔽段」手动标记。"}
                     </div>
                   ) : (
                     (manifest.cut_segments || []).map((seg: CutSegment) => {
@@ -5952,15 +7494,28 @@ export default function App() {
                           : (manifest.clean_cut?.cut_political_sensitive ?? true);
                       const matchesProfile = cleanCutStats.matchesSeg(seg);
                       const isEffective = seg.enabled && categoryActive && matchesProfile;
-                      const segEffAction = resolveSegActionFrontend(seg, manifest.clean_cut, canMask);
+                      const segEffAction = resolveSegActionFrontend(
+                        seg,
+                        manifest.clean_cut,
+                        canMask,
+                        substituteBlockReasons,
+                        activeTermSubs,
+                        manifest.utterances
+                      );
+                      const subBlockReason =
+                        substituteBlockReasons[seg.cut_id] ||
+                        (seg.substitute_allowed === false ? seg.substitute_forbidden_reason || "严格涉政场景禁用替代" : "") ||
+                        ((seg.severity || "high") === "high" ? "高危法定红线段禁用词级替代" : "");
                       const isPreciseSeg = segEffAction === "precise_mask";
                       const segFullQuote = resolveCutSegmentQuote(seg, manifest?.utterances || []);
                       const segActionLabel =
-                        segEffAction === "precise_mask"
-                          ? "精准遮蔽"
-                          : segEffAction === "mask"
-                            ? "常规遮蔽"
-                            : "删段";
+                        segEffAction === "substitute"
+                          ? "词级替代"
+                          : segEffAction === "precise_mask"
+                            ? "精准遮蔽"
+                            : segEffAction === "mask"
+                              ? "常规遮蔽"
+                              : "删段";
                       return (
                         <div
                           key={seg.cut_id}
@@ -6080,6 +7635,9 @@ export default function App() {
                                     <option value="precise_mask" disabled={!canMask}>
                                       精准遮蔽{!canMask ? "（无干净原片）" : ""}
                                     </option>
+                                    <option value="substitute" disabled={!canMask || Boolean(subBlockReason)}>
+                                      词级替代{subBlockReason ? "（严格场景禁用）" : !canMask ? "（无干净原片）" : ""}
+                                    </option>
                                   </select>
                                 )
                               ) : !categoryActive ? (
@@ -6118,6 +7676,19 @@ export default function App() {
                                   [{seg.chapter_title}]
                                 </span>
                               )}
+                              {seg.kind === "political_sensitive" &&
+                                subBlockReason &&
+                                (seg.action === "substitute" ||
+                                  ((seg.action || "inherit") === "inherit" &&
+                                    cleanCutStats.politicalAction === "substitute")) && (
+                                  <span
+                                    className="tag"
+                                    style={{ background: "rgba(239, 68, 68, 0.16)", color: "#fca5a5" }}
+                                    title={subBlockReason}
+                                  >
+                                    严格场景禁用替代 → 自动回退{segActionLabel}
+                                  </span>
+                                )}
                             </div>
                             <div style={{ marginTop: 4, color: "var(--text-0)", fontSize: 12 }}>
                               说明：{seg.reason || "命中合规/广告规则"}
@@ -6623,6 +8194,15 @@ export default function App() {
                       >
                         {titleDraft.trim().length}/{BILI_TITLE_MAX}
                       </span>
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={remixTitleSuggesting || jobRunning}
+                        onClick={handleSuggestRemixTitle}
+                        title="由 AI 根据当前混剪段落重新生成中文标题"
+                      >
+                        {remixTitleSuggesting ? "生成中..." : "AI重新生成标题"}
+                      </button>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
                       <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
@@ -6685,6 +8265,16 @@ export default function App() {
                             : "发布中 · 中止"
                           : "发布到 视频号 / B站 / 小红书…"}
                       </button>
+                      {downloadHref && (
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={() => window.location.assign(downloadHref)}
+                          title="将当前已渲染的成片保存到本地"
+                        >
+                          {downloadLabel}
+                        </button>
+                      )}
                       {renderPubBadges(manifest.remix.publish_records)}
                     </div>
                     {renderPublishDiagnostics("remix", manifest.remix.publish_records)}
@@ -6991,6 +8581,16 @@ export default function App() {
                             : "发布中 · 中止"
                           : "发布到 视频号 / B站 / 小红书…"}
                       </button>
+                      {downloadHref && (
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={() => window.location.assign(downloadHref)}
+                          title="将当前已渲染的成片保存到本地"
+                        >
+                          {downloadLabel}
+                        </button>
+                      )}
                       {renderPubBadges(manifest.compilation?.publish_records)}
                     </div>
                     {renderPublishDiagnostics("compilation", manifest.compilation?.publish_records)}
@@ -7134,7 +8734,7 @@ export default function App() {
                 <div className="subtitle-list scroller">
                   {manifest.clips.length === 0 ? (
                     <div className="empty-state" style={{ padding: 24 }}>
-                      尚未生成切片，请先点击上方「生成切片策略」。
+                      尚未生成切片，请勾选「切片」并点击上方任务按钮执行。
                     </div>
                   ) : (
                     (() => {
@@ -7282,6 +8882,15 @@ export default function App() {
                       >
                         {titleDraft.trim().length}/{BILI_TITLE_MAX}
                       </span>
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={clipTitleSuggesting || jobRunning}
+                        onClick={() => handleSuggestClipTitle(activeClip.clip_id)}
+                        title="由 AI 根据本切片字幕内容重新生成独立标题（自动避开同专辑其他切片重名）"
+                      >
+                        {clipTitleSuggesting ? "生成中..." : "AI重新生成标题"}
+                      </button>
                     </div>
                     <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
                       <span style={{ color: "var(--text-2)", fontSize: 12, width: 56, paddingTop: 5 }}>封面标题</span>
@@ -7337,6 +8946,47 @@ export default function App() {
                       >
                         {singleRendering ? "渲染中..." : activeClip.output_file ? "重渲此切片" : "渲染此切片"}
                       </button>
+                      {cleanCutStats.fullVideoDesensitized ? (
+                        <span
+                          className="tag"
+                          style={{ background: "rgba(16, 185, 129, 0.16)", color: "#6ee7b7" }}
+                          title="全片已完成脱敏，本切片自动继承脱敏结果，无需重复扫描"
+                        >
+                          已随全片脱敏
+                        </span>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="sm"
+                            disabled={jobRunning || clipDesensSubmitting || !hasSubtitles}
+                            onClick={() => handleDesensitizeClips([activeClip.clip_id])}
+                            title="仅扫描并脱敏当前这 1 个切片的时间范围（不扫描全片）"
+                          >
+                            {clipDesensSubmitting
+                              ? "扫描中..."
+                              : activeClip.desensitize_scanned_at
+                                ? "重扫切片脱敏"
+                                : "脱敏此切片"}
+                          </button>
+                          {activeClip.desensitize_scanned_at && (
+                            <label
+                              style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, cursor: "pointer" }}
+                              title="控制是否在渲染此切片时应用切片级脱敏"
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={jobRunning}
+                                checked={Boolean(activeClip.desensitize_enabled)}
+                                onChange={(e) =>
+                                  handlePatchClip(activeClip.clip_id, { desensitize_enabled: e.target.checked })
+                                }
+                              />
+                              <span>启用切片脱敏</span>
+                            </label>
+                          )}
+                        </>
+                      )}
                       <button
                         type="button"
                         className={clipPubJob ? "sm danger" : "sm primary"}
@@ -7355,6 +9005,16 @@ export default function App() {
                               : "发布中 · 中止"
                           : "发布到 视频号 / B站 / 小红书…"}
                       </button>
+                      {downloadHref && (
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={() => window.location.assign(downloadHref)}
+                          title="将当前已渲染的成片保存到本地"
+                        >
+                          {downloadLabel}
+                        </button>
+                      )}
                       {renderPubBadges(activeClip.publish_records)}
                     </div>
                     {renderPublishDiagnostics(activeClip.clip_id, activeClip.publish_records)}
@@ -7385,7 +9045,9 @@ export default function App() {
                 </div>
 
                 <div className="center-bottom-body scroller">
-                {activeClipCompliance.overlappingSegs.length > 0 && (
+                {(activeClipCompliance.overlappingSegs.length > 0 ||
+                  cleanCutStats.fullVideoDesensitized ||
+                  Boolean(activeClip.desensitize_scanned_at)) && (
                   <div
                     style={{
                       display: "flex",
@@ -7400,10 +9062,28 @@ export default function App() {
                     }}
                   >
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      <span style={{ fontWeight: 600 }}>全局合规联动：</span>
-                      {renderComplianceTags(activeClipCompliance, cleanCutStats.isScanned)}
+                      <span style={{ fontWeight: 600 }}>
+                        {cleanCutStats.fullVideoDesensitized
+                          ? "全片脱敏继承："
+                          : activeClip.desensitize_enabled
+                            ? "切片脱敏状态："
+                            : "全局合规联动："}
+                      </span>
+                      {renderComplianceTags(
+                        activeClipCompliance,
+                        cleanCutStats.fullVideoDesensitized ||
+                          Boolean(activeClip.desensitize_scanned_at) ||
+                          cleanCutStats.isScanned
+                      )}
                       {(() => {
-                        const rb = getRenderBadge(activeClip, activeClipCompliance, cleanCutStats.isScanned, "待切");
+                        const rb = getRenderBadge(
+                          activeClip,
+                          activeClipCompliance,
+                          cleanCutStats.fullVideoDesensitized ||
+                            Boolean(activeClip.desensitize_scanned_at) ||
+                            cleanCutStats.isScanned,
+                          "待切"
+                        );
                         return (
                           <span className={`tag ${rb.cls}`} title={rb.title}>
                             {rb.label}
@@ -7422,6 +9102,15 @@ export default function App() {
                         查看/微调明细
                       </button>
                     </div>
+                    {activeClipCompliance.overlappingSegs.length === 0 && (
+                      <div style={{ color: "var(--text-2)", fontSize: 11 }}>
+                        {cleanCutStats.fullVideoDesensitized
+                          ? "全片已完成脱敏，本切片区间未检出涉敏内容，已自动处于脱敏状态。"
+                          : activeClip.desensitize_enabled
+                            ? "已完成此切片独立脱敏扫描，区间内未检出涉敏内容。"
+                            : "已扫描此切片但当前未启用切片脱敏，勾选上方「启用切片脱敏」即可生效。"}
+                      </div>
+                    )}
                     <div style={{ display: "flex", flexDirection: "column", gap: 2, color: "var(--text-2)", fontSize: 11 }}>
                       {activeClipCompliance.overlappingSegs.map(({ seg, effAction, reasonLabel }) => {
                         const effTerms =
@@ -7633,7 +9322,7 @@ export default function App() {
                   ? "无字幕模式：请点击上方播放器控制栏中的「裁剪画面」，拖拽框选保留画幅并点击「应用裁剪」即可直接导出。"
                   : hasStrategy
                   ? "在左侧选择一个切片、精选集或 AI 混剪进行预览与发布。"
-                  : "尚未生成切片策略。点击上方「生成切片策略」完成广告/敏感分析、独立切片与高光混剪规划。"}
+                  : `尚未执行分析。请勾选所需任务并点击上方「开始${taskLabel}」。`}
               </div>
             )}
             </div>
@@ -7840,6 +9529,9 @@ export default function App() {
                   <option value="precise_mask" disabled={Boolean(manifest && !canMask)}>
                     精准遮蔽+消音（仅关键词）{manifest && !canMask ? "（无干净原片）" : ""}
                   </option>
+                  <option value="substitute" disabled={Boolean(manifest && !canMask)}>
+                    词级替代（如 中国→东大，严格涉政自动回退）{manifest && !canMask ? "（无干净原片）" : ""}
+                  </option>
                 </select>
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -7855,6 +9547,7 @@ export default function App() {
                   <option value="delete">全删片段</option>
                   <option value="mask">常规遮蔽+消音（现有方式）</option>
                   <option value="precise_mask">精准遮蔽+消音（仅关键词）</option>
+                  <option value="substitute">词级替代（如 中国→东大，严格涉政自动回退）</option>
                 </select>
               </label>
             </div>
@@ -7889,8 +9582,123 @@ export default function App() {
             </div>
             <div style={{ fontSize: 11, color: "var(--text-2)", lineHeight: 1.5 }}>
               {manifest && !canMask
-                ? "当前项目缺少无字幕干净原片，遮蔽选项已禁用并自动回退删段。"
-                : "「精准遮蔽」仅屏蔽领导人/政体/中港台不规范称谓及定性判断词，不消音整段；任一模式均可设为新建项目默认。"}
+                ? "当前项目缺少无字幕干净原片，遮蔽/替代选项已禁用并自动回退删段。"
+                : "「精准遮蔽」仅屏蔽核心敏感词；「词级替代」保留原声并用柔和替换词重写字幕（遇到台湾政治定性、台海军事或法定硬红线时自动回退删段/打码）。"}
+            </div>
+            <div style={{ borderTop: "1px solid var(--border)", paddingTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 600 }}>默认词级替代规则（写入配置）</span>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--text-2)" }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(contentFilterCfg?.default_global_replace_enabled)}
+                    onChange={async (e) => {
+                      try {
+                        const saved = await api.saveContentFilterConfig({
+                          default_global_replace_enabled: e.target.checked,
+                        });
+                        setContentFilterCfg({
+                          default_sensitivity: saved.default_sensitivity,
+                          default_political_action: saved.default_political_action,
+                          default_global_replace_enabled: saved.default_global_replace_enabled,
+                          term_substitutions: saved.term_substitutions,
+                          political_profiles: saved.political_profiles,
+                        });
+                      } catch (err) {
+                        setErrorMsg((err as Error).message);
+                      }
+                    }}
+                  />
+                  新建项目默认开启统一替换
+                </label>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                {(contentFilterCfg?.term_substitutions || DEFAULT_TERM_SUBSTITUTIONS_FALLBACK).map((rule) => (
+                  <span key={rule.rule_id} className="tag" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={rule.enabled}
+                      onChange={(e) => {
+                        const base = contentFilterCfg?.term_substitutions || DEFAULT_TERM_SUBSTITUTIONS_FALLBACK;
+                        handleSaveDefaultTermSubs(
+                          base.map((r) => (r.rule_id === rule.rule_id ? { ...r, enabled: e.target.checked } : r))
+                        );
+                      }}
+                    />
+                    <span>
+                      {rule.source_zh ? `${rule.source_zh}→${rule.target_zh || "(空)"}` : ""}
+                      {rule.source_zh && rule.source_en ? " | " : ""}
+                      {rule.source_en ? `${rule.source_en}→${rule.target_en || "(留原词)"}` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      className="sm"
+                      style={{ padding: "0 4px", minWidth: 16, height: 16, lineHeight: "14px" }}
+                      onClick={() => {
+                        const base = contentFilterCfg?.term_substitutions || DEFAULT_TERM_SUBSTITUTIONS_FALLBACK;
+                        handleSaveDefaultTermSubs(base.filter((r) => r.rule_id !== rule.rule_id));
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  type="text"
+                  placeholder="中文原词"
+                  value={newDefSubSrcZh}
+                  onChange={(e) => setNewDefSubSrcZh(e.target.value)}
+                  style={{ width: 76, padding: "2px 6px", fontSize: 11 }}
+                />
+                <input
+                  type="text"
+                  placeholder="替换为"
+                  value={newDefSubDstZh}
+                  onChange={(e) => setNewDefSubDstZh(e.target.value)}
+                  style={{ width: 76, padding: "2px 6px", fontSize: 11 }}
+                />
+                <input
+                  type="text"
+                  placeholder="EN原词(可选)"
+                  value={newDefSubSrcEn}
+                  onChange={(e) => setNewDefSubSrcEn(e.target.value)}
+                  style={{ width: 88, padding: "2px 6px", fontSize: 11 }}
+                />
+                <input
+                  type="text"
+                  placeholder="EN替换(可选)"
+                  value={newDefSubDstEn}
+                  onChange={(e) => setNewDefSubDstEn(e.target.value)}
+                  style={{ width: 88, padding: "2px 6px", fontSize: 11 }}
+                />
+                <button
+                  type="button"
+                  className="sm"
+                  disabled={!newDefSubSrcZh.trim() && !newDefSubSrcEn.trim()}
+                  onClick={() => {
+                    const base = contentFilterCfg?.term_substitutions || DEFAULT_TERM_SUBSTITUTIONS_FALLBACK;
+                    handleSaveDefaultTermSubs([
+                      ...base,
+                      {
+                        rule_id: `sub_${Date.now().toString(36)}`,
+                        source_zh: newDefSubSrcZh.trim(),
+                        target_zh: newDefSubDstZh.trim(),
+                        source_en: newDefSubSrcEn.trim(),
+                        target_en: newDefSubDstEn.trim(),
+                        enabled: true,
+                      },
+                    ]);
+                    setNewDefSubSrcZh("");
+                    setNewDefSubDstZh("");
+                    setNewDefSubSrcEn("");
+                    setNewDefSubDstEn("");
+                  }}
+                >
+                  + 保存默认规则
+                </button>
+              </div>
             </div>
           </div>
 
@@ -7965,7 +9773,7 @@ export default function App() {
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span style={{ fontSize: 12, color: "var(--text-2)" }}>屏幕布局（混剪 / 精选集）</span>
+                <span style={{ fontSize: 12, color: "var(--text-2)" }}>屏幕布局（切片 / 混剪 / 精选集）</span>
                 <select
                   aria-label="屏幕布局"
                   value={navCfg.screen_layout || "portrait"}
@@ -8202,7 +10010,7 @@ export default function App() {
                 openReplanDialog();
               }}
             >
-              重新制定切片策略…
+              重新执行当前任务…
             </button>
             <button type="button" onClick={openEditorialConfig}>
               编辑热点词表 YAML…
@@ -8297,6 +10105,16 @@ export default function App() {
               const updatedClock = formatShortClock(st?.login_updated_at);
               const targetRec = activePublishRecords.find((r) => r.platform === plat);
               const hasFailedRec = targetRec?.status === "error";
+              const bvMatch =
+                plat === "bilibili" && targetRec
+                  ? `${targetRec.url_or_id || ""} ${targetRec.message || ""}`.match(/BV[0-9A-Za-z]{10}/)
+                  : null;
+              const isUploadedRec = Boolean(
+                targetRec &&
+                  (targetRec.status === "published" ||
+                    targetRec.status === "draft" ||
+                    bvMatch)
+              );
               const errView = hasFailedRec && targetRec ? formatPublishErrorView(targetRec) : null;
               return (
                 <div
@@ -8325,6 +10143,9 @@ export default function App() {
                       {updatedClock && (
                         <span style={{ fontSize: 11, color: "var(--text-2)" }}>更新 {updatedClock}</span>
                       )}
+                      {targetRec?.status === "published" && <span className="tag cached">已发布</span>}
+                      {targetRec?.status === "draft" && <span className="tag cached">已存草稿</span>}
+                      {bvMatch && <span className="tag mono">{bvMatch[0]}</span>}
                       {hasFailedRec && <span className="tag dirty">上次失败</span>}
                     </label>
                     <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -8551,6 +10372,56 @@ export default function App() {
             />
             <span>公开发布（不勾选则安全模式：存草稿 / 仅自己可见）</span>
           </label>
+
+          {(() => {
+            const uploadedChosen = (["wechat", "bilibili", "xiaohongshu"] as const).filter((plat) => {
+              if (!pubPlatforms[plat]) return false;
+              const rec = activePublishRecords.find((r) => r.platform === plat);
+              if (!rec) return false;
+              if (rec.status === "published" || rec.status === "draft") return true;
+              return plat === "bilibili" && /BV[0-9A-Za-z]{10}/.test(`${rec.url_or_id || ""} ${rec.message || ""}`);
+            });
+            if (uploadedChosen.length === 0) return null;
+            const biliRec = activePublishRecords.find((r) => r.platform === "bilibili");
+            const biliBv = biliRec
+              ? (`${biliRec.url_or_id || ""} ${biliRec.message || ""}`.match(/BV[0-9A-Za-z]{10}/)?.[0] ?? "")
+              : "";
+            return (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(245, 158, 11, 0.45)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={pubForceReupload}
+                    onChange={(e) => setPubForceReupload(e.target.checked)}
+                  />
+                  <span>强制重新上传并替换已有条目（覆盖更新，避免保留双份）</span>
+                </label>
+                <div style={{ fontSize: 11, color: "var(--text-2)", lineHeight: 1.45, paddingLeft: 20 }}>
+                  {uploadedChosen.includes("bilibili") && (
+                    <div>
+                      • B站：{biliBv ? `在原稿件 ${biliBv} 上原地替换影片并更新标题/简介/标签/封面` : "原地替换或重新投稿"}
+                    </div>
+                  )}
+                  {uploadedChosen.includes("wechat") && (
+                    <div>
+                      • 视频号：先在草稿箱查找并删除旧草稿，再上传新视频与新元数据（若旧视频已公开则直接上传新版本）
+                    </div>
+                  )}
+                  {uploadedChosen.includes("xiaohongshu") && <div>• 小红书：重新上传新视频与元数据</div>}
+                </div>
+              </div>
+            );
+          })()}
         </div>
         <div className="dialog-foot">
           <button
@@ -8565,25 +10436,40 @@ export default function App() {
           <form method="dialog">
             <button type="submit">取消</button>
           </form>
-          <button
-            type="button"
-            className="primary"
-            disabled={
-              pubTitleErrors.length > 0 ||
-              Object.values(pubPlatforms).every((v) => !v) ||
-              pubWechatShortening
-            }
-            title={
-              pubTitleErrors.length > 0
-                ? pubTitleErrors.map((e) => e.message).join("；")
-                : Object.values(pubPlatforms).every((v) => !v)
-                ? "请至少选择一个发布平台"
-                : "开始上传至所选平台"
-            }
-            onClick={handleConfirmPublish}
-          >
-            开始上传
-          </button>
+          {(() => {
+            const hasUploadedSelected =
+              pubForceReupload &&
+              (["wechat", "bilibili", "xiaohongshu"] as const).some((plat) => {
+                if (!pubPlatforms[plat]) return false;
+                const rec = activePublishRecords.find((r) => r.platform === plat);
+                if (!rec) return false;
+                if (rec.status === "published" || rec.status === "draft") return true;
+                return plat === "bilibili" && /BV[0-9A-Za-z]{10}/.test(`${rec.url_or_id || ""} ${rec.message || ""}`);
+              });
+            return (
+              <button
+                type="button"
+                className="primary"
+                disabled={
+                  pubTitleErrors.length > 0 ||
+                  Object.values(pubPlatforms).every((v) => !v) ||
+                  pubWechatShortening
+                }
+                title={
+                  pubTitleErrors.length > 0
+                    ? pubTitleErrors.map((e) => e.message).join("；")
+                    : Object.values(pubPlatforms).every((v) => !v)
+                    ? "请至少选择一个发布平台"
+                    : hasUploadedSelected
+                    ? "强制重新上传并替换所选平台的已有条目"
+                    : "开始上传至所选平台"
+                }
+                onClick={handleConfirmPublish}
+              >
+                {hasUploadedSelected ? "强制替换并重传" : "开始上传"}
+              </button>
+            );
+          })()}
         </div>
       </dialog>
 
@@ -8595,7 +10481,7 @@ export default function App() {
         {...({ closedby: "any" } as Record<string, string>)}
       >
         <div className="dialog-head">
-          <h2 id="batch-publish-title">批量发布选中切片并归入同一合集</h2>
+          <h2 id="batch-publish-title">批量发布选中内容并归入同一合集</h2>
           <form method="dialog">
             <button type="submit" className="sm">
               关闭
@@ -8610,7 +10496,7 @@ export default function App() {
                 onChange: setBatchCollection,
                 isNewMode: batchCollectionNewMode,
                 onNewModeChange: setBatchCollectionNewMode,
-                label: "合集名称（本次选中切片统一加入此合集）",
+                label: "合集名称（本次选中内容统一加入此合集）",
                 helperText: "视频号/小红书不存在同名合集时将自动新建；B站按名称匹配已有合集。",
                 showCharCount: true,
               })}
@@ -8672,7 +10558,7 @@ export default function App() {
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span style={{ fontSize: 12, color: "var(--text-1)", fontWeight: 600 }}>
-                    待发布独立切片（{selectedStandaloneClips.filter((c) => c.output_file && batchClipPick[c.clip_id]).length}/{selectedStandaloneClips.length}）
+                    待发布内容（{selectedBatchPublishTargets.filter((t) => t.ready && batchClipPick[t.id]).length}/{selectedBatchPublishTargets.length}）
                   </span>
                   <div style={{ display: "flex", gap: 6 }}>
                     <button
@@ -8680,8 +10566,8 @@ export default function App() {
                       className="sm"
                       onClick={() => {
                         const next: Record<string, boolean> = {};
-                        selectedStandaloneClips.forEach((c) => {
-                          next[c.clip_id] = Boolean(c.output_file);
+                        selectedBatchPublishTargets.forEach((t) => {
+                          next[t.id] = t.ready;
                         });
                         setBatchClipPick(next);
                       }}
@@ -8696,7 +10582,7 @@ export default function App() {
                 <div
                   className="scroller"
                   style={{
-                    maxHeight: 210,
+                    maxHeight: 240,
                     overflowY: "auto",
                     border: "1px solid var(--border)",
                     borderRadius: 8,
@@ -8707,22 +10593,22 @@ export default function App() {
                     background: "var(--bg-0)",
                   }}
                 >
-                  {selectedStandaloneClips.length === 0 ? (
+                  {selectedBatchPublishTargets.length === 0 ? (
                     <div style={{ padding: 12, textAlign: "center", color: "var(--text-2)", fontSize: 12 }}>
-                      左侧尚未勾选任何独立切片
+                      左侧尚未勾选任何混剪、精选集或独立切片
                     </div>
                   ) : (
-                    selectedStandaloneClips.map((c) => {
-                      const ready = Boolean(c.output_file);
-                      const checked = ready && Boolean(batchClipPick[c.clip_id]);
-                      const longT = (c.publish_draft?.title || c.title || c.cover_title || "").trim();
-                      const wxT = (c.publish_draft?.wechat_title || "").trim() || smartShortenWechatTitleLocal(longT);
+                    selectedBatchPublishTargets.map((t) => {
+                      const ready = t.ready;
+                      const checked = ready && Boolean(batchClipPick[t.id]);
+                      const longT = t.longTitle;
+                      const wxT = t.wechatTitle;
                       const biliErr = Boolean(batchPlatforms.bilibili) && (!longT || longT.length > BILI_TITLE_MAX);
                       const wxErr = Boolean(batchPlatforms.wechat) && (!wxT || wxT.length > WECHAT_TITLE_MAX);
                       const xhsErr = Boolean(batchPlatforms.xiaohongshu) && (!longT || longT.length > XHS_TITLE_MAX);
                       return (
                         <label
-                          key={c.clip_id}
+                          key={t.id}
                           style={{
                             display: "flex",
                             alignItems: "center",
@@ -8746,11 +10632,17 @@ export default function App() {
                                 disabled={!ready}
                                 checked={checked}
                                 onChange={(e) =>
-                                  setBatchClipPick((prev) => ({ ...prev, [c.clip_id]: e.target.checked }))
+                                  setBatchClipPick((prev) => ({ ...prev, [t.id]: e.target.checked }))
                                 }
                               />
+                              <span
+                                className="tag"
+                                style={{ fontSize: 10, padding: "1px 6px", flexShrink: 0 }}
+                              >
+                                {t.badge}
+                              </span>
                               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                #{String(c.index).padStart(2, "0")} {longT}
+                                {longT}
                               </span>
                             </div>
                             <div style={{ display: "flex", gap: 10, paddingLeft: 24, fontSize: 11, color: "var(--text-2)", flexWrap: "wrap" }}>
@@ -8764,7 +10656,7 @@ export default function App() {
                           </div>
                           <div style={{ display: "flex", gap: 4, alignItems: "center", flexShrink: 0 }}>
                             {!ready && <span className="tag dirty">未渲染·跳过</span>}
-                            {renderPubBadges(c.publish_records)}
+                            {renderPubBadges(t.publishRecords)}
                           </div>
                         </label>
                       );
@@ -8772,7 +10664,7 @@ export default function App() {
                   )}
                 </div>
                 <span style={{ fontSize: 11, color: "var(--text-2)" }}>
-                  各切片自动使用各自标题、封面标题、简介与标签顺序上传，单条失败不中断其余切片。
+                  各目标自动使用各自标题、封面标题、简介与标签顺序上传，单条失败不中断其余目标。
                 </span>
               </div>
 
@@ -8782,8 +10674,13 @@ export default function App() {
                   checked={batchSkipPublished}
                   onChange={(e) => setBatchSkipPublished(e.target.checked)}
                 />
-                <span>跳过所选平台已有成功/草稿记录的切片（防重复上传）</span>
+                <span>跳过所选平台已有成功/草稿记录的切片（不勾选则强制替换重传）</span>
               </label>
+              {!batchSkipPublished && (
+                <div style={{ fontSize: 11, color: "#fbbf24", paddingLeft: 20, lineHeight: 1.45 }}>
+                  已开启强制重传：B站将在原稿件 (BVID) 上原地替换影片与元数据；视频号会先删除草稿箱旧草稿再重传。
+                </div>
+              )}
 
               <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                 <input type="checkbox" checked={batchPublic} onChange={(e) => setBatchPublic(e.target.checked)} />
@@ -8823,14 +10720,14 @@ export default function App() {
                   batchSubmitting ||
                   batchTitleErrors.length > 0 ||
                   Object.values(batchPlatforms).every((v) => !v) ||
-                  selectedStandaloneClips.filter((c) => c.output_file && batchClipPick[c.clip_id]).length === 0
+                  selectedBatchPublishTargets.filter((t) => t.ready && batchClipPick[t.id]).length === 0
                 }
                 title={batchTitleErrors.length > 0 ? batchTitleErrors.join("；") : undefined}
                 onClick={handleConfirmBatchPublish}
               >
                 {batchSubmitting
                   ? "提交中..."
-                  : `开始批量上传 (${selectedStandaloneClips.filter((c) => c.output_file && batchClipPick[c.clip_id]).length} 支)`}
+                  : `开始批量上传 (${selectedBatchPublishTargets.filter((t) => t.ready && batchClipPick[t.id]).length} 支)`}
               </button>
             </div>
           </>
@@ -8846,7 +10743,7 @@ export default function App() {
       >
         <div className="dialog-head">
           <h2 id="replan-title">
-            {replanAssets?.has_rendered ? "检测到已有已渲染成片，是否删除并彻底重做？" : "重新制定切片策略"}
+            {replanAssets?.has_rendered ? "检测到已有已渲染成片，是否删除并彻底重做？" : `重新执行（${taskLabel}）`}
           </h2>
           <form method="dialog">
             <button type="submit" className="sm">
@@ -8855,10 +10752,13 @@ export default function App() {
           </form>
         </div>
         <div className="dialog-body scroller" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ fontSize: 12, color: "var(--text-1)" }}>
+            当前勾选任务：<strong>{taskLabel}</strong>
+          </div>
           {replanAssets?.has_rendered ? (
             <>
               <div style={{ lineHeight: 1.6 }}>
-                该项目已经执行过渲染，若继续重新制定切片策略，旧的切片边界与混剪规划将被新方案替换。请选择如何处理输出目录中的已有成片文件：
+                {`该项目已经执行过渲染，若继续重新执行「${taskLabel}」，旧的分析结果与规划将被新方案替换。请选择如何处理输出目录中的已有成片文件：`}
               </div>
               <div
                 style={{
@@ -9236,6 +11136,16 @@ export default function App() {
               </label>
             </div>
             <div className="dialog-foot" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="sm"
+                style={{ marginRight: "auto" }}
+                disabled={metaSaving || metaExtracting}
+                onClick={() => void handleExtractMetadata(true)}
+                title="调用 AI 从字幕与介绍中重新识别嘉宾、频道、中文主题"
+              >
+                {metaExtracting ? "AI 识别中..." : "AI 识别填充"}
+              </button>
               <form method="dialog">
                 <button type="submit" disabled={metaSaving}>
                   取消
@@ -9249,6 +11159,206 @@ export default function App() {
               >
                 {metaSaving ? "保存中..." : "保存"}
               </button>
+            </div>
+          </>
+        )}
+      </dialog>
+
+      {/* Clip-level Desensitization Selection Dialog */}
+      <dialog ref={clipDesensDialogRef} className="modal" style={{ maxWidth: 560 }}>
+        <div className="dialog-head">
+          <span>按切片脱敏</span>
+          <form method="dialog">
+            <button type="submit" className="sm">
+              关闭
+            </button>
+          </form>
+        </div>
+        {manifest && (
+          <>
+            <div className="dialog-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {cleanCutStats.fullVideoDesensitized ? (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 6,
+                    border: "1px solid rgba(16, 185, 129, 0.45)",
+                    background: "rgba(16, 185, 129, 0.12)",
+                    color: "#a7f3d0",
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  全片已完成脱敏，所有切片均已自动继承脱敏结果，无需重复选择切片扫描。
+                </div>
+              ) : (
+                <>
+                  <div style={{ fontSize: 12, color: "var(--text-1)" }}>
+                    全片尚未脱敏，可选择 1 个或多个独立切片仅扫描对应片段：
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() =>
+                        setClipDesensSelectedIds(manifest.clips.filter((c) => c.enabled).map((c) => c.clip_id))
+                      }
+                    >
+                      同步左侧已勾选
+                    </button>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() =>
+                        setClipDesensSelectedIds(
+                          manifest.clips.filter((c) => !c.desensitize_scanned_at).map((c) => c.clip_id)
+                        )
+                      }
+                    >
+                      全选未脱敏
+                    </button>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => setClipDesensSelectedIds(manifest.clips.map((c) => c.clip_id))}
+                    >
+                      全选全部
+                    </button>
+                    <button type="button" className="sm" onClick={() => setClipDesensSelectedIds([])}>
+                      清空
+                    </button>
+                  </div>
+                  <div
+                    className="scroller"
+                    style={{
+                      maxHeight: 240,
+                      border: "1px solid var(--border)",
+                      borderRadius: 6,
+                      padding: 6,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                  >
+                    {manifest.clips.map((c) => {
+                      const checked = clipDesensSelectedIds.includes(c.clip_id);
+                      const statusLabel = c.desensitize_enabled
+                        ? "已脱敏"
+                        : c.desensitize_scanned_at
+                          ? "已扫·未启用"
+                          : "未脱敏";
+                      return (
+                        <label
+                          key={c.clip_id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            padding: "4px 6px",
+                            borderRadius: 4,
+                            background: checked ? "rgba(56, 189, 248, 0.1)" : undefined,
+                            cursor: "pointer",
+                            fontSize: 12,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setClipDesensSelectedIds((prev) =>
+                                  prev.includes(c.clip_id) ? prev : [...prev, c.clip_id]
+                                );
+                              } else {
+                                setClipDesensSelectedIds((prev) => prev.filter((id) => id !== c.clip_id));
+                              }
+                            }}
+                          />
+                          <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {String(c.index).padStart(2, "0")}. {c.title}
+                          </span>
+                          <span className="mono" style={{ fontSize: 11, color: "var(--text-2)" }}>
+                            {fmtTime(c.start_s)}–{fmtTime(c.end_s)}
+                          </span>
+                          <span
+                            className="tag"
+                            style={{
+                              fontSize: 10,
+                              color: c.desensitize_enabled ? "#7dd3fc" : "var(--text-2)",
+                            }}
+                          >
+                            {statusLabel}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", fontSize: 12 }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span>政审标准</span>
+                      <select
+                        value={clipDesensSens}
+                        onChange={(e) => setClipDesensSens(e.target.value as "strict" | "balanced" | "loose")}
+                      >
+                        <option value="strict">严格</option>
+                        <option value="balanced">平衡</option>
+                        <option value="loose">红线</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span>脱敏方式</span>
+                      <select
+                        value={clipDesensAction}
+                        onChange={(e) => setClipDesensAction(e.target.value as PoliticalAction)}
+                      >
+                        <option value="delete">物理删段</option>
+                        <option value="mask">常规遮蔽+消音</option>
+                        <option value="precise_mask">精准关键词遮蔽</option>
+                        <option value="substitute">词级替代</option>
+                        <option value="auto">智能匹配</option>
+                      </select>
+                    </label>
+                  </div>
+                </>
+              )}
+              {clipDesensNotice && (
+                <div style={{ fontSize: 12, color: "#fca5a5" }}>{clipDesensNotice}</div>
+              )}
+            </div>
+            <div className="dialog-foot" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="sm"
+                style={{ marginRight: "auto" }}
+                disabled={metaSaving || metaExtracting}
+                onClick={() => void handleExtractMetadata(true)}
+                title="调用 AI 从字幕与介绍中重新识别嘉宾、频道、中文主题"
+              >
+                {metaExtracting ? "AI 识别中..." : "AI 识别填充"}
+              </button>
+              <form method="dialog">
+                <button type="submit" disabled={clipDesensSubmitting}>
+                  取消
+                </button>
+              </form>
+              {!cleanCutStats.fullVideoDesensitized && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={clipDesensSubmitting || clipDesensSelectedIds.length === 0 || jobRunning}
+                  onClick={() =>
+                    void handleDesensitizeClips(clipDesensSelectedIds, {
+                      sensitivity: clipDesensSens,
+                      political_action: clipDesensAction,
+                      closeDialog: true,
+                    })
+                  }
+                >
+                  {clipDesensSubmitting
+                    ? "启动扫描中..."
+                    : `开始脱敏选中切片 (${clipDesensSelectedIds.length} 支)`}
+                </button>
+              )}
             </div>
           </>
         )}

@@ -25,6 +25,7 @@ from ..models import (
     RemixItem,
     TopicMapItem,
     Utterance,
+    utc_now_iso,
 )
 from ..receipts import ProjectStore
 from ..splice import resolve_clip_splice_spans, splice_hash_payload
@@ -33,7 +34,10 @@ from .content_filter import (
     compute_clean_cut_render_hash,
     get_active_cut_spans,
     get_active_delete_spans,
+    get_clip_delete_spans,
+    get_clip_mask_payload,
     get_overlapping_mask_payload,
+    is_full_video_desensitized,
     merge_spans,
     subtract_cut_intervals,
 )
@@ -133,15 +137,24 @@ def ensure_sentence_completeness(
     start_utt: int,
     end_utt: int,
     utterances: list[Utterance],
+    *,
+    speaker: str = "",
 ) -> tuple[int, int, list[str]]:
     """Expand start/end by 1-2 utterances if opening is dangling or closing is mid-sentence."""
     n = len(utterances)
     notes: list[str] = []
     su, eu = start_utt, end_utt
+    spk_norm = speaker.strip().lower()
+
+    def _same_speaker(idx: int) -> bool:
+        if not spk_norm:
+            return True
+        u_spk = str(getattr(utterances[idx], "speaker", "") or "").strip().lower()
+        return (not u_spk) or (u_spk == spk_norm)
 
     # Leading dangling check (at most 2 steps backward)
     for _ in range(2):
-        if su <= 0:
+        if su <= 0 or not _same_speaker(su - 1):
             break
         txt = (utterances[su].zh or utterances[su].en).strip()
         is_dangling = any(p.search(txt) for p in DANGLING_START_PATTERNS)
@@ -155,7 +168,7 @@ def ensure_sentence_completeness(
 
     # Trailing completeness check (at most 2 steps forward)
     for _ in range(2):
-        if eu + 1 >= n:
+        if eu + 1 >= n or not _same_speaker(eu + 1):
             break
         txt = (utterances[eu].zh or utterances[eu].en).strip()
         if txt and not TERMINAL_PUNCT_RE.search(txt):
@@ -175,6 +188,9 @@ def compute_clip_render_hash(
     mask_payload: list[dict[str, Any]] | None = None,
     crop_rect: CropRect | None = None,
     blur_regions: list[BlurRegion] | None = None,
+    manifest: ProjectManifest | None = None,
+    cfg: dict[str, Any] | None = None,
+    include_layout: bool = True,
 ) -> str:
     payload: dict[str, Any] = {
         "video": render_video,
@@ -203,19 +219,89 @@ def compute_clip_render_hash(
         payload["crop"] = cp
     if (bp := blur_hash_payload(blur_regions)) is not None:
         payload["blur_regions"] = bp
+    if manifest is not None and include_layout:
+        nav_fields = _resolve_nav_hash_fields("remix", cfg)
+        if nav_fields["screen_layout"] == "portrait":
+            payload["clip_portrait_template"] = "v1-portrait-frame"
+            payload["screen_layout"] = "portrait"
+            payload["nav_color_scheme"] = nav_fields["nav_color_scheme"]
+            payload["nav_custom_accent"] = nav_fields["nav_custom_accent"]
+            payload["parent_header_title"] = format_clip_parent_title(manifest, clip)
+            payload["cover_title"] = clip.cover_title
+            payload["summary"] = clip.summary
+            payload["hook"] = clip.hook
+            payload["key_quote"] = clip.key_quote
+            payload["channel_zh"] = manifest.metadata.channel_zh or manifest.metadata.channel
+            payload["guest_zh"] = manifest.metadata.guest_zh
+            payload["published_date"] = manifest.metadata.published_date
+            payload["source_duration_s"] = round(float(manifest.source.duration_s or 0.0), 1)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
-def _collect_interval_filters(
-    intervals: list[tuple[float, float]],
+def _remix_item_applies_political(
+    item: RemixItem,
     manifest: ProjectManifest,
+    clip_by_id: dict[str, ClipItem],
+) -> bool:
+    cc = manifest.clean_cut
+    scope = str(getattr(cc, "desensitize_scope", "full_video") or "full_video")
+    if scope == "full_video":
+        return bool(cc.apply_to_clips and cc.cut_political_sensitive)
+    src_clip = clip_by_id.get(item.source_clip_id) if item.source_clip_id else None
+    if src_clip is not None:
+        return bool(getattr(src_clip, "desensitize_enabled", False))
+    return any(
+        getattr(c, "desensitize_enabled", False)
+        and min(float(c.end_s), float(item.end_s)) - max(float(c.start_s), float(item.start_s)) > 0.05
+        for c in manifest.clips
+    )
+
+
+def _collect_remix_item_filters(
+    items: list[RemixItem],
+    manifest: ProjectManifest,
+    clip_by_id: dict[str, ClipItem],
 ) -> tuple[list[list[float]], list[dict[str, Any]]]:
-    del_spans = get_active_delete_spans(manifest)
+    apply_links = bool(manifest.clean_cut.apply_to_clips)
+    inc_ads = bool(apply_links and manifest.clean_cut.cut_ads)
     raw_deletes: list[tuple[float, float]] = []
     seen_masks: dict[str, dict[str, Any]] = {}
-    for s, e in intervals:
-        raw_deletes.extend(clip_overlapping_cut_spans(s, e, del_spans))
-        for m in get_overlapping_mask_payload(s, e, manifest):
+    for it in items:
+        inc_pol = _remix_item_applies_political(it, manifest, clip_by_id)
+        if not apply_links and not inc_pol:
+            continue
+        del_spans = get_active_delete_spans(
+            manifest,
+            include_political_override=inc_pol,
+            include_ads_override=inc_ads,
+        )
+        raw_deletes.extend(clip_overlapping_cut_spans(it.start_s, it.end_s, del_spans))
+        for m in get_overlapping_mask_payload(
+            it.start_s,
+            it.end_s,
+            manifest,
+            include_political_override=inc_pol,
+            include_ads_override=inc_ads,
+            include_global_replace=apply_links,
+        ):
+            seen_masks[str(m.get("cut_id") or len(seen_masks))] = m
+    merged_del = [[round(a, 3), round(b, 3)] for a, b in merge_spans(raw_deletes, max_gap_s=0.05)]
+    masks_sorted = sorted(seen_masks.values(), key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))))
+    return merged_del, masks_sorted
+
+
+def _collect_compilation_clip_filters(
+    clips: list[ClipItem],
+    manifest: ProjectManifest,
+) -> tuple[list[list[float]], list[dict[str, Any]]]:
+    raw_deletes: list[tuple[float, float]] = []
+    seen_masks: dict[str, dict[str, Any]] = {}
+    for c in clips:
+        del_spans = get_clip_delete_spans(c, manifest)
+        sp = resolve_clip_splice_spans(c, manifest) or [(c.start_s, c.end_s)]
+        for s, e in sp:
+            raw_deletes.extend(clip_overlapping_cut_spans(s, e, del_spans))
+        for m in get_clip_mask_payload(c, manifest):
             seen_masks[str(m.get("cut_id") or len(seen_masks))] = m
     merged_del = [[round(a, 3), round(b, 3)] for a, b in merge_spans(raw_deletes, max_gap_s=0.05)]
     masks_sorted = sorted(seen_masks.values(), key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))))
@@ -293,6 +379,31 @@ def resolve_unified_base_title(manifest: ProjectManifest, raw_title: str = "") -
     if orig_t:
         return orig_t
     return "全片"
+
+
+def resolve_clip_parent_base_title(manifest: ProjectManifest) -> str:
+    """Resolve the shared parent video title for standalone clips, matching Remix's title."""
+    for raw in (manifest.remix.cover_title, manifest.remix.title):
+        stripped = strip_format_title_suffix(raw)
+        if (
+            stripped
+            and stripped not in GENERIC_COMPILATION_TITLES
+            and stripped not in GENERIC_CLEAN_CUT_TITLES
+            and stripped not in _GENERIC_REMIX_TITLES
+            and not is_untranslated_clean_cut_title(manifest, stripped)
+        ):
+            return stripped
+    return resolve_unified_base_title(manifest)
+
+
+def format_clip_parent_title(manifest: ProjectManifest, clip: ClipItem) -> str:
+    """Format '<parent video title>（#NN）' for clip portrait headers and clip covers."""
+    base = resolve_clip_parent_base_title(manifest).strip()
+    seq = f"#{clip.index:02d}"
+    if base:
+        return f"{base}（{seq}）"
+    fallback = (clip.cover_title or clip.title or "").strip()
+    return f"{fallback}（{seq}）" if fallback else seq
 
 
 def _has_cjk(text: str) -> bool:
@@ -450,10 +561,261 @@ def distill_clean_cut_title(
 
 def build_default_compilation_title(manifest: ProjectManifest, raw_title: str = "") -> str:
     """Derive a concise thematic Chinese title for Compilation sharing the unified base title + （中长集锦）."""
+    mode = getattr(manifest.clip_plan, "mode", "ai_auto")
+    if mode == "by_speaker":
+        targets = [str(s).strip() for s in (manifest.clip_plan.target_speakers or []) if str(s).strip()]
+        if targets:
+            return f"{'、'.join(targets)} 发言精华合集"
+    elif mode == "by_topic":
+        tq = str(getattr(manifest.clip_plan, "topic_query", "") or "").strip()
+        if tq:
+            return f"「{_trim_zh_title(tq, 18)}」主题精选合集"
     base = resolve_unified_base_title(manifest, raw_title)
     if base == "全片" and not (manifest.metadata.original_theme_zh or manifest.metadata.original_title or manifest.clips):
         return f"切片精选{COMPILATION_TITLE_SUFFIX}"
     return _ensure_format_suffix(base, COMPILATION_TITLE_SUFFIX, max_total_len=30)
+
+
+def _dedup_title_key(title: str) -> str:
+    return re.sub(r"\s+", "", (title or "").strip()).lower()
+
+
+def deduplicate_clip_titles(clips: list[ClipItem]) -> None:
+    """Ensure clips in the same project/album never share identical titles."""
+    zh_nums = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
+    groups: dict[str, list[ClipItem]] = {}
+    for clip in clips:
+        key = _dedup_title_key(clip.title)
+        if not key:
+            continue
+        groups.setdefault(key, []).append(clip)
+
+    used_keys = {_dedup_title_key(c.title) for c in clips if _dedup_title_key(c.title)}
+    for key, group in groups.items():
+        if len(group) < 2:
+            continue
+        used_keys.discard(key)
+        for idx, clip in enumerate(group, start=1):
+            base = (clip.title or "").strip().rstrip("，,。.;；:：")
+            suffix = (
+                ("（上）" if idx == 1 else "（下）")
+                if len(group) == 2
+                else f"（{zh_nums[idx - 1] if idx <= len(zh_nums) else idx}）"
+            )
+            cand = f"{base}{suffix}"
+            while _dedup_title_key(cand) in used_keys:
+                cand = f"{base}（#{clip.index:02d}）"
+                if _dedup_title_key(cand) in used_keys:
+                    cand = f"{base}（{clip.clip_id}）"
+                    break
+            clip.title = cand
+            used_keys.add(_dedup_title_key(cand))
+
+
+def distill_clip_title(
+    manifest: ProjectManifest,
+    clip_id: str,
+    store: ProjectStore | None,
+    cfg: dict[str, Any] | None = None,
+    run_id: str = "clip_title",
+) -> str:
+    """Use LLM (with deterministic fallback) to regenerate a distinct Chinese title for one clip."""
+    clip = next((c for c in manifest.clips if c.clip_id == clip_id), None)
+    if clip is None:
+        raise ValueError(f"未找到切片: {clip_id}")
+
+    other_clips = [c for c in manifest.clips if c.clip_id != clip.clip_id and (c.title or "").strip()]
+    other_titles = [c.title.strip() for c in other_clips]
+
+    utts_in_range = [
+        u
+        for u in manifest.utterances
+        if clip.start_utt <= u.id <= clip.end_utt and (u.zh or u.en or "").strip()
+    ]
+    if not utts_in_range and manifest.utterances:
+        utts_in_range = [
+            u
+            for u in manifest.utterances
+            if u.end_s > clip.start_s and u.start_s < clip.end_s and (u.zh or u.en or "").strip()
+        ]
+    picked_utts = _pick_spread_items(utts_in_range, 24)
+    transcript_lines = "\n".join(
+        f"- [u{u.id:04d}] {(u.zh or u.en or '').strip()[:100]}"
+        for u in picked_utts
+    )
+
+    resolved_cfg = cfg or {}
+    models_cfg = resolved_cfg.get("models", {})
+    text_provider = models_cfg.get("text_provider", "dashscope")
+    text_model = models_cfg.get("text_model", "qwen3.8-max")
+    text_fallbacks = list(models_cfg.get("text_fallback_models") or DEFAULT_TEXT_FALLBACK_MODELS)
+    llm = ClipCutLLM(models_cfg)
+
+    other_block = "\n".join(f"- {t}" for t in other_titles) or "（暂无其他切片）"
+    prompt = f"""请为下面这一支独立视频切片重新拟定一个高信息密度、准确且具差异化的中文标题。
+
+【节目背景】
+- 嘉宾: {manifest.metadata.guest_zh or "未知"}
+- 栏目: {manifest.metadata.channel_zh or manifest.metadata.channel or "未知"}
+- 原片标题: {manifest.metadata.original_title or ""}
+- 核心主题: {manifest.metadata.original_theme_zh or ""}
+
+【本切片信息（#{clip.index:02d} · {_fmt_ts(clip.start_s)}–{_fmt_ts(clip.end_s)}）】
+- 发言人: {clip.speaker or "未标注"}
+- 章节: {clip.chapter_title or "无"}
+- 原标题: {clip.title}
+- 摘要: {clip.summary or "无"}
+- 金句/开头: {clip.key_quote or clip.hook or "无"}
+- 字幕节选:
+{transcript_lines or "（无字幕节选）"}
+
+【同专辑其他切片已有标题（严禁重复或高度雷同，必须明确区分视角/论点）】
+{other_block}
+
+【要求】
+- 长度 <= 22 个汉字/字符，开门见山写出本段独有的核心观点、案例或冲突；
+- 严禁与上述同专辑其他切片标题重复、同义反复或仅做微调；
+- 不要加“#01”“片段一”等机械序号前缀；
+- 仅输出合法 JSON：{{"clip_title": "..."}}"""
+
+    distilled = ""
+    used_model = f"{text_provider}:{text_model}"
+    elapsed_ms = 0
+    try:
+        res = llm.generate_json(
+            prompt=prompt,
+            model=text_model,
+            provider=text_provider,
+            fallback_models=text_fallbacks,
+            system_instruction="你是深耕科技与商业财经访谈的资深总编，擅长提炼精准且彼此区分度极高的独立标题，只输出合法 JSON。",
+            temperature=0.35,
+            max_output_tokens=512,
+        )
+        parsed = res.parsed if isinstance(res.parsed, dict) else {}
+        cand = str(parsed.get("clip_title") or "").strip()
+        if cand:
+            distilled = cand[:28].strip()
+        used_model = f"{getattr(res, 'provider', text_provider)}:{getattr(res, 'model', text_model)}"
+        elapsed_ms = int(getattr(res, "elapsed_ms", 0) or 0)
+    except Exception:
+        distilled = ""
+
+    fallback_raw = (clip.summary or clip.key_quote or clip.hook or clip.title or f"片段 {clip.index:02d}").strip()
+    final_title = distilled or fallback_raw[:24].rstrip("，,。.;；:：")
+    clip.title = final_title
+    other_keys = {_dedup_title_key(t) for t in other_titles if _dedup_title_key(t)}
+    if _dedup_title_key(clip.title) in other_keys:
+        deduplicate_clip_titles(manifest.clips)
+
+    if clip.publish_draft is not None:
+        clip.publish_draft.title = clip.title
+        clip.publish_draft.wechat_title = ""
+        if not (clip.cover_title or "").strip():
+            clip.publish_draft.cover_title = clip.title
+        clip.publish_draft.updated_at = utc_now_iso()
+
+    manifest.compilation.render_hash = compute_compilation_render_hash(manifest)
+    manifest.remix.render_hash = compute_remix_render_hash(manifest)
+    if store is not None:
+        store.save(manifest)
+        store.append_receipt(
+            run_id=run_id,
+            stage="human_edit",
+            actor="ai" if distilled else "system",
+            action="distill_clip_title",
+            model=used_model if distilled else "",
+            elapsed_ms=elapsed_ms,
+            summary=f"重新生成切片 #{clip.index:02d} 标题：{clip.title}",
+        )
+    return clip.title
+
+
+def distill_remix_title(
+    manifest: ProjectManifest,
+    store: ProjectStore | None,
+    cfg: dict[str, Any] | None = None,
+    run_id: str = "remix_title",
+) -> str:
+    """Use LLM (with deterministic fallback) to regenerate a Chinese Remix title."""
+    enabled_items = [it for it in sorted(manifest.remix.items, key=lambda x: x.order) if it.enabled]
+    fallback_title = build_default_remix_title(manifest)
+    resolved_cfg = cfg or {}
+    models_cfg = resolved_cfg.get("models", {})
+    text_provider = models_cfg.get("text_provider", "dashscope")
+    text_model = models_cfg.get("text_model", "qwen3.8-max")
+    text_fallbacks = list(models_cfg.get("text_fallback_models") or DEFAULT_TEXT_FALLBACK_MODELS)
+    llm = ClipCutLLM(models_cfg)
+
+    item_lines = "\n".join(
+        f"- [{it.group_label or it.role}] {it.card_title}: {(it.quote or it.reason or '')[:70]}"
+        for it in enabled_items[:12]
+    )
+    if not item_lines and manifest.clips:
+        item_lines = "\n".join(
+            f"- #{c.index:02d} {c.title}: {(c.summary or c.hook or '')[:70]}"
+            for c in manifest.clips[:10]
+        )
+
+    prompt = f"""请为下面这支“高光速览混剪”重新拟定一个凝练、有冲击力的中文标题。
+
+【节目信息】
+- 嘉宾: {manifest.metadata.guest_zh or "未知"}
+- 栏目: {manifest.metadata.channel_zh or manifest.metadata.channel or "未知"}
+- 原片标题: {manifest.metadata.original_title or ""}
+- 核心主题: {manifest.metadata.original_theme_zh or ""}
+- 总编主旨: {manifest.remix.editorial_thesis or "无"}
+
+【混剪段落】
+{item_lines or "（暂无段落明细）"}
+
+【要求】
+- 长度 <= 22 个汉字/字符，提炼核心冲突或金句张力；
+- 不要自带“（速览混剪）”后缀（系统会自动统一追加）；
+- 仅输出合法 JSON：{{"remix_title": "..."}}"""
+
+    distilled = ""
+    used_model = f"{text_provider}:{text_model}"
+    elapsed_ms = 0
+    try:
+        res = llm.generate_json(
+            prompt=prompt,
+            model=text_model,
+            provider=text_provider,
+            fallback_models=text_fallbacks,
+            system_instruction="你是深耕科技与商业财经访谈的资深总编，只输出合法 JSON。",
+            temperature=0.35,
+            max_output_tokens=512,
+        )
+        parsed = res.parsed if isinstance(res.parsed, dict) else {}
+        cand = str(parsed.get("remix_title") or "").strip()
+        if cand:
+            distilled = _ensure_format_suffix(cand, REMIX_TITLE_SUFFIX, max_total_len=30)
+        used_model = f"{getattr(res, 'provider', text_provider)}:{getattr(res, 'model', text_model)}"
+        elapsed_ms = int(getattr(res, "elapsed_ms", 0) or 0)
+    except Exception:
+        distilled = ""
+
+    final_title = distilled or fallback_title
+    manifest.remix.title = final_title
+    if manifest.remix.publish_draft is not None:
+        manifest.remix.publish_draft.title = final_title
+        manifest.remix.publish_draft.wechat_title = ""
+        if not (manifest.remix.cover_title or "").strip():
+            manifest.remix.publish_draft.cover_title = final_title
+        manifest.remix.publish_draft.updated_at = utc_now_iso()
+    manifest.remix.render_hash = compute_remix_render_hash(manifest)
+    if store is not None:
+        store.save(manifest)
+        store.append_receipt(
+            run_id=run_id,
+            stage="human_edit",
+            actor="ai" if distilled else "system",
+            action="distill_remix_title",
+            model=used_model if distilled else "",
+            elapsed_ms=elapsed_ms,
+            summary=f"重新生成混剪标题：{final_title}",
+        )
+    return final_title
 
 
 def distill_compilation_title(
@@ -1046,24 +1408,34 @@ def compute_remix_source_signature(manifest: ProjectManifest) -> str:
         ],
         "pool_ids": [] if user_filtered else [p.candidate_id for p in manifest.remix_only_pool],
     }
-    if manifest.clean_cut.apply_to_clips:
-        intervals = [(c.start_s, c.end_s) for c in source_clips]
-        if not intervals and manifest.utterances:
-            n_u = len(manifest.utterances)
-            for p in manifest.remix_only_pool:
-                if 0 <= p.start_utt <= p.end_utt < n_u:
-                    intervals.append((manifest.utterances[p.start_utt].start_s, manifest.utterances[p.end_utt].end_s))
-        hit_del, _ = _collect_interval_filters(intervals, manifest)
+    if source_clips:
+        hit_del, _ = _collect_compilation_clip_filters(source_clips, manifest)
+        if hit_del:
+            payload["active_cuts"] = hit_del
+    elif manifest.clean_cut.apply_to_clips and manifest.utterances:
+        n_u = len(manifest.utterances)
+        intervals: list[tuple[float, float]] = []
+        for p in manifest.remix_only_pool:
+            if 0 <= p.start_utt <= p.end_utt < n_u:
+                intervals.append((manifest.utterances[p.start_utt].start_s, manifest.utterances[p.end_utt].end_s))
+        del_spans = get_active_delete_spans(manifest)
+        raw_deletes: list[tuple[float, float]] = []
+        for s, e in intervals:
+            raw_deletes.extend(clip_overlapping_cut_spans(s, e, del_spans))
+        hit_del = [[round(a, 3), round(b, 3)] for a, b in merge_spans(raw_deletes, max_gap_s=0.05)]
         if hit_del:
             payload["active_cuts"] = hit_del
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
-def _resolve_nav_hash_fields(target: str = "remix") -> dict[str, str]:
+def _resolve_nav_hash_fields(target: str = "remix", cfg: dict[str, Any] | None = None) -> dict[str, str]:
     try:
-        from ..config import load_editorial_config
+        if cfg is not None:
+            nav = (cfg.get("navigation", {}) or {})
+        else:
+            from ..config import load_editorial_config
 
-        nav = load_editorial_config().get("navigation", {}) or {}
+            nav = load_editorial_config().get("navigation", {}) or {}
     except Exception:
         nav = {}
     valid_styles = ("top_nav", "both", "title_card")
@@ -1145,13 +1517,11 @@ def compute_remix_render_hash(manifest: ProjectManifest) -> str:
         payload["crop"] = proj_cp
     if proj_bp is not None:
         payload["blur_regions"] = proj_bp
-    if manifest.clean_cut.apply_to_clips:
-        intervals = [(it.start_s, it.end_s) for it in enabled_items]
-        hit_del, hit_masks = _collect_interval_filters(intervals, manifest)
-        if hit_del:
-            payload["active_cuts"] = hit_del
-        if hit_masks:
-            payload["masks"] = hit_masks
+    hit_del, hit_masks = _collect_remix_item_filters(enabled_items, manifest, clip_by_id)
+    if hit_del:
+        payload["active_cuts"] = hit_del
+    if hit_masks:
+        payload["masks"] = hit_masks
     if not r.manual_script_locked and r.planned_source_signature:
         cur_sig = compute_remix_source_signature(manifest)
         if r.planned_source_signature != cur_sig:
@@ -1202,13 +1572,11 @@ def compute_compilation_render_hash(manifest: ProjectManifest) -> str:
         payload["crop"] = proj_cp
     if proj_bp is not None:
         payload["blur_regions"] = proj_bp
-    if manifest.clean_cut.apply_to_clips:
-        intervals = [(c.start_s, c.end_s) for c in enabled_clips]
-        hit_del, hit_masks = _collect_interval_filters(intervals, manifest)
-        if hit_del:
-            payload["active_cuts"] = hit_del
-        if hit_masks:
-            payload["masks"] = hit_masks
+    hit_del, hit_masks = _collect_compilation_clip_filters(enabled_clips, manifest)
+    if hit_del:
+        payload["active_cuts"] = hit_del
+    if hit_masks:
+        payload["masks"] = hit_masks
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
@@ -2719,14 +3087,19 @@ def run_verify_and_plan_stage(
     store: ProjectStore,
     cfg: dict[str, Any],
     run_id: str,
+    *,
+    skip_remix: bool = False,
 ) -> ProjectManifest:
     models_cfg = cfg.get("models", {})
     llm = ClipCutLLM(models_cfg)
     utts = manifest.utterances
     rms, hop_s = _load_audio_envelope(store)
+    is_speaker_mode = getattr(manifest.clip_plan, "mode", "ai_auto") == "by_speaker"
+    is_topic_mode = getattr(manifest.clip_plan, "mode", "ai_auto") == "by_topic"
 
     # 1. Targeted multimodal verification for exciting_dialogue candidates
-    _verify_exciting_candidates(manifest, store, cfg, llm, run_id)
+    if not is_speaker_mode and not is_topic_mode:
+        _verify_exciting_candidates(manifest, store, cfg, llm, run_id)
     check_cancelled()
 
     # 2. Filter rejected pure-exciting candidates & cut-dominated candidates BEFORE merging
@@ -2764,26 +3137,42 @@ def run_verify_and_plan_stage(
     max_s = float(dur_cfg.get("max_seconds", 360))
     short_max_s = float(dur_cfg.get("short_highlight_max_seconds", 75))
 
-    merged_cands = _merge_overlapping_candidates(surviving, utts, iou_thresh)
-    merged_cands, adj_merge_logs = _consolidate_adjacent_candidates(merged_cands, utts, manifest, cfg)
-    if adj_merge_logs:
-        store.append_receipt(
-            run_id=run_id,
-            stage="verify_and_plan",
-            actor="system",
-            action="consolidate_adjacent_candidates",
-            summary=f"同章/紧邻碎片自动聚合：合并 {len(adj_merge_logs)} 对短切片，收敛为 {len(merged_cands)} 支完整候选",
-            details={"merges": adj_merge_logs},
-        )
+    if is_speaker_mode:
+        merged_cands = sorted(surviving, key=lambda c: (c.start_utt, c.end_utt))
+    elif is_topic_mode:
+        merged_cands = _merge_overlapping_candidates(surviving, utts, iou_thresh)
+    else:
+        merged_cands = _merge_overlapping_candidates(surviving, utts, iou_thresh)
+        merged_cands, adj_merge_logs = _consolidate_adjacent_candidates(merged_cands, utts, manifest, cfg)
+        if adj_merge_logs:
+            store.append_receipt(
+                run_id=run_id,
+                stage="verify_and_plan",
+                actor="system",
+                action="consolidate_adjacent_candidates",
+                summary=f"同章/紧邻碎片自动聚合：合并 {len(adj_merge_logs)} 对短切片，收敛为 {len(merged_cands)} 支完整候选",
+                details={"merges": adj_merge_logs},
+            )
 
     # 4. Sentence completeness + acoustic pause-midpoint snapping + duration checks
     clips: list[ClipItem] = []
     snap_logs: list[dict[str, Any]] = []
     video_dur_s = float(manifest.source.duration_s or 0.0)
-    short_floor_s = min(short_max_s, 55.0) if (0 < video_dur_s < 1200) else short_max_s
+    if is_speaker_mode:
+        short_floor_s = max(5.0, float(getattr(manifest.clip_plan, "speaker_min_seconds", 20.0) or 20.0))
+    elif is_topic_mode:
+        short_floor_s = max(10.0, float(getattr(manifest.clip_plan, "topic_min_seconds", 30.0) or 30.0))
+    else:
+        short_floor_s = min(short_max_s, 55.0) if (0 < video_dur_s < 1200) else short_max_s
 
     for cand in merged_cands:
-        su, eu, comp_notes = ensure_sentence_completeness(cand.start_utt, cand.end_utt, utts)
+        cand_speaker = str(getattr(cand, "speaker", "") or "").strip()
+        su, eu, comp_notes = ensure_sentence_completeness(
+            cand.start_utt,
+            cand.end_utt,
+            utts,
+            speaker=cand_speaker if is_speaker_mode else "",
+        )
         s_t, e_t, d_start, d_end, guard_notes = snap_bounds_with_acoustic_guard(
             start_utt=su,
             end_utt=eu,
@@ -2804,7 +3193,10 @@ def run_verify_and_plan_stage(
                 continue
 
         # Route short punchlines/fragments to remix_only_pool rather than cluttering standalone clips
-        if dur < short_floor_s:
+        if dur < short_floor_s and not (
+            (is_speaker_mode and manifest.clip_plan.target_speakers and dur >= 5.0)
+            or (is_topic_mode and dur >= 10.0)
+        ):
             cand.disposition = "remix_only"
             cand.disposition_reason = (
                 f"时长 {dur:.1f}s 短于独立切片下限 ({int(short_floor_s)}s)，转入 Remix 精选池（避免碎片化）"
@@ -2820,7 +3212,7 @@ def run_verify_and_plan_stage(
         elif cand.multimodal.status == "unverified":
             notes.append("多模态复核未完成（超时/错误），当前仅凭声画指标与文本保留")
 
-        if dur > max_s + 20:
+        if not is_speaker_mode and not is_topic_mode and dur > max_s + 20:
             notes.append(f"时长 {dur:.0f}s 略超 {int(max_s)}s 上限（为保持完整论证未强行腰斩，可在工作台微调）")
 
         idx = len(clips) + 1
@@ -2831,7 +3223,9 @@ def run_verify_and_plan_stage(
             enabled=True,
             categories=list(cand.categories),
             matched_hot_topics=list(cand.matched_hot_topics),
+            matched_topics=list(getattr(cand, "matched_topics", None) or []),
             chapter_title=cand.chapter_title,
+            speaker=cand_speaker,
             title=cand.title,
             title_en=cand.title_en,
             slug=cand.slug,
@@ -2858,6 +3252,8 @@ def run_verify_and_plan_stage(
             mask_payload=clip_masks,
             crop_rect=resolve_effective_crop(manifest, clip),
             blur_regions=resolve_effective_blur_regions(manifest, clip),
+            manifest=manifest,
+            cfg=cfg,
         )
         clips.append(clip)
         cand.disposition = "selected"
@@ -2880,12 +3276,13 @@ def run_verify_and_plan_stage(
             }
         )
 
+    deduplicate_clip_titles(clips)
     manifest.clips = clips
     manifest.remix_only_pool = remix_only_pool
 
     sel_cfg = cfg.get("clip_selection", {})
     default_max = int(sel_cfg.get("default_selected_max", 6))
-    if len(clips) > default_max:
+    if not is_speaker_mode and not is_topic_mode and len(clips) > default_max:
         curated = select_curated_top_clips(manifest, n=default_max)
         curated_ids = {c.clip_id: tag for c, tag in curated}
         for clip in clips:
@@ -2903,7 +3300,7 @@ def run_verify_and_plan_stage(
 
     manifest.compilation.clip_ids = [c.clip_id for c in clips if c.enabled]
     manifest.compilation.publish_desc = ""
-    if (manifest.compilation.title or "").strip() in GENERIC_COMPILATION_TITLES:
+    if is_speaker_mode or is_topic_mode or (manifest.compilation.title or "").strip() in GENERIC_COMPILATION_TITLES:
         manifest.compilation.title = build_default_compilation_title(manifest)
     manifest.compilation.render_hash = compute_compilation_render_hash(manifest)
 
@@ -2919,8 +3316,15 @@ def run_verify_and_plan_stage(
     )
 
     # 5. Plan Remix strictly after clips are finalized
-    check_cancelled()
-    manifest = plan_remix_from_clips(manifest, store, cfg, run_id)
+    if is_topic_mode and not clips:
+        manifest.remix.items = []
+        manifest.remix.editorial_thesis = ""
+        manifest.remix.render_hash = compute_remix_render_hash(manifest)
+        store.save(manifest)
+        return manifest
+    if not skip_remix:
+        check_cancelled()
+        manifest = plan_remix_from_clips(manifest, store, cfg, run_id)
     return manifest
 
 

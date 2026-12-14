@@ -87,6 +87,7 @@ class Utterance(BaseModel):
     en: str = ""
     zh: str = ""
     raw: str = ""
+    speaker: str = ""
     silence_before_ms: int = 0
     silence_after_ms: int = 0
     audio_rms_z: float = 0.0
@@ -136,9 +137,11 @@ class MultimodalVerdict(BaseModel):
 class Candidate(BaseModel):
     candidate_id: str
     topic_ids: list[str] = Field(default_factory=list)
-    categories: list[Literal["key_dialogue", "exciting_dialogue", "hot_topic"]] = Field(default_factory=list)
+    categories: list[Literal["key_dialogue", "exciting_dialogue", "hot_topic", "speaker_turn", "topic_focus"]] = Field(default_factory=list)
     matched_hot_topics: list[str] = Field(default_factory=list)
+    matched_topics: list[str] = Field(default_factory=list)
     chapter_title: str = ""
+    speaker: str = ""
     title: str
     title_en: str = ""
     slug: str = ""
@@ -280,7 +283,9 @@ class ClipItem(BaseModel):
     enabled: bool = True
     categories: list[str] = Field(default_factory=list)
     matched_hot_topics: list[str] = Field(default_factory=list)
+    matched_topics: list[str] = Field(default_factory=list)
     chapter_title: str = ""
+    speaker: str = ""
     title: str
     cover_title: str = ""
     title_en: str = ""
@@ -305,6 +310,8 @@ class ClipItem(BaseModel):
     cover_file: str | None = None
     cover_hash: str = ""
     rendered_filter_tag: str = ""
+    desensitize_enabled: bool = False
+    desensitize_scanned_at: str | None = None
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     splice_edit: SpliceConfig | None = None
@@ -358,6 +365,8 @@ class RemixConfig(BaseModel):
     cover_file: str | None = None
     cover_hash: str = ""
     rendered_filter_tag: str = ""
+    desensitize_enabled: bool = False
+    desensitize_scanned_at: str | None = None
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
@@ -378,10 +387,57 @@ class CompilationConfig(BaseModel):
     cover_file: str | None = None
     cover_hash: str = ""
     rendered_filter_tag: str = ""
+    desensitize_enabled: bool = False
+    desensitize_scanned_at: str | None = None
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
     publish_draft: PublishDraft | None = None
+
+
+class TermSubstitutionRule(BaseModel):
+    rule_id: str = ""
+    source_zh: str = ""
+    target_zh: str = ""
+    source_en: str = ""
+    target_en: str = ""
+    enabled: bool = True
+
+
+class SpeakerInfo(BaseModel):
+    speaker_id: str
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    role: Literal["host", "guest", "panelist", "narrator", "audience", "other"] = "guest"
+    turn_count: int = 0
+    utterance_count: int = 0
+    total_duration_s: float = 0.0
+    sample_quote: str = ""
+
+
+class SpeakerTurn(BaseModel):
+    turn_id: str
+    speaker_id: str
+    speaker_name: str
+    start_utt: int
+    end_utt: int
+    start_s: float = 0.0
+    end_s: float = 0.0
+    title: str = ""
+    summary: str = ""
+    key_quote: str = ""
+    is_filler: bool = False
+
+
+class ClipPlanConfig(BaseModel):
+    mode: Literal["ai_auto", "by_speaker", "by_topic"] = "ai_auto"
+    target_speakers: list[str] = Field(default_factory=list)
+    speaker_min_seconds: float = 20.0
+    merge_same_speaker_gap_s: float = 8.0
+    exclude_filler_turns: bool = True
+    topic_query: str = ""
+    topic_min_seconds: float = 30.0
+    topic_include_context: bool = True
 
 
 class VisualMaskBox(BaseModel):
@@ -398,8 +454,10 @@ class CutSegment(BaseModel):
     subtype: str = ""
     enabled: bool = True
     detector: Literal["llm", "visual", "visual_ocr", "manual"] = "llm"
-    action: Literal["inherit", "delete", "mask", "precise_mask"] = "inherit"
+    action: Literal["inherit", "delete", "mask", "precise_mask", "substitute"] = "inherit"
     recommended_action: Literal["delete", "mask"] = "delete"
+    substitute_allowed: bool = True
+    substitute_forbidden_reason: str = ""
     sensitive_terms_zh: list[str] = Field(default_factory=list)
     sensitive_terms_en: list[str] = Field(default_factory=list)
     precise_terms_zh: list[str] = Field(default_factory=list)
@@ -424,20 +482,53 @@ class CleanCutConfig(BaseModel):
     cut_ads: bool = False
     cut_political_sensitive: bool = False
     sensitivity: Literal["strict", "balanced", "loose"] = "strict"
-    political_action: Literal["auto", "delete", "mask", "precise_mask"] = "delete"
+    political_action: Literal["auto", "delete", "mask", "precise_mask", "substitute"] = "delete"
+    desensitize_scope: Literal["full_video", "clips"] = "full_video"
+    global_replace_enabled: bool = False
+    term_substitutions: list[TermSubstitutionRule] | None = None
     apply_to_clips: bool = True
     cut_mode: Literal["auto", "precise", "reencode"] = "auto"
     scanned_at: str | None = None
+    ads_scanned_at: str | None = None
+    political_scanned_at: str | None = None
     render_hash: str = ""
     last_rendered_hash: str = ""
     output_file: str | None = None
     cover_file: str | None = None
     cover_hash: str = ""
     rendered_filter_tag: str = ""
+    desensitize_enabled: bool = False
+    desensitize_scanned_at: str | None = None
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     publish_records: list[PublishRecord] = Field(default_factory=list)
     publish_draft: PublishDraft | None = None
+
+
+class TaskSelection(BaseModel):
+    """Parallel deliverable choices: desensitization, ad removal and clipping combine freely."""
+
+    desensitize: bool = True
+    remove_ads: bool = True
+    clip: bool = True
+
+    @property
+    def needs_compliance_scan(self) -> bool:
+        return bool(self.desensitize or self.remove_ads)
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.desensitize or self.remove_ads or self.clip)
+
+    def label_zh(self) -> str:
+        parts = []
+        if self.desensitize:
+            parts.append("脱敏")
+        if self.remove_ads:
+            parts.append("去广告")
+        if self.clip:
+            parts.append("切片")
+        return "+".join(parts) if parts else "未选择任务"
 
 
 class StageStatus(BaseModel):
@@ -468,6 +559,10 @@ class ProjectManifest(BaseModel):
         }
     )
     primary_topics: list[str] = Field(default_factory=list)
+    tasks: TaskSelection = Field(default_factory=TaskSelection)
+    clip_plan: ClipPlanConfig = Field(default_factory=ClipPlanConfig)
+    speakers: list[SpeakerInfo] = Field(default_factory=list)
+    speaker_turns: list[SpeakerTurn] = Field(default_factory=list)
     utterances: list[Utterance] = Field(default_factory=list)
     topic_map: list[TopicMapItem] = Field(default_factory=list)
     suppressed_hot_topics: list[SuppressedHotTopic] = Field(default_factory=list)

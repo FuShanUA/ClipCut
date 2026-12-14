@@ -391,6 +391,29 @@ def test_cover_and_pip_card_image_composition(tmp_path: Path):
     assert card.size == (1280, 720)
 
 
+def test_natural_cover_index_badge_is_prominent():
+    import numpy as np
+    from PIL import Image
+
+    blank = Image.new("RGB", (1280, 720), (40, 40, 40))
+    cover = render_natural_cover_image(
+        frame_img=blank,
+        faces=[],
+        width=1280,
+        height=720,
+        badge_text="#01",
+        dur_text="02:30",
+        title="切片序号可读性测试",
+        meta_parts=["2026-12-08"],
+    )
+    arr = np.asarray(cover)[:144, :448]
+    accent = (arr[:, :, 1] > 120) & (arr[:, :, 2] > 120) & (arr[:, :, 0] < 80)
+    ys, xs = np.where(accent)
+    assert len(ys) > 0
+    assert int(ys.max() - ys.min() + 1) >= 50
+    assert int(xs.max() - xs.min() + 1) >= 70
+
+
 def test_standardized_filenames_and_cover_title_hash(tmp_path: Path):
     cfg = load_editorial_config()
     manifest = ProjectManifest(
@@ -1082,6 +1105,37 @@ def test_parse_publish_progress_all_platforms():
         "分析20s",
     )
     assert _parse_publish_progress("xiaohongshu", ">>> 正在上传配套封面...", 85.0, "上传完成")[:2] == (88.0, "传封面")
+
+
+def test_bilibili_tags_are_normalized_and_metadata_error_is_diagnosed():
+    from clipcut.publish.publishers import _diagnose_publish_failure, normalize_bilibili_tags
+
+    tags = normalize_bilibili_tags(
+        [
+            "Serval",
+            "Forward Deployed Engineer (FDE)",
+            "Palantir",
+            "AI-native SaaS",
+            "AI",
+            "深度访谈",
+            "AI",
+            "",
+        ]
+    )
+    assert tags == ["Serval", "FDE", "Palantir", "AI-native SaaS", "AI", "深度访谈"]
+    assert all(len(tag) <= 20 for tag in tags)
+    assert normalize_bilibili_tags(["", " "]) == ["人工智能", "AI"]
+
+    code, summary, detail, solution = _diagnose_publish_failure(
+        "bilibili",
+        lines=["接口返回错误代码：21005，信息：Tag不能为空，总数量不能超过12个。"],
+        last_stage="提交发布",
+        last_pct=99.0,
+    )
+    assert code == "metadata_invalid"
+    assert summary == "B站发布元数据不合规"
+    assert "标签" in detail
+    assert "重试" in solution
 
 
 def test_publish_to_platforms_runs_in_parallel_and_streams_cr_progress(tmp_path: Path, monkeypatch):
@@ -3417,3 +3471,355 @@ def test_identify_guest_profile_locks_by_ocr_lower_third_and_solo_guest_priority
     assert solo_g_sc > two_g_sc > 3.5
     assert solo_h_sc < 1.0
     assert two_h_sc < 1.0
+
+
+def test_task_selection_stage_resolution_and_cli_flags(tmp_path: Path):
+    import pytest
+    import typer
+    from clipcut.cli import _resolve_cli_tasks
+    from clipcut.models import (
+        CleanCutConfig,
+        ClipItem,
+        MediaSource,
+        ProjectManifest,
+        StageStatus,
+        TaskSelection,
+        TopicMapItem,
+    )
+    from clipcut.pipeline.orchestrator import (
+        find_existing_plan,
+        resolve_pending_task_stages,
+        resolve_task_stages,
+    )
+    from clipcut.receipts import ProjectStore
+
+    # 1. TaskSelection & resolve_task_stages matrix
+    assert resolve_task_stages(TaskSelection(desensitize=True, remove_ads=False, clip=False), include_render=True) == (
+        ["signals", "scan_cuts", "render"],
+        ["clean_cut"],
+    )
+    assert resolve_task_stages(TaskSelection(desensitize=False, remove_ads=True, clip=False), include_render=False) == (
+        ["signals", "scan_cuts"],
+        ["clean_cut"],
+    )
+    assert resolve_task_stages(TaskSelection(desensitize=False, remove_ads=False, clip=True), include_render=True) == (
+        ["signals", "analyze", "verify_and_plan", "render"],
+        ["clips", "remix", "compilation"],
+    )
+    assert resolve_task_stages(TaskSelection(desensitize=True, remove_ads=True, clip=True), include_render=True) == (
+        ["signals", "scan_cuts", "analyze", "verify_and_plan", "render"],
+        ["clips", "remix", "compilation", "clean_cut"],
+    )
+
+    # 2. resolve_pending_task_stages & find_existing_plan incremental check
+    src_vid = tmp_path / "demo.mp4"
+    src_srt = tmp_path / "demo.srt"
+    src_vid.write_bytes(b"v")
+    src_srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+    work_dir = tmp_path / ".clipcut" / "demo"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # Build manifest with default work_dir resolution for find_existing_plan
+    from clipcut.adapters.ingest import resolve_work_dir, sha256_file
+
+    real_wd = resolve_work_dir(src_vid)
+    store = ProjectStore(real_wd)
+    m = ProjectManifest(
+        project_id="demo-tasks",
+        source=MediaSource(
+            render_video=str(src_vid),
+            analysis_video=str(src_vid),
+            subtitle_path=str(src_srt),
+            subtitle_sha256=sha256_file(src_srt),
+            work_dir=str(real_wd),
+            output_dir=str(tmp_path / "clips"),
+            duration_s=100.0,
+        ),
+        tasks=TaskSelection(desensitize=True, remove_ads=False, clip=False),
+        clean_cut=CleanCutConfig(
+            scanned_at="2026-12-08T00:00:00Z",
+            political_scanned_at="2026-12-08T00:00:00Z",
+            ads_scanned_at=None,
+        ),
+        stages={
+            "ingest": StageStatus(status="completed"),
+            "signals": StageStatus(status="completed"),
+            "scan_cuts": StageStatus(status="completed"),
+            "analyze": StageStatus(status="idle"),
+            "verify_and_plan": StageStatus(status="idle"),
+            "render": StageStatus(status="idle"),
+        },
+    )
+    store.save(m)
+
+    # 脱敏 already done -> pending stages empty; reusing plan succeeds for 脱敏 only
+    assert resolve_pending_task_stages(m, has_subtitles=True) == ([], ["clean_cut"], None, None)
+    assert find_existing_plan(src_vid, tasks=TaskSelection(desensitize=True, remove_ads=False, clip=False)) is not None
+    assert find_existing_plan(src_vid, tasks=TaskSelection(desensitize=True, remove_ads=True, clip=False)) is None
+    assert find_existing_plan(src_vid, tasks=TaskSelection(desensitize=False, remove_ads=False, clip=True)) is None
+
+    # Adding 去广告 -> only needs scan_cuts with scan_ads=True, scan_political=False
+    m.tasks = TaskSelection(desensitize=True, remove_ads=True, clip=False)
+    assert resolve_pending_task_stages(m, has_subtitles=True) == (["scan_cuts"], ["clean_cut"], True, False)
+
+    # Adding 切片 -> needs scan_cuts + analyze + verify_and_plan
+    m.tasks = TaskSelection(desensitize=True, remove_ads=True, clip=True)
+    assert resolve_pending_task_stages(m, include_render=True, has_subtitles=True) == (
+        ["scan_cuts", "analyze", "verify_and_plan", "render"],
+        ["clips", "remix", "compilation", "clean_cut"],
+        True,
+        False,
+    )
+
+    # Complete clip stages & ads scan -> full reuse
+    m.clean_cut.ads_scanned_at = "2026-12-08T00:01:00Z"
+    m.topic_map = [TopicMapItem(topic_id="T1", start_utt=0, end_utt=0, title="t", summary="s")]
+    m.clips = [ClipItem(clip_id="c1", index=1, title="c", start_utt=0, end_utt=0, start_s=0.0, end_s=5.0)]
+    m.stages["analyze"] = StageStatus(status="completed")
+    m.stages["verify_and_plan"] = StageStatus(status="completed")
+    store.save(m)
+    assert find_existing_plan(src_vid, tasks=TaskSelection(desensitize=True, remove_ads=True, clip=True)) is not None
+
+    # 3. CLI _resolve_cli_tasks combinations
+    assert _resolve_cli_tasks(None, None, None, None) == TaskSelection(desensitize=True, remove_ads=True, clip=True)
+    assert _resolve_cli_tasks(None, True, None, None) == TaskSelection(desensitize=True, remove_ads=False, clip=False)
+    assert _resolve_cli_tasks(None, None, True, None) == TaskSelection(desensitize=False, remove_ads=True, clip=False)
+    assert _resolve_cli_tasks(None, True, True, None) == TaskSelection(desensitize=True, remove_ads=True, clip=False)
+    assert _resolve_cli_tasks(None, None, None, False) == TaskSelection(desensitize=True, remove_ads=True, clip=False)
+    assert _resolve_cli_tasks("脱敏,去广告", None, None, None) == TaskSelection(desensitize=True, remove_ads=True, clip=False)
+    assert _resolve_cli_tasks("clip+desensitize", None, None, None) == TaskSelection(desensitize=True, remove_ads=False, clip=True)
+    with pytest.raises(typer.Exit):
+        _resolve_cli_tasks(None, False, False, False)
+
+
+def test_deduplicate_clip_titles():
+    from clipcut.models import ClipItem
+    from clipcut.pipeline.verify_and_plan import deduplicate_clip_titles
+
+    two = [
+        ClipItem(clip_id="c1", index=1, title="本体的反恐起源与AI祛魅", start_utt=0, end_utt=1, start_s=0.0, end_s=5.0),
+        ClipItem(clip_id="c2", index=2, title="本体的反恐起源与AI祛魅", start_utt=2, end_utt=3, start_s=6.0, end_s=10.0),
+        ClipItem(clip_id="c3", index=3, title="Palantir金融产品线", start_utt=4, end_utt=5, start_s=12.0, end_s=18.0),
+    ]
+    deduplicate_clip_titles(two)
+    assert [c.title for c in two] == [
+        "本体的反恐起源与AI祛魅（上）",
+        "本体的反恐起源与AI祛魅（下）",
+        "Palantir金融产品线",
+    ]
+
+    three = [
+        ClipItem(clip_id="c1", index=1, title="看空Palantir。", start_utt=0, end_utt=1, start_s=0.0, end_s=5.0),
+        ClipItem(clip_id="c2", index=2, title="看空Palantir", start_utt=2, end_utt=3, start_s=6.0, end_s=10.0),
+        ClipItem(clip_id="c3", index=3, title="看空 Palantir", start_utt=4, end_utt=5, start_s=12.0, end_s=18.0),
+    ]
+    deduplicate_clip_titles(three)
+    assert three[0].title == "看空Palantir。"
+    assert three[1].title == "看空Palantir（上）"
+    assert three[2].title == "看空 Palantir（下）"
+
+    three_exact = [
+        ClipItem(clip_id="c1", index=1, title="看空Palantir", start_utt=0, end_utt=1, start_s=0.0, end_s=5.0),
+        ClipItem(clip_id="c2", index=2, title="看空Palantir", start_utt=2, end_utt=3, start_s=6.0, end_s=10.0),
+        ClipItem(clip_id="c3", index=3, title="看空 Palantir", start_utt=4, end_utt=5, start_s=12.0, end_s=18.0),
+    ]
+    deduplicate_clip_titles(three_exact)
+    assert [c.title for c in three_exact] == [
+        "看空Palantir（一）",
+        "看空Palantir（二）",
+        "看空 Palantir（三）",
+    ]
+
+
+def test_format_clip_parent_title_uses_remix_base_and_fallback(tmp_path: Path):
+    from clipcut.pipeline.verify_and_plan import format_clip_parent_title
+
+    clip = ClipItem(clip_id="c3", index=3, title="分解面试怎么答", start_utt=0, end_utt=1, start_s=0.0, end_s=10.0)
+    m = ProjectManifest(
+        project_id="test-parent-title",
+        source=MediaSource(
+            analysis_video=str(tmp_path / "v.mp4"),
+            render_video=str(tmp_path / "v.mp4"),
+            work_dir=str(tmp_path / "w"),
+            output_dir=str(tmp_path / "o"),
+        ),
+        metadata=VideoMetadata(original_title="Raw Title", original_theme_zh="企业AI工程化落地"),
+        remix=RemixConfig(title="Palantir FDE面试备考指南（速览混剪）"),
+        clips=[clip],
+    )
+    assert format_clip_parent_title(m, clip) == "Palantir FDE面试备考指南（#03）"
+
+    m.remix.cover_title = "FDE备考全景（混剪）"
+    assert format_clip_parent_title(m, clip) == "FDE备考全景（#03）"
+
+    m.remix.cover_title = ""
+    m.remix.title = "高光混剪集锦"
+    assert format_clip_parent_title(m, clip) == "企业AI工程化落地（#03）"
+
+
+def test_clip_cover_top_title_replaces_badges_and_affects_hash(tmp_path: Path):
+    import numpy as np
+    from PIL import Image
+    from clipcut.render.frame_selector import SelectedFrame
+    from clipcut.render.renderer import _compose_clip_cover_image, compute_cover_hash, render_natural_cover_image
+
+    blank = Image.new("RGB", (1280, 720), (40, 40, 40))
+    cov = render_natural_cover_image(
+        frame_img=blank,
+        faces=[],
+        width=1280,
+        height=720,
+        badge_text="",
+        dur_text="",
+        title="切片底部标题",
+        meta_parts=["嘉宾", "频道", "2026-12-13"],
+        top_title="AI主权辩论（#01）",
+    )
+    arr = np.asarray(cov)
+    # Centered top title pill must have Tiffany accent in top-center, and NOT at top-left badge edge
+    center_band = arr[:120, 460:820]
+    assert np.any((center_band[:, :, 1] > 120) & (center_band[:, :, 2] > 120) & (center_band[:, :, 0] < 80))
+    left_edge = arr[:120, :180]
+    assert not np.any((left_edge[:, :, 1] > 120) & (left_edge[:, :, 2] > 120) & (left_edge[:, :, 0] < 80))
+
+    raw_frame = tmp_path / "frame.jpg"
+    blank.save(raw_frame)
+    clip = ClipItem(clip_id="c1", index=1, title="禁用AI辅助后如何准备技术面", start_utt=0, end_utt=1, start_s=0.0, end_s=30.0)
+    m = ProjectManifest(
+        project_id="test-clip-cover",
+        source=MediaSource(
+            analysis_video=str(tmp_path / "v.mp4"),
+            render_video=str(tmp_path / "v.mp4"),
+            work_dir=str(tmp_path / "w"),
+            output_dir=str(tmp_path / "o"),
+            duration_s=600.0,
+        ),
+        metadata=VideoMetadata(channel_zh="The FDE Playbook", guest_zh="凯瑟琳", published_date="2026-10-20"),
+        remix=RemixConfig(title="Palantir FDE面试备考指南（速览混剪）"),
+        clips=[clip],
+    )
+    cfg = load_editorial_config()
+    h1 = compute_cover_hash(
+        key="c1", title=clip.title, categories=[], start_s=0.0, end_s=30.0,
+        manifest=m, cfg=cfg, published_date="2026-10-20", top_title="标题A（#01）",
+    )
+    h2 = compute_cover_hash(
+        key="c1", title=clip.title, categories=[], start_s=0.0, end_s=30.0,
+        manifest=m, cfg=cfg, published_date="2026-10-20", top_title="标题B（#01）",
+    )
+    assert h1 != h2
+
+    cover_out = tmp_path / "o" / "clip01.jpg"
+    ok = _compose_clip_cover_image(
+        selected=SelectedFrame(image_path=raw_frame, timestamp_s=5.0, faces=[], is_two_shot=False, score=5.0),
+        clip=clip,
+        manifest=m,
+        cfg=cfg,
+        published_date="2026-10-20",
+        cover_path=cover_out,
+    )
+    assert ok and cover_out.exists()
+
+
+def test_clip_portrait_frame_rendering_and_compilation_no_double_letterbox(tmp_path: Path, monkeypatch):
+    import subprocess
+    from PIL import Image
+    import clipcut.render.renderer as renderer
+    from clipcut.models import CompilationConfig
+    from clipcut.pipeline.verify_and_plan import compute_clip_render_hash
+    from clipcut.render.renderer import _render_compilation, render_single_clip_and_cover
+
+    src_vid = tmp_path / "v.mp4"
+    src_vid.write_bytes(b"mp4data" * 300)
+    work_dir = tmp_path / "w"
+    out_dir = tmp_path / "o"
+    store = ProjectStore(work_dir)
+    clip = ClipItem(
+        clip_id="clip_02",
+        index=2,
+        enabled=True,
+        title="禁用AI辅助后如何准备技术面",
+        summary="强调面试严禁AI辅助，需要复习基础算法与陌生代码库迭代。",
+        start_utt=0,
+        end_utt=1,
+        start_s=10.0,
+        end_s=55.0,
+    )
+    m = ProjectManifest(
+        project_id="test-clip-portrait",
+        source=MediaSource(
+            analysis_video=str(src_vid),
+            render_video=str(src_vid),
+            work_dir=str(work_dir),
+            output_dir=str(out_dir),
+            duration_s=1200.0,
+            fps=30.0,
+        ),
+        metadata=VideoMetadata(
+            channel_zh="The FDE Playbook",
+            guest_zh="凯瑟琳·休尔",
+            published_date="2026-10-20",
+        ),
+        remix=RemixConfig(title="Palantir FDE面试备考指南（速览混剪）"),
+        compilation=CompilationConfig(enabled=True, title="FDE备考合集（中长集锦）"),
+        clips=[clip],
+    )
+    store.save(m)
+
+    portrait_calls: list[dict[str, object]] = []
+    render_clip_calls: list[dict[str, object]] = []
+
+    def fake_portrait_overlay(**kw):
+        portrait_calls.append(dict(kw))
+        return Image.new("RGBA", (1080, 1920), (0, 0, 0, 0)), 500, 608
+
+    def fake_render_single_clip(source_video, clip_arg, out_path, fade_ms, use_vt, **kw):
+        render_clip_calls.append({"out_path": out_path, **kw})
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"mp4data" * 300)
+        return True, "libx264", ""
+
+    def fake_ok_mp4(out_p: Path):
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(b"mp4data" * 300)
+        return True, "libx264", ""
+
+    monkeypatch.setattr(renderer, "compose_portrait_frame_overlay_image", fake_portrait_overlay)
+    monkeypatch.setattr(renderer, "_render_single_clip", fake_render_single_clip)
+    monkeypatch.setattr(renderer, "_build_hero_pool_for_manifest", lambda *a, **k: [])
+    monkeypatch.setattr(renderer, "_generate_clip_cover", lambda **kw: False)
+    monkeypatch.setattr(renderer, "_generate_compilation_cover", lambda **kw: False)
+    monkeypatch.setattr(renderer, "_probe_video_wh", lambda *a, **k: (1920, 1080))
+    monkeypatch.setattr(renderer, "_overlay_nav_bar_on_video", lambda *a, **k: fake_ok_mp4(a[2]))
+    monkeypatch.setattr(renderer, "_create_title_card_video", lambda **kw: fake_ok_mp4(kw["out_mp4"])[0])
+    monkeypatch.setattr(renderer, "select_best_frame_for_interval", lambda **kw: None)
+    monkeypatch.setattr(renderer, "run_cancellable_subprocess", lambda cmd, **kw: fake_ok_mp4(Path(cmd[-1])) and subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    cfg = load_editorial_config()
+    cfg["navigation"] = {"style": "top_nav", "remix_style": "both", "compilation_style": "both", "screen_layout": "portrait"}
+    ok, _ = render_single_clip_and_cover(m, store, "clip_02", cfg=cfg)
+    assert ok is True
+    assert len(portrait_calls) == 1
+    assert portrait_calls[0]["title"] == "Palantir FDE面试备考指南（#02）"
+    assert portrait_calls[0]["show_nav"] is False
+    assert portrait_calls[0]["active_meta_title"] == "禁用AI辅助后如何准备技术面"
+    assert portrait_calls[0]["active_meta_summary"] == clip.summary
+    assert portrait_calls[0]["source_duration_text"] == "20:00"
+    assert portrait_calls[0]["total_duration_text"] == "00:45"
+
+    assert len(render_clip_calls) == 1
+    assert render_clip_calls[0]["overlay_png"] is not None
+    assert Path(str(render_clip_calls[0]["overlay_png"])).exists()
+    assert "pad=1080:1920" in str(render_clip_calls[0]["layout_vf"])
+
+    # Now run _render_compilation in portrait mode: it must NOT reuse the portrait-letterboxed clip.output_file
+    m_loaded = store.load()
+    m_loaded.clips[0].last_rendered_hash = compute_clip_render_hash(
+        m_loaded.clips[0], m_loaded.source.render_video, [], m_loaded.source.subtitle_sha256,
+        manifest=m_loaded, cfg=cfg, include_layout=False,
+    )
+    render_clip_calls.clear()
+    _render_compilation(m_loaded, store, cfg, False, "comp_no_dbl", hero_pool=[], published_date="2026-10-20")
+    assert len(render_clip_calls) == 1
+    assert render_clip_calls[0].get("overlay_png") is None
+    assert render_clip_calls[0].get("layout_vf", "") == ""

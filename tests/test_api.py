@@ -2114,6 +2114,648 @@ def test_open_project_nonexistent_video_does_not_create_dir(tmp_path: Path):
     assert not missing_dir.exists()
 
 
+def test_parallel_task_endpoints_patch_run_incremental_and_replan(tmp_path: Path, monkeypatch):
+    import clipcut.api.server as srv
+    from clipcut.models import CleanCutConfig, CutSegment, MediaSource, ProjectManifest, StageStatus, TaskSelection, Utterance
+    from clipcut.receipts import ProjectStore
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "audio_envelope.npz").write_bytes(b"npz")
+    src_vid = tmp_path / "src.mp4"
+    src_vid.write_bytes(b"vid")
+    store = ProjectStore(work_dir)
+    m = ProjectManifest(
+        project_id="test-tasks-01",
+        source=MediaSource(
+            analysis_video=str(src_vid),
+            render_video=str(src_vid),
+            duration_s=100.0,
+            work_dir=str(work_dir),
+            output_dir=str(tmp_path / "clips"),
+        ),
+        utterances=[Utterance(id=0, start_s=0.0, end_s=5.0, en="Hi", zh="你好")],
+        cut_segments=[
+            CutSegment(cut_id="cut_01", kind="ad", detector="llm", start_s=0.0, end_s=5.0, reason="ad"),
+            CutSegment(cut_id="cut_02", kind="political_sensitive", detector="llm", start_s=10.0, end_s=15.0, severity="high", reason="pol"),
+        ],
+        clean_cut=CleanCutConfig(enabled=True, cut_ads=True, cut_political_sensitive=True),
+    )
+    store.save(m)
+    monkeypatch.setattr(srv, "_get_store", lambda pid: store)
+
+    # 1. PATCH /tasks syncs clean_cut flags and enabled state
+    r_patch = client.patch(
+        "/api/projects/test-tasks-01/tasks",
+        json={"desensitize": True, "remove_ads": False, "clip": False},
+    )
+    assert r_patch.status_code == 200
+    pm = r_patch.json()["manifest"]
+    assert pm["tasks"] == {"desensitize": True, "remove_ads": False, "clip": False}
+    assert pm["clean_cut"]["cut_ads"] is False
+    assert pm["clean_cut"]["cut_political_sensitive"] is True
+    assert pm["clean_cut"]["enabled"] is True
+
+    # 2. POST /run with empty tasks -> 400
+    r_empty = client.post(
+        "/api/projects/test-tasks-01/run",
+        json={"stages": None, "tasks": {"desensitize": False, "remove_ads": False, "clip": False}},
+    )
+    assert r_empty.status_code == 400
+
+    # Stub worker execution for /run and /replan-strategy
+    calls: list[dict] = []
+
+    class FakeThread:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(srv.threading, "Thread", FakeThread)
+    monkeypatch.setattr(
+        srv,
+        "run_existing_project_stages",
+        lambda wd, stages, **kw: calls.append({"stages": list(stages), **kw}),
+    )
+
+    # 3. Run standalone 脱敏 (desensitize=True, remove_ads=False, clip=False)
+    r_pol = client.post(
+        "/api/projects/test-tasks-01/run",
+        json={"stages": None, "tasks": {"desensitize": True, "remove_ads": False, "clip": False}},
+    )
+    assert r_pol.status_code == 200
+    assert r_pol.json()["stages"] == ["signals", "scan_cuts"]
+    assert calls[-1]["scan_ads"] is False
+    assert calls[-1]["scan_political"] is True
+    assert calls[-1]["render_targets"] is None
+
+    # 4. Run standalone 去广告 + include_render=True
+    r_ad_ren = client.post(
+        "/api/projects/test-tasks-01/run",
+        json={
+            "stages": None,
+            "include_render": True,
+            "tasks": {"desensitize": False, "remove_ads": True, "clip": False},
+        },
+    )
+    assert r_ad_ren.status_code == 200
+    assert r_ad_ren.json()["stages"] == ["signals", "scan_cuts", "render"]
+    assert calls[-1]["scan_ads"] is True
+    assert calls[-1]["scan_political"] is False
+    assert calls[-1]["render_targets"] == ["clean_cut"]
+
+    # 5. Run standalone 切片 (skips scan_cuts)
+    r_clip = client.post(
+        "/api/projects/test-tasks-01/run",
+        json={"stages": None, "tasks": {"desensitize": False, "remove_ads": False, "clip": True}},
+    )
+    assert r_clip.status_code == 200
+    assert r_clip.json()["stages"] == ["signals", "analyze", "verify_and_plan"]
+
+    # 6. Incremental addition: mark signals + political scan completed, then add 去广告
+    m2 = store.load()
+    m2.stages["signals"] = StageStatus(status="completed")
+    m2.stages["scan_cuts"] = StageStatus(status="completed")
+    m2.clean_cut.political_scanned_at = "2026-12-08T00:00:00Z"
+    m2.clean_cut.ads_scanned_at = None
+    m2.tasks = TaskSelection(desensitize=True, remove_ads=True, clip=False)
+    store.save(m2)
+
+    r_inc = client.post("/api/projects/test-tasks-01/run", json={"stages": None})
+    assert r_inc.status_code == 200
+    assert r_inc.json()["stages"] == ["scan_cuts"]
+    assert calls[-1]["scan_ads"] is True
+    assert calls[-1]["scan_political"] is False
+
+    # 7. Replan with standalone 脱敏 skips analyze/verify_and_plan and passes scan_ads=False
+    r_rep = client.post(
+        "/api/projects/test-tasks-01/replan-strategy",
+        json={
+            "delete_rendered_files": False,
+            "tasks": {"desensitize": True, "remove_ads": False, "clip": False},
+        },
+    )
+    assert r_rep.status_code == 200
+    assert r_rep.json()["stages"] == ["scan_cuts"]
+    assert calls[-1]["scan_ads"] is False
+    assert calls[-1]["scan_political"] is True
+
+
+def test_substitute_global_replace_and_speaker_api_endpoints(tmp_path: Path, monkeypatch):
+    import clipcut.api.server as srv
+    from clipcut.models import (
+        CleanCutConfig,
+        CutSegment,
+        MediaSource,
+        ProjectManifest,
+        SpeakerInfo,
+        SpeakerTurn,
+        Utterance,
+    )
+    from clipcut.receipts import ProjectStore
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    clean_vid = tmp_path / "src.mp4"
+    clean_vid.write_bytes(b"vid")
+    hard_vid = tmp_path / "src_hardsub.mp4"
+    hard_vid.write_bytes(b"hard")
+
+    store = ProjectStore(work_dir)
+    utts = [
+        Utterance(id=0, start_s=0.0, end_s=22.0, en="China AI ecosystem.", zh="中国的AI生态。", speaker="Roger"),
+        Utterance(id=1, start_s=23.0, end_s=46.0, en="Taiwan president commented on sovereignty.", zh="台湾总统谈及主权独立。", speaker="Mark"),
+    ]
+    m = ProjectManifest(
+        project_id="test-sub-spk-01",
+        source=MediaSource(
+            analysis_video=str(clean_vid),
+            render_video=str(hard_vid),
+            duration_s=50.0,
+            work_dir=str(work_dir),
+            output_dir=str(tmp_path / "clips"),
+        ),
+        utterances=utts,
+        cut_segments=[
+            CutSegment(
+                cut_id="cut_01",
+                kind="political_sensitive",
+                subtype="sovereignty_and_normative_terms",
+                severity="high",
+                recommended_action="delete",
+                start_utt=1,
+                end_utt=1,
+                start_s=23.0,
+                end_s=46.0,
+                quote="台湾总统谈及主权独立。",
+                sensitive_terms_zh=["台湾总统"],
+                sensitive_terms_en=["Taiwan president"],
+            )
+        ],
+        clean_cut=CleanCutConfig(enabled=True, cut_political_sensitive=True, sensitivity="balanced"),
+        speakers=[
+            SpeakerInfo(speaker_id="SPK_01", name="Roger", role="guest", turn_count=1, utterance_count=1, total_duration_s=22.0),
+            SpeakerInfo(speaker_id="SPK_02", name="Mark", role="host", turn_count=1, utterance_count=1, total_duration_s=23.0),
+        ],
+        speaker_turns=[
+            SpeakerTurn(turn_id="T001", speaker_id="SPK_01", speaker_name="Roger", start_utt=0, end_utt=0, start_s=0.0, end_s=22.0, title="中国AI"),
+            SpeakerTurn(turn_id="T002", speaker_id="SPK_02", speaker_name="Mark", start_utt=1, end_utt=1, start_s=23.0, end_s=46.0, title="涉台讨论"),
+        ],
+    )
+    store.save(m)
+    monkeypatch.setattr(srv, "_get_store", lambda pid: store)
+
+    # 1. Patch clean_cut with substitute + global_replace_enabled=True
+    r_cc = client.patch(
+        "/api/projects/test-sub-spk-01/clean-cut",
+        json={
+            "political_action": "substitute",
+            "global_replace_enabled": True,
+            "term_substitutions": [
+                {"rule_id": "sub_china", "source_zh": "中国", "target_zh": "东大", "source_en": "China", "target_en": "", "enabled": True}
+            ],
+        },
+    )
+    assert r_cc.status_code == 200
+    d_cc = r_cc.json()
+    assert d_cc["manifest"]["clean_cut"]["political_action"] == "substitute"
+    assert d_cc["manifest"]["clean_cut"]["global_replace_enabled"] is True
+    assert "cut_01" in d_cc["substitute_block_reasons"]
+
+    # 2. Even with 0 cut_segments, GET preserves clean_cut.enabled=True when global_replace_enabled=True
+    m_zero = store.load()
+    m_zero.cut_segments = []
+    m_zero.clean_cut.enabled = True
+    m_zero.clean_cut.global_replace_enabled = True
+    store.save(m_zero)
+
+    r_get = client.get("/api/projects/test-sub-spk-01")
+    assert r_get.status_code == 200
+    assert r_get.json()["manifest"]["clean_cut"]["enabled"] is True
+    assert len(r_get.json()["effective_term_substitutions"]) == 1
+
+    # 3. Config content-filter GET/PUT/POST reset with term_substitutions
+    tmp_cfg = tmp_path / "editorial.yaml"
+    tmp_cfg.write_text("content_filter:\n  sensitivity: balanced\n", encoding="utf-8")
+    monkeypatch.setattr("clipcut.config.DEFAULT_CONFIG_PATH", tmp_cfg)
+    r_cfg_put = client.put(
+        "/api/config/content-filter",
+        json={
+            "default_political_action": "substitute",
+            "default_global_replace_enabled": True,
+            "term_substitutions": [
+                {"rule_id": "sub_test", "source_zh": "中国", "target_zh": "东大", "enabled": True}
+            ],
+        },
+    )
+    assert r_cfg_put.status_code == 200
+    assert r_cfg_put.json()["default_political_action"] == "substitute"
+    assert r_cfg_put.json()["default_global_replace_enabled"] is True
+    assert r_cfg_put.json()["term_substitutions"][0]["target_zh"] == "东大"
+
+    r_cfg_reset = client.post("/api/config/content-filter/reset", json={})
+    assert r_cfg_reset.status_code == 200
+    assert r_cfg_reset.json()["default_global_replace_enabled"] is False
+    assert len(r_cfg_reset.json()["term_substitutions"]) == 2
+
+    # 4. Clip plan PATCH + apply-speaker-plan sync fast path
+    r_cp = client.patch(
+        "/api/projects/test-sub-spk-01/clip-plan",
+        json={"mode": "by_speaker", "target_speakers": ["Roger"], "speaker_min_seconds": 15.0},
+    )
+    assert r_cp.status_code == 200
+    assert r_cp.json()["manifest"]["clip_plan"]["mode"] == "by_speaker"
+
+    r_apply = client.post(
+        "/api/projects/test-sub-spk-01/clips/apply-speaker-plan",
+        json={"target_speakers": ["Roger"], "speaker_min_seconds": 15.0},
+    )
+    assert r_apply.status_code == 200
+    d_ap = r_apply.json()
+    assert d_ap["applied_sync"] is True
+    assert len(d_ap["manifest"]["clips"]) == 1
+    assert d_ap["manifest"]["clips"][0]["speaker"] == "Roger"
+
+    # 5. Speaker detect background endpoint
+    class FakeThread:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(srv.threading, "Thread", FakeThread)
+    monkeypatch.setattr(srv, "detect_speakers_and_turns", lambda m_in, *a, **kw: m_in)
+    r_det = client.post("/api/projects/test-sub-spk-01/speakers/detect", json={"force": False})
+    assert r_det.status_code == 200
+    assert r_det.json()["started"] is True
+
+    # 6. Topic clip-plan PATCH + apply-topic-plan validation & launch
+    r_tp_patch = client.patch(
+        "/api/projects/test-sub-spk-01/clip-plan",
+        json={
+            "mode": "by_topic",
+            "topic_query": "Palantir或数据治理技术相关",
+            "topic_min_seconds": 35.0,
+            "topic_include_context": True,
+        },
+    )
+    assert r_tp_patch.status_code == 200
+    assert r_tp_patch.json()["manifest"]["clip_plan"]["mode"] == "by_topic"
+    assert r_tp_patch.json()["manifest"]["clip_plan"]["topic_query"] == "Palantir或数据治理技术相关"
+
+    r_tp_bad = client.post(
+        "/api/projects/test-sub-spk-01/clips/apply-topic-plan",
+        json={"topic_query": "   "},
+    )
+    assert r_tp_bad.status_code == 400
+
+    topic_calls: list[dict] = []
+    monkeypatch.setattr(
+        srv,
+        "run_existing_project_stages",
+        lambda wd, stages, **kw: topic_calls.append({"stages": list(stages), **kw}),
+    )
+    r_tp_ok = client.post(
+        "/api/projects/test-sub-spk-01/clips/apply-topic-plan",
+        json={
+            "topic_query": "Palantir股票相关",
+            "topic_min_seconds": 25.0,
+            "topic_include_context": True,
+        },
+    )
+    assert r_tp_ok.status_code == 200
+    d_tp = r_tp_ok.json()
+    assert d_tp["started"] is True
+    assert d_tp["manifest"]["clip_plan"]["mode"] == "by_topic"
+    assert d_tp["manifest"]["clip_plan"]["topic_query"] == "Palantir股票相关"
+    assert topic_calls and topic_calls[-1]["stages"] == ["signals", "analyze", "verify_and_plan"]
+
+
+def test_api_desensitize_scope_and_clip_desensitize_endpoints(tmp_path: Path, monkeypatch):
+    from clipcut.api import server as srv
+    from clipcut.models import CleanCutConfig, ClipItem, CutSegment, MediaSource, ProjectManifest, TaskSelection, Utterance
+    from clipcut.receipts import ProjectStore
+
+    clean_vid = tmp_path / "src.mp4"
+    clean_vid.write_bytes(b"vid")
+    store = ProjectStore(tmp_path / "work")
+    m = ProjectManifest(
+        project_id="test-clip-desens-api-01",
+        source=MediaSource(
+            analysis_video=str(clean_vid),
+            render_video=str(clean_vid),
+            duration_s=60.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "out"),
+        ),
+        tasks=TaskSelection(desensitize=True, remove_ads=False, clip=True),
+        utterances=[
+            Utterance(id=0, start_s=0.0, end_s=10.0, zh="第一句安全内容", en="Safe clip one"),
+            Utterance(id=1, start_s=20.0, end_s=30.0, zh="台独内容需要处理", en="Sensitive clip two"),
+        ],
+        clips=[
+            ClipItem(clip_id="c1", index=1, enabled=True, title="Safe", start_utt=0, end_utt=0, start_s=0.0, end_s=10.0),
+            ClipItem(clip_id="c2", index=2, enabled=True, title="Sensitive", start_utt=1, end_utt=1, start_s=20.0, end_s=30.0),
+        ],
+        cut_segments=[
+            CutSegment(cut_id="cut_01", kind="political_sensitive", enabled=True, detector="llm", start_utt=1, end_utt=1, start_s=21.0, end_s=28.0, severity="high", reason="红线"),
+        ],
+        clean_cut=CleanCutConfig(enabled=False, desensitize_scope="full_video", cut_political_sensitive=False),
+    )
+    store.save(m)
+    monkeypatch.setattr(srv, "_get_store", lambda _pid: store)
+
+    class SyncThread:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+
+        def start(self):
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(srv.threading, "Thread", SyncThread)
+
+    # 1. Empty clip_ids rejected
+    r_bad = client.post("/api/projects/test-clip-desens-api-01/clips/desensitize", json={"clip_ids": []})
+    assert r_bad.status_code == 400
+
+    # 2. Switch desensitize_scope via PATCH /clean-cut
+    r_scope = client.patch("/api/projects/test-clip-desens-api-01/clean-cut", json={"desensitize_scope": "clips"})
+    assert r_scope.status_code == 200
+    assert r_scope.json()["manifest"]["clean_cut"]["desensitize_scope"] == "clips"
+
+    # 3. Single/multi clip desensitize runs clip-scoped scan when full video is not desensitized
+    scan_calls: list[dict] = []
+
+    def fake_scan(manifest_in, st, cfg, run_id, **kw):
+        scan_calls.append(dict(kw))
+        for c in manifest_in.clips:
+            if c.clip_id in (kw.get("clip_ids") or []):
+                c.desensitize_enabled = True
+                c.desensitize_scanned_at = "2026-12-08T00:00:00Z"
+        srv.sync_all_render_hashes(manifest_in, cfg)
+        st.save(manifest_in)
+        return manifest_in
+
+    monkeypatch.setattr(srv, "scan_cut_segments", fake_scan)
+    r_cd = client.post(
+        "/api/projects/test-clip-desens-api-01/clips/desensitize",
+        json={"clip_ids": ["c2"], "sensitivity": "strict", "political_action": "delete"},
+    )
+    assert r_cd.status_code == 200
+    d_cd = r_cd.json()
+    assert d_cd["started"] is True
+    assert d_cd["already_desensitized"] is False
+    assert d_cd["clip_ids"] == ["c2"]
+    assert scan_calls and scan_calls[-1]["clip_ids"] == ["c2"]
+    assert store.load().clips[1].desensitize_enabled is True
+    assert store.load().clips[0].desensitize_enabled is False
+
+    # 4. PATCH /clips/{id} toggles desensitize_enabled & updates render hash
+    h_before = store.load().clips[1].render_hash
+    r_tog = client.patch("/api/projects/test-clip-desens-api-01/clips/c2", json={"desensitize_enabled": False})
+    assert r_tog.status_code == 200
+    assert r_tog.json()["manifest"]["clips"][1]["desensitize_enabled"] is False
+    assert r_tog.json()["manifest"]["clips"][1]["render_hash"] != h_before
+
+    # 5. When full video IS already desensitized, POST /clips/desensitize reports already_desensitized=True without scanning
+    m_full = store.load()
+    m_full.clean_cut.desensitize_scope = "full_video"
+    m_full.clean_cut.political_scanned_at = "2026-12-08T01:00:00Z"
+    m_full.clean_cut.cut_political_sensitive = True
+    store.save(m_full)
+    prev_calls = len(scan_calls)
+    r_already = client.post("/api/projects/test-clip-desens-api-01/clips/desensitize", json={"clip_ids": ["c1", "c2"]})
+    assert r_already.status_code == 200
+    d_al = r_already.json()
+    assert d_al["started"] is False
+    assert d_al["already_desensitized"] is True
+    assert d_al["scope"] == "full_video"
+    assert len(scan_calls) == prev_calls
+
+
+def test_patch_and_suggest_titles_sync_publish_draft_and_dedup(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import clipcut.api.server as srv
+    from clipcut.models import ClipItem, MediaSource, ProjectManifest, PublishDraft, RemixConfig, RemixItem, Utterance
+    from clipcut.pipeline import verify_and_plan as vp
+    from clipcut.receipts import ProjectStore
+
+    src_vid = tmp_path / "src.mp4"
+    src_vid.write_bytes(b"vid")
+    store = ProjectStore(tmp_path / "work")
+    m = ProjectManifest(
+        project_id="test-title-sync-01",
+        source=MediaSource(
+            analysis_video=str(src_vid),
+            render_video=str(src_vid),
+            duration_s=100.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "out"),
+        ),
+        utterances=[
+            Utterance(id=0, start_s=0.0, end_s=5.0, en="Ontology began in counterterrorism.", zh="本体最早用于反恐行动。"),
+            Utterance(id=1, start_s=6.0, end_s=12.0, en="AI breaks old ontology assumptions.", zh="AI 时代打破了旧本体假设。"),
+        ],
+        clips=[
+            ClipItem(
+                clip_id="clip_01",
+                index=1,
+                title="旧切片一标题",
+                cover_title="",
+                start_utt=0,
+                end_utt=0,
+                start_s=0.0,
+                end_s=5.0,
+                publish_draft=PublishDraft(
+                    title="旧切片一标题",
+                    wechat_title="旧短标题",
+                    cover_title="旧切片一标题",
+                ),
+            ),
+            ClipItem(
+                clip_id="clip_02",
+                index=2,
+                title="另一支独立切片",
+                cover_title="",
+                start_utt=1,
+                end_utt=1,
+                start_s=6.0,
+                end_s=12.0,
+            ),
+        ],
+        remix=RemixConfig(
+            enabled=True,
+            title="旧混剪标题",
+            items=[RemixItem(remix_id="r1", order=1, enabled=True, card_title="反恐起源", start_utt=0, end_utt=0, start_s=0.0, end_s=5.0)],
+            publish_draft=PublishDraft(title="旧混剪标题", wechat_title="旧混剪", cover_title="旧混剪标题"),
+        ),
+    )
+    store.save(m)
+    monkeypatch.setattr(srv, "_get_store", lambda pid: store)
+
+    # 1. PATCH clip title & cover_title syncs publish_draft and clears stale wechat_title
+    r_patch = client.patch(
+        "/api/projects/test-title-sync-01/clips/clip_01",
+        json={"title": "主页面新切片标题", "cover_title": "主页面新封面标题"},
+    )
+    assert r_patch.status_code == 200
+    c1 = r_patch.json()["manifest"]["clips"][0]
+    assert c1["title"] == "主页面新切片标题"
+    assert c1["cover_title"] == "主页面新封面标题"
+    assert c1["publish_draft"]["title"] == "主页面新切片标题"
+    assert c1["publish_draft"]["cover_title"] == "主页面新封面标题"
+    assert c1["publish_draft"]["wechat_title"] == ""
+
+    # 2. Clear cover_title and call POST /clips/clip_01/suggest-title
+    client.patch("/api/projects/test-title-sync-01/clips/clip_01", json={"cover_title": ""})
+    prompts_seen: list[str] = []
+
+    class FakeLLM:
+        def __init__(self, _cfg):
+            pass
+
+        def generate_json(self, prompt: str, **kwargs):
+            prompts_seen.append(prompt)
+            if "remix_title" in prompt:
+                return SimpleNamespace(
+                    provider="dashscope",
+                    model="mock",
+                    elapsed_ms=5,
+                    parsed={"remix_title": "Palantir本体祛魅与反恐起源"},
+                )
+            # First return colliding title with clip_02 to test dedup guard
+            return SimpleNamespace(
+                provider="dashscope",
+                model="mock",
+                elapsed_ms=5,
+                parsed={"clip_title": "另一支独立切片"},
+            )
+
+    monkeypatch.setattr(vp, "ClipCutLLM", FakeLLM)
+    r_sug_clip = client.post("/api/projects/test-title-sync-01/clips/clip_01/suggest-title")
+    assert r_sug_clip.status_code == 200
+    assert "另一支独立切片" in prompts_seen[0]
+    sc = r_sug_clip.json()["manifest"]["clips"]
+    assert sc[0]["title"] != sc[1]["title"]
+    assert sc[0]["publish_draft"]["title"] == sc[0]["title"]
+    assert sc[0]["publish_draft"]["cover_title"] == sc[0]["title"]
+
+    # 3. POST /remix/suggest-title updates remix.title and syncs remix.publish_draft
+    r_sug_rmx = client.post("/api/projects/test-title-sync-01/remix/suggest-title")
+    assert r_sug_rmx.status_code == 200
+    rmx = r_sug_rmx.json()["manifest"]["remix"]
+    assert "Palantir本体祛魅与反恐起源" in rmx["title"]
+    assert rmx["publish_draft"]["title"] == rmx["title"]
+    assert rmx["publish_draft"]["cover_title"] == rmx["title"]
+
+
+def test_batch_publish_accepts_remix_compilation_and_clean_cut(tmp_path: Path, monkeypatch):
+    from clipcut.models import (
+        CleanCutConfig,
+        ClipItem,
+        CompilationConfig,
+        MediaSource,
+        ProjectManifest,
+        RemixConfig,
+        VideoMetadata,
+    )
+    from clipcut.receipts import ProjectStore
+    import clipcut.api.server as srv
+    import clipcut.publish.publishers as pub_mod
+
+    rmx_mp4 = tmp_path / "clips" / "remix.mp4"
+    cmp_mp4 = tmp_path / "clips" / "comp.mp4"
+    cc_mp4 = tmp_path / "clips" / "clean.mp4"
+    c1_mp4 = tmp_path / "clips" / "c1.mp4"
+    rmx_mp4.parent.mkdir(parents=True, exist_ok=True)
+    for p in (rmx_mp4, cmp_mp4, cc_mp4, c1_mp4):
+        p.write_bytes(b"mp4")
+
+    store = ProjectStore(tmp_path / "work")
+    m = ProjectManifest(
+        project_id="test-batch-all-targets",
+        source=MediaSource(
+            analysis_video=str(c1_mp4),
+            render_video=str(c1_mp4),
+            duration_s=120.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "clips"),
+        ),
+        metadata=VideoMetadata(original_title="Palantir FDE", original_theme_zh="Palantir FDE面试备考"),
+        remix=RemixConfig(enabled=True, title="FDE面试备考指南（速览混剪）", output_file=str(rmx_mp4)),
+        compilation=CompilationConfig(enabled=True, title="FDE面试备考指南（中长集锦）", output_file=str(cmp_mp4)),
+        clean_cut=CleanCutConfig(enabled=True, title="FDE面试备考指南（完整版）", output_file=str(cc_mp4)),
+        clips=[
+            ClipItem(clip_id="c1", index=1, enabled=True, title="四项核心特质", start_utt=0, end_utt=1, start_s=0.0, end_s=10.0, output_file=str(c1_mp4)),
+            ClipItem(clip_id="c2", index=2, enabled=True, title="未渲染切片", start_utt=2, end_utt=3, start_s=12.0, end_s=20.0, output_file=None),
+        ],
+    )
+    store.save(m)
+    monkeypatch.setattr(srv, "_get_store", lambda _pid: store)
+
+    pub_calls: list[tuple[str, list[str], str | None]] = []
+
+    def fake_publish_to_platforms(*, store, target, platforms, collection=None, **kw):
+        pub_calls.append((target, list(platforms), collection))
+        return store.load()
+
+    monkeypatch.setattr(pub_mod, "publish_to_platforms", fake_publish_to_platforms)
+
+    orig_thread = srv.threading.Thread
+
+    class FakeThread:
+        def __init__(self, *args, target=None, daemon=None, **kwargs):
+            self._real = None if (args == () and not kwargs and callable(target)) else orig_thread(*args, target=target, daemon=daemon, **kwargs)
+            self._target = target
+
+        def start(self):
+            if self._real is not None:
+                return self._real.start()
+            if self._target:
+                self._target()
+
+    monkeypatch.setattr(srv.threading, "Thread", FakeThread)
+
+    # 1. Explicit targets including remix, compilation, clean_cut, c1, and unrendered c2
+    r_ok = client.post(
+        "/api/projects/test-batch-all-targets/publish/batch",
+        json={
+            "targets": ["remix", "compilation", "clean_cut", "c1", "c2"],
+            "platforms": ["bilibili"],
+            "collection": "FDE专题合集",
+            "skip_already_published": True,
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    body = r_ok.json()
+    assert body["targets"] == ["remix", "compilation", "clean_cut", "c1"]
+    assert body["skipped_unrendered"] == ["c2"]
+    assert pub_calls == [
+        ("remix", ["bilibili"], "FDE专题合集"),
+        ("compilation", ["bilibili"], "FDE专题合集"),
+        ("clean_cut", ["bilibili"], "FDE专题合集"),
+        ("c1", ["bilibili"], "FDE专题合集"),
+    ]
+
+    # 2. Title validation applies to remix / compilation too
+    m2 = store.load()
+    m2.compilation.title = "超长精选集标题" * 15
+    store.save(m2)
+    r_err = client.post(
+        "/api/projects/test-batch-all-targets/publish/batch",
+        json={"targets": ["compilation"], "platforms": ["bilibili"]},
+    )
+    assert r_err.status_code == 400
+    assert "精选集" in r_err.json()["detail"]
+
+
+
 
 
 

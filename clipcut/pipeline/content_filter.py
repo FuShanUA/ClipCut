@@ -17,7 +17,15 @@ from ..cancel import JobCancelledError, check_cancelled, run_cancellable_subproc
 from ..config import load_editorial_config
 from ..crop import crop_hash_payload, resolve_effective_crop
 from ..llm import ClipCutLLM, DEFAULT_TEXT_FALLBACK_MODELS, parse_provider_model
-from ..models import CutSegment, ProjectManifest, Utterance, VisualMaskBox, utc_now_iso
+from ..models import (
+    ClipItem,
+    CutSegment,
+    ProjectManifest,
+    TermSubstitutionRule,
+    Utterance,
+    VisualMaskBox,
+    utc_now_iso,
+)
 from ..receipts import ProjectStore
 from ..splice import (
     has_active_project_splice,
@@ -29,8 +37,27 @@ from .visual_ocr import detect_visual_ocr_redline_segments, match_hard_redline_t
 
 
 VALID_SEVERITIES = ("high", "medium", "low")
-VALID_POLITICAL_ACTIONS = ("auto", "delete", "mask", "precise_mask")
-VALID_SEGMENT_ACTIONS = ("inherit", "delete", "mask", "precise_mask")
+VALID_POLITICAL_ACTIONS = ("auto", "delete", "mask", "precise_mask", "substitute")
+VALID_SEGMENT_ACTIONS = ("inherit", "delete", "mask", "precise_mask", "substitute")
+
+DEFAULT_TERM_SUBSTITUTIONS: list[dict[str, Any]] = [
+    {
+        "rule_id": "sub_china",
+        "source_zh": "中国",
+        "target_zh": "东大",
+        "source_en": "China",
+        "target_en": "",
+        "enabled": True,
+    },
+    {
+        "rule_id": "sub_taiwan",
+        "source_zh": "台湾",
+        "target_zh": "台湾省",
+        "source_en": "Taiwan",
+        "target_en": "",
+        "enabled": True,
+    },
+]
 
 _DEFAULT_ZH_TO_EN_TERMS: dict[str, list[str]] = {
     "习近平": ["xi jinping", "xi"],
@@ -258,6 +285,78 @@ def _safe_load_cfg(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         return {}
 
 
+def normalize_term_substitutions(raw: Any) -> list[TermSubstitutionRule]:
+    """Validate and normalize term substitution rules into TermSubstitutionRule objects."""
+    if not isinstance(raw, list):
+        return []
+    out: list[TermSubstitutionRule] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw, 1):
+        if isinstance(item, TermSubstitutionRule):
+            data = item.model_dump()
+        elif isinstance(item, dict):
+            data = dict(item)
+        else:
+            continue
+        sz = str(data.get("source_zh") or "").strip()
+        tz = str(data.get("target_zh") or "").strip()
+        se = str(data.get("source_en") or "").strip()
+        te = str(data.get("target_en") or "").strip()
+        if not sz and not se:
+            continue
+        rid = str(data.get("rule_id") or f"sub_{idx}").strip() or f"sub_{idx}"
+        if rid in seen_ids:
+            rid = f"{rid}_{idx}"
+        seen_ids.add(rid)
+        out.append(
+            TermSubstitutionRule(
+                rule_id=rid,
+                source_zh=sz,
+                target_zh=tz,
+                source_en=se,
+                target_en=te,
+                enabled=bool(data.get("enabled", True)),
+            )
+        )
+    return out
+
+
+def get_default_term_substitutions(cfg: dict[str, Any] | None = None) -> list[TermSubstitutionRule]:
+    """Read default term substitution rules from editorial config, falling back to starter defaults only if missing."""
+    resolved = _safe_load_cfg(cfg)
+    cf = resolved.get("content_filter")
+    if isinstance(cf, dict) and "term_substitutions" in cf:
+        return normalize_term_substitutions(cf.get("term_substitutions"))
+    return normalize_term_substitutions(DEFAULT_TERM_SUBSTITUTIONS)
+
+
+def get_effective_term_substitutions(
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+    *,
+    enabled_only: bool = True,
+) -> list[TermSubstitutionRule]:
+    """Return project term substitution rules (or config defaults when project rules are unset)."""
+    proj_rules = getattr(manifest.clean_cut, "term_substitutions", None)
+    if proj_rules is not None:
+        rules = normalize_term_substitutions(proj_rules)
+    else:
+        rules = get_default_term_substitutions(cfg)
+    if enabled_only:
+        return [r for r in rules if r.enabled]
+    return rules
+
+
+def get_active_global_substitutions(
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+) -> list[TermSubstitutionRule]:
+    """Return enabled substitution rules when global uniform replacement is switched on."""
+    if not bool(getattr(manifest.clean_cut, "global_replace_enabled", False)):
+        return []
+    return get_effective_term_substitutions(manifest, cfg, enabled_only=True)
+
+
 def get_political_profiles(cfg: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """Load, validate, and normalize political sensitivity profiles from config with defaults."""
     resolved = _safe_load_cfg(cfg)
@@ -382,13 +481,238 @@ def is_visual_ocr_segment(seg: CutSegment) -> bool:
     return str(getattr(seg, "detector", "") or "") == "visual_ocr" or bool(getattr(seg, "visual_boxes", None))
 
 
+_TAIWAN_DIRECT_SOVEREIGNTY_RE = re.compile(
+    r"(?:台独|中华民国|台湾总统|台湾国|两个中国|一中一台|一边一国|"
+    r"republic\s+of\s+china|president\s+of\s+taiwan|taiwanese\s+president|"
+    r"taiwan\s+independence|independent\s+country|sovereign\s+state|sovereign\s+nation)",
+    re.IGNORECASE,
+)
+_TAIWAN_MENTION_RE = re.compile(r"(?:台湾|台海|taiwan)", re.IGNORECASE)
+_TAIWAN_POLITICAL_CUE_RE = re.compile(
+    r"(?:独立|主权|国家|政权|民主|选举|总统|政府|宪法|外交|建交|承认|入侵|武统|攻台|封锁|战争|军事|威慑|防卫|协防|保卫|危机|冲突|分裂|统一|一国两制|一个中国|自由世界|威权|独裁|"
+    r"invade|invasion|attack|defend|defense|deter|deterrence|war|military|blockade|"
+    r"sovereign|independence|democracy|democratic|country|nation|government|election|president|reunification|one\s+china|regime|ccp|communist)",
+    re.IGNORECASE,
+)
+_REGIME_LEADER_CUE_RE = re.compile(
+    r"(?:习近平|习主席|中南海|中共|中国共产党|政权|独裁|暴政|威权|极权|清洗|镇压|迫害|人权|审查|解放军|国安部|"
+    r"xi\s+jinping|ccp|chinese\s+communist\s+party|dictator|dictatorship|authoritarian|totalitarian|tyranny|regime|crackdown|oppression|human\s+rights|censorship|\bpla\b|ministry\s+of\s+state\s+security)",
+    re.IGNORECASE,
+)
+
+
+def _segment_combined_context_text(seg: CutSegment, manifest: ProjectManifest | None = None) -> str:
+    parts: list[str] = [
+        str(seg.quote or ""),
+        str(seg.reason or ""),
+        *(str(x) for x in (seg.sensitive_terms_zh or [])),
+        *(str(x) for x in (seg.precise_terms_zh or [])),
+        *(str(x) for x in (seg.sensitive_terms_en or [])),
+        *(str(x) for x in (seg.precise_terms_en or [])),
+    ]
+    if manifest is not None:
+        for u in _segment_overlapping_utterances(manifest, seg):
+            if u.zh:
+                parts.append(u.zh)
+            if u.en:
+                parts.append(u.en)
+    return " ".join(p for p in parts if p)
+
+
+def get_substitute_block_reason(
+    seg: CutSegment,
+    manifest: ProjectManifest | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Return a non-empty reason if term-substitution is forbidden for this segment in strict political contexts."""
+    if seg.kind != "political_sensitive" or is_visual_ocr_segment(seg):
+        return "非字幕脱敏片段不支持词级替代"
+    if not bool(getattr(seg, "substitute_allowed", True)):
+        return str(getattr(seg, "substitute_forbidden_reason", "") or "").strip() or (
+            "AI 判定本段含明确涉政/涉台政治性判断，禁用词级替代"
+        )
+    subtype = str(getattr(seg, "subtype", "") or "").strip().lower()
+    if subtype in ("hard_redline", "hard_redline_guard", "national_honor_and_public_service"):
+        return "涉及法定硬红线或国家荣誉/军警形象，严禁使用替代策略"
+
+    combined = _segment_combined_context_text(seg, manifest)
+    if _TAIWAN_DIRECT_SOVEREIGNTY_RE.search(combined) or (
+        _TAIWAN_MENTION_RE.search(combined) and _TAIWAN_POLITICAL_CUE_RE.search(combined)
+    ):
+        return "明确涉及对台湾的政治性判断、主权定性或台海军事描述，严禁使用替代策略"
+    if _REGIME_LEADER_CUE_RE.search(combined):
+        return "涉及明确政治体制/领导人/意识形态定性描述，严禁使用替代策略"
+
+    sev = str(getattr(seg, "severity", "high") or "high").strip().lower()
+    if sev == "high":
+        return "高危法定红线段禁用词级替代"
+
+    if manifest is not None:
+        sens = str(getattr(manifest.clean_cut, "sensitivity", "strict") or "strict").strip().lower()
+        if sens == "strict" and subtype in ("sovereignty_and_normative_terms", "policy_sensitive"):
+            return "严格模式下明确主权/政策体制批评禁用词级替代"
+    _ = cfg
+    return ""
+
+
+def is_substitute_blocked(
+    seg: CutSegment,
+    manifest: ProjectManifest | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> bool:
+    return bool(get_substitute_block_reason(seg, manifest, cfg))
+
+
+def _compile_substitution_en_pattern(term: str) -> re.Pattern[str] | None:
+    parts = [re.escape(p) for p in str(term or "").split() if p]
+    if not parts:
+        return None
+    body = r"\s+".join(parts)
+    return re.compile(rf"(?<![A-Za-z0-9]){body}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def apply_term_substitutions_to_ass_text(text: str, rules: list[TermSubstitutionRule]) -> str:
+    """Apply term substitution rules inside ASS Dialogue text while preserving override tags and avoiding double replacement."""
+    active = [r for r in rules if r.enabled and ((r.source_zh and r.target_zh) or (r.source_en and r.target_en))]
+    if not text or not active:
+        return text
+
+    n = len(text)
+    en_chars: list[str] = []
+    en_map: list[int] = []
+    zh_chars: list[str] = []
+    zh_map: list[int] = []
+
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            close = text.find("}", i + 1)
+            if close != -1:
+                i = close + 1
+                continue
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("N", "n", "h"):
+            en_chars.append(" ")
+            en_map.append(-1)
+            i += 2
+            continue
+        en_chars.append(ch)
+        en_map.append(i)
+        zh_chars.append(ch)
+        zh_map.append(i)
+        i += 1
+
+    repl: dict[int, str] = {}
+    claimed: set[int] = set()
+
+    zh_rules = sorted(
+        (r for r in active if r.source_zh and r.target_zh),
+        key=lambda r: len(r.source_zh),
+        reverse=True,
+    )
+    zh_vis = "".join(zh_chars)
+    for rule in zh_rules:
+        src = rule.source_zh
+        dst = rule.target_zh
+        if not src or not dst or src == dst:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9\s.'’\-]+", src):
+            pat_z = _compile_substitution_en_pattern(src)
+        else:
+            pat_z = re.compile(re.escape(src), re.IGNORECASE)
+        if pat_z is None:
+            continue
+        contains_self = src.lower() in dst.lower()
+        self_idx = dst.lower().find(src.lower()) if contains_self else -1
+        for m in pat_z.finditer(zh_vis):
+            if contains_self and self_idx >= 0:
+                win_start = m.start() - self_idx
+                win_end = win_start + len(dst)
+                if win_start >= 0 and win_end <= len(zh_vis) and zh_vis[win_start:win_end].lower() == dst.lower():
+                    continue
+            orig_indices = [zh_map[k] for k in range(m.start(), m.end()) if zh_map[k] >= 0]
+            if not orig_indices or any(idx in claimed for idx in orig_indices):
+                continue
+            repl[orig_indices[0]] = dst
+            for idx in orig_indices[1:]:
+                repl[idx] = ""
+            claimed.update(orig_indices)
+
+    en_rules = sorted(
+        (r for r in active if r.source_en and r.target_en),
+        key=lambda r: len(r.source_en),
+        reverse=True,
+    )
+    en_vis = "".join(en_chars)
+    for rule in en_rules:
+        src_en = rule.source_en
+        dst_en = rule.target_en
+        if not src_en or not dst_en or src_en.lower() == dst_en.lower():
+            continue
+        pat_e = _compile_substitution_en_pattern(src_en)
+        if pat_e is None:
+            continue
+        contains_self = src_en.lower() in dst_en.lower()
+        self_idx = dst_en.lower().find(src_en.lower()) if contains_self else -1
+        for m in pat_e.finditer(en_vis):
+            if contains_self and self_idx >= 0:
+                win_start = m.start() - self_idx
+                win_end = win_start + len(dst_en)
+                if win_start >= 0 and win_end <= len(en_vis) and en_vis[win_start:win_end].lower() == dst_en.lower():
+                    continue
+            orig_indices = [en_map[k] for k in range(m.start(), m.end()) if en_map[k] >= 0]
+            if not orig_indices or any(idx in claimed for idx in orig_indices):
+                continue
+            repl[orig_indices[0]] = dst_en
+            for idx in orig_indices[1:]:
+                repl[idx] = ""
+            claimed.update(orig_indices)
+
+    if not repl:
+        return text
+    return "".join(repl.get(idx, ch) for idx, ch in enumerate(text))
+
+
+def apply_term_substitutions_to_text(text: str, rules: list[TermSubstitutionRule]) -> str:
+    """Apply term substitution rules to plain subtitle text without ASS tag parsing."""
+    if not text:
+        return text
+    return apply_term_substitutions_to_ass_text(text, rules)
+
+
+def _segment_has_matching_substitution(
+    seg: CutSegment,
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+) -> bool:
+    rules = get_effective_term_substitutions(manifest, cfg, enabled_only=True)
+    if not rules:
+        return False
+    utts = _segment_overlapping_utterances(manifest, seg)
+    if utts:
+        for u in utts:
+            if u.zh and apply_term_substitutions_to_ass_text(u.zh, rules) != u.zh:
+                return True
+            if u.en and apply_term_substitutions_to_ass_text(u.en, rules) != u.en:
+                return True
+    fallback_texts = [
+        str(seg.quote or ""),
+        *(str(x) for x in (seg.sensitive_terms_zh or [])),
+        *(str(x) for x in (seg.precise_terms_zh or [])),
+        *(str(x) for x in (seg.sensitive_terms_en or [])),
+        *(str(x) for x in (seg.precise_terms_en or [])),
+    ]
+    return any(t and apply_term_substitutions_to_ass_text(t, rules) != t for t in fallback_texts)
+
+
 def resolve_segment_action(
     seg: CutSegment,
     manifest: ProjectManifest,
     *,
     allow_mask: bool | None = None,
-) -> Literal["delete", "mask", "precise_mask"]:
-    """Resolve effective handling action ('delete', 'mask', or 'precise_mask') for a CutSegment."""
+    cfg: dict[str, Any] | None = None,
+) -> Literal["delete", "mask", "precise_mask", "substitute"]:
+    """Resolve effective handling action ('delete', 'mask', 'precise_mask', or 'substitute') for a CutSegment."""
     if seg.kind != "political_sensitive":
         return "delete"
     seg_act = str(getattr(seg, "action", "inherit") or "inherit").strip().lower()
@@ -402,14 +726,21 @@ def resolve_segment_action(
     can_mask = has_clean_source_video(manifest) if allow_mask is None else bool(allow_mask)
     if not can_mask:
         return "delete"
-    if seg_act in ("mask", "precise_mask", "delete"):
-        return seg_act  # type: ignore[return-value]
     global_act = str(getattr(manifest.clean_cut, "political_action", "delete") or "delete").strip().lower()
-    if global_act == "precise_mask":
+    chosen = seg_act if seg_act in ("mask", "precise_mask", "delete", "substitute") else global_act
+    if chosen == "substitute":
+        if not is_substitute_blocked(seg, manifest, cfg) and _segment_has_matching_substitution(seg, manifest, cfg):
+            return "substitute"
+        sev = str(getattr(seg, "severity", "high") or "high").strip().lower()
+        rec = str(getattr(seg, "recommended_action", "delete") or "delete").strip().lower()
+        if sev == "high" or rec == "delete":
+            return "delete"
         return "precise_mask"
-    if global_act == "mask":
+    if chosen == "precise_mask":
+        return "precise_mask"
+    if chosen == "mask":
         return "mask"
-    if global_act == "auto":
+    if chosen == "auto":
         rec = str(getattr(seg, "recommended_action", "delete") or "delete").strip().lower()
         return "mask" if rec == "mask" else "delete"
     return "delete"
@@ -464,20 +795,65 @@ def resolve_segment_mask_terms(
     return s_zh, s_en
 
 
+def is_full_video_desensitized(manifest: ProjectManifest) -> bool:
+    """Return True if full-video political desensitization has been scanned and scope is full_video."""
+    _, pol_scanned = get_scan_coverage(manifest)
+    cc = manifest.clean_cut
+    if str(getattr(cc, "desensitize_scope", "full_video") or "full_video") != "full_video":
+        return False
+    tasks = getattr(manifest, "tasks", None)
+    desens_on = bool(tasks.desensitize) if tasks is not None else True
+    return bool(pol_scanned and (desens_on or cc.cut_political_sensitive))
+
+
+def clip_applies_political_filter(clip: ClipItem, manifest: ProjectManifest) -> bool:
+    """Return True if political desensitization segments apply when rendering this clip."""
+    cc = manifest.clean_cut
+    scope = str(getattr(cc, "desensitize_scope", "full_video") or "full_video")
+    if scope == "full_video":
+        return bool(cc.apply_to_clips and cc.cut_political_sensitive)
+    return bool(getattr(clip, "desensitize_enabled", False))
+
+
+def clip_is_desensitized(clip: ClipItem, manifest: ProjectManifest) -> bool:
+    """Return True if this clip is considered desensitized (either via full video or clip-level scan)."""
+    if is_full_video_desensitized(manifest):
+        return bool(manifest.clean_cut.apply_to_clips)
+    return bool(getattr(clip, "desensitize_enabled", False))
+
+
+def get_clip_intervals(clip: ClipItem, manifest: ProjectManifest) -> list[tuple[float, float]]:
+    """Return effective timeline intervals [(start_s, end_s)] for this clip."""
+    sp = resolve_clip_splice_spans(clip, manifest)
+    if sp:
+        return sp
+    return [(float(clip.start_s), float(clip.end_s))]
+
+
 def get_active_cut_segments(
     manifest: ProjectManifest,
     cfg: dict[str, Any] | None = None,
+    *,
+    include_political_override: bool | None = None,
+    include_ads_override: bool | None = None,
 ) -> list[CutSegment]:
     """Return enabled CutSegments whose category toggle and active political standard match."""
     cc = manifest.clean_cut
+    scope = str(getattr(cc, "desensitize_scope", "full_video") or "full_video")
+    want_ads = bool(cc.cut_ads) if include_ads_override is None else bool(include_ads_override)
+    want_pol = (
+        bool(cc.cut_political_sensitive and scope == "full_video")
+        if include_political_override is None
+        else bool(include_political_override)
+    )
     out: list[CutSegment] = []
     for seg in manifest.cut_segments:
         if not seg.enabled:
             continue
-        if seg.kind == "ad" and not cc.cut_ads:
+        if seg.kind == "ad" and not want_ads:
             continue
         if seg.kind == "political_sensitive":
-            if not cc.cut_political_sensitive:
+            if not want_pol:
                 continue
             if not segment_matches_sensitivity(seg, cc.sensitivity, cfg):
                 continue
@@ -492,11 +868,18 @@ def get_active_delete_segments(
     cfg: dict[str, Any] | None = None,
     *,
     allow_mask: bool | None = None,
+    include_political_override: bool | None = None,
+    include_ads_override: bool | None = None,
 ) -> list[CutSegment]:
     """Return active CutSegments resolved to physical video deletion."""
     return [
         seg
-        for seg in get_active_cut_segments(manifest, cfg)
+        for seg in get_active_cut_segments(
+            manifest,
+            cfg,
+            include_political_override=include_political_override,
+            include_ads_override=include_ads_override,
+        )
         if resolve_segment_action(seg, manifest, allow_mask=allow_mask) == "delete"
     ]
 
@@ -506,13 +889,58 @@ def get_active_mask_segments(
     cfg: dict[str, Any] | None = None,
     *,
     allow_mask: bool | None = None,
+    include_political_override: bool | None = None,
+    include_ads_override: bool | None = None,
 ) -> list[CutSegment]:
-    """Return active CutSegments resolved to subtitle redaction + audio bleep masking."""
+    """Return active CutSegments resolved to subtitle redaction/substitution + audio bleep masking."""
     return [
         seg
-        for seg in get_active_cut_segments(manifest, cfg)
-        if resolve_segment_action(seg, manifest, allow_mask=allow_mask) in ("mask", "precise_mask")
+        for seg in get_active_cut_segments(
+            manifest,
+            cfg,
+            include_political_override=include_political_override,
+            include_ads_override=include_ads_override,
+        )
+        if resolve_segment_action(seg, manifest, allow_mask=allow_mask, cfg=cfg) in ("mask", "precise_mask", "substitute")
     ]
+
+
+def resolve_global_substitution_spans(
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+) -> list[tuple[float, float]]:
+    """Return merged subtitle time spans where global uniform replacement modifies text on a clean source video."""
+    if not bool(getattr(manifest.clean_cut, "global_replace_enabled", False)):
+        return []
+    if not has_clean_source_video(manifest):
+        return []
+    rules = get_active_global_substitutions(manifest, cfg)
+    if not rules or not manifest.utterances:
+        return []
+    raw_spans: list[tuple[float, float]] = []
+    for u in manifest.utterances:
+        zh = u.zh or ""
+        en = u.en or ""
+        zh_changed = bool(zh and apply_term_substitutions_to_ass_text(zh, rules) != zh)
+        en_changed = bool(en and apply_term_substitutions_to_ass_text(en, rules) != en)
+        if zh_changed or en_changed:
+            if u.end_s > u.start_s:
+                raw_spans.append((round(max(0.0, float(u.start_s)), 3), round(float(u.end_s), 3)))
+    return merge_spans(raw_spans, max_gap_s=0.15)
+
+
+def has_active_clean_cut_work(
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if clean_cut has any cut segments, global replacements, crop, blur, or splice work."""
+    return bool(
+        get_active_cut_segments(manifest, cfg)
+        or resolve_global_substitution_spans(manifest, cfg)
+        or resolve_effective_crop(manifest) is not None
+        or resolve_effective_blur_regions(manifest)
+        or has_active_project_splice(manifest)
+    )
 
 
 def merge_spans(spans: list[tuple[float, float]], max_gap_s: float = 0.15) -> list[tuple[float, float]]:
@@ -558,11 +986,19 @@ def get_active_delete_spans(
     cfg: dict[str, Any] | None = None,
     *,
     allow_mask: bool | None = None,
+    include_political_override: bool | None = None,
+    include_ads_override: bool | None = None,
 ) -> list[tuple[float, float]]:
     """Return sorted, merged (start_s, end_s) spans for segments that physically cut the timeline."""
     dur = float(manifest.source.duration_s or 0.0)
     return _segments_to_merged_spans(
-        get_active_delete_segments(manifest, cfg, allow_mask=allow_mask),
+        get_active_delete_segments(
+            manifest,
+            cfg,
+            allow_mask=allow_mask,
+            include_political_override=include_political_override,
+            include_ads_override=include_ads_override,
+        ),
         dur,
         max_gap_s=0.15,
     )
@@ -711,13 +1147,32 @@ def resolve_mask_audio_spans(
     utts = manifest.utterances
 
     raw_spans: list[tuple[float, float]] = []
+    sub_rules = get_effective_term_substitutions(manifest, enabled_only=True)
+    sub_zh_sources = {r.source_zh.strip().lower() for r in sub_rules if r.source_zh and r.target_zh}
+    sub_en_sources = {r.source_en.strip().lower() for r in sub_rules if r.source_en and r.target_en}
+
+    def _is_covered_by_sub(term: str, is_en: bool) -> bool:
+        tl = str(term or "").strip().lower()
+        if not tl:
+            return False
+        pool = sub_en_sources if is_en else sub_zh_sources
+        return any(tl == s or s in tl for s in pool)
+
     for seg in mask_segments:
         if is_visual_ocr_segment(seg) and seg.start_utt is None:
             continue
         eff_action = resolve_segment_action(seg, manifest, allow_mask=True)
-        is_precise = eff_action == "precise_mask"
+        is_sub = eff_action == "substitute"
+        is_precise = eff_action in ("precise_mask", "substitute")
         terms_zh, terms_en = resolve_segment_mask_terms(seg, "precise_mask" if is_precise else "mask")
+        if is_sub:
+            terms_zh = [t for t in terms_zh if not _is_covered_by_sub(t, is_en=False)]
+            terms_en = [t for t in terms_en if not _is_covered_by_sub(t, is_en=True)]
+            if not terms_zh and not terms_en:
+                continue
         en_terms = _collect_search_en_terms(seg, terms_zh=terms_zh, terms_en=terms_en)
+        if is_sub:
+            en_terms = [t for t in en_terms if not _is_covered_by_sub(t, is_en=True)]
         if not terms_zh and not terms_en:
             if not is_precise:
                 raw_spans.append((seg.start_s, seg.end_s))
@@ -958,17 +1413,20 @@ def build_masked_ass_file(
     hash_key: str = "",
     *,
     allow_visual_passthrough: bool = False,
+    cfg: dict[str, Any] | None = None,
 ) -> Path | None:
-    """Create a temporary masked ASS copy in work_dir without modifying source subtitles."""
-    if not mask_segments:
+    """Create a temporary masked/substituted ASS copy in work_dir without modifying source subtitles."""
+    global_rules = get_active_global_substitutions(manifest, cfg)
+    effective_sub_rules = get_effective_term_substitutions(manifest, cfg, enabled_only=True)
+    if not mask_segments and not global_rules:
         return None
     text_segs = [seg for seg in mask_segments if not is_visual_ocr_segment(seg)]
-    if not text_segs and not allow_visual_passthrough:
+    if not text_segs and not global_rules and not allow_visual_passthrough:
         return None
     base_ass = _resolve_base_ass_path(manifest, work_dir)
     if base_ass is None or not base_ass.is_file():
         return None
-    if not text_segs:
+    if not text_segs and not global_rules:
         return base_ass
 
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -981,6 +1439,9 @@ def build_masked_ass_file(
     end_col = 2
     style_col = 3
     num_cols = 10
+
+    sub_zh_sources = {r.source_zh.strip().lower() for r in effective_sub_rules if r.source_zh and r.target_zh}
+    sub_en_sources = {r.source_en.strip().lower() for r in effective_sub_rules if r.source_en and r.target_en}
 
     for line in lines:
         stripped = line.strip()
@@ -1014,31 +1475,64 @@ def build_masked_ass_file(
                         for seg in text_segs
                         if min(ev_e, seg.end_s) - max(ev_s, seg.start_s) > 0.05
                     ]
+                    new_text = ev_text
                     if hitting:
-                        zh_terms: list[str] = []
-                        en_terms: list[str] = []
-                        want_blanket = False
+                        redact_segs: list[CutSegment] = []
+                        sub_segs: list[CutSegment] = []
                         for seg in hitting:
-                            eff_act = resolve_segment_action(seg, manifest, allow_mask=True)
-                            mode_key: Literal["mask", "precise_mask"] = (
-                                "precise_mask" if eff_act == "precise_mask" else "mask"
+                            eff_act = resolve_segment_action(seg, manifest, allow_mask=True, cfg=cfg)
+                            if eff_act == "substitute":
+                                sub_segs.append(seg)
+                            else:
+                                redact_segs.append(seg)
+                        if redact_segs:
+                            zh_terms: list[str] = []
+                            en_terms: list[str] = []
+                            want_blanket = False
+                            for seg in redact_segs:
+                                eff_act = resolve_segment_action(seg, manifest, allow_mask=True, cfg=cfg)
+                                mode_key: Literal["mask", "precise_mask"] = (
+                                    "precise_mask" if eff_act == "precise_mask" else "mask"
+                                )
+                                t_zh, t_en = resolve_segment_mask_terms(seg, mode_key)
+                                if mode_key == "mask" and not t_zh and not t_en:
+                                    want_blanket = True
+                                zh_terms.extend(t_zh)
+                                en_terms.extend(t_en)
+                            if not en_terms and zh_terms:
+                                for zt in zh_terms:
+                                    for zh_k, en_l in _DEFAULT_ZH_TO_EN_TERMS.items():
+                                        if zh_k in zt or zt in zh_k:
+                                            en_terms.extend(en_l)
+                            new_text = redact_ass_dialogue_text(
+                                new_text,
+                                zh_terms,
+                                en_terms,
+                                allow_blanket=want_blanket,
                             )
-                            t_zh, t_en = resolve_segment_mask_terms(seg, mode_key)
-                            if mode_key == "mask" and not t_zh and not t_en:
-                                want_blanket = True
-                            zh_terms.extend(t_zh)
-                            en_terms.extend(t_en)
-                        if not en_terms and zh_terms:
-                            for zt in zh_terms:
-                                for zh_k, en_l in _DEFAULT_ZH_TO_EN_TERMS.items():
-                                    if zh_k in zt or zt in zh_k:
-                                        en_terms.extend(en_l)
-                        parts[-1] = redact_ass_dialogue_text(
-                            ev_text,
-                            zh_terms,
-                            en_terms,
-                            allow_blanket=want_blanket,
-                        )
+                        if sub_segs and effective_sub_rules:
+                            res_zh: list[str] = []
+                            res_en: list[str] = []
+                            for seg in sub_segs:
+                                t_zh, t_en = resolve_segment_mask_terms(seg, "precise_mask")
+                                res_zh.extend(
+                                    t for t in t_zh if not any(t.lower() == s or s in t.lower() for s in sub_zh_sources)
+                                )
+                                res_en.extend(
+                                    t for t in t_en if not any(t.lower() == s or s in t.lower() for s in sub_en_sources)
+                                )
+                            if res_zh or res_en:
+                                new_text = redact_ass_dialogue_text(
+                                    new_text,
+                                    res_zh,
+                                    res_en,
+                                    allow_blanket=False,
+                                )
+                            new_text = apply_term_substitutions_to_ass_text(new_text, effective_sub_rules)
+                    if global_rules:
+                        new_text = apply_term_substitutions_to_ass_text(new_text, global_rules)
+                    if new_text != ev_text:
+                        parts[-1] = new_text
                         out_lines.append("Dialogue:" + ",".join(parts))
                         continue
         out_lines.append(line)
@@ -1052,27 +1546,41 @@ def get_overlapping_mask_payload(
     end_s: float,
     manifest: ProjectManifest,
     cfg: dict[str, Any] | None = None,
+    *,
+    include_political_override: bool | None = None,
+    include_ads_override: bool | None = None,
+    include_global_replace: bool = True,
 ) -> list[dict[str, Any]]:
-    """Return stable hashable mask specs overlapping [start_s, end_s]."""
-    mask_segs = get_active_mask_segments(manifest, cfg)
-    if not mask_segs or end_s <= start_s:
+    """Return stable hashable mask/substitution specs overlapping [start_s, end_s]."""
+    if end_s <= start_s:
         return []
+    mask_segs = get_active_mask_segments(
+        manifest,
+        cfg,
+        include_political_override=include_political_override,
+        include_ads_override=include_ads_override,
+    )
     hitting = [
         seg
         for seg in mask_segs
         if min(end_s, float(seg.end_s)) - max(start_s, float(seg.start_s)) > 0.05
     ]
-    if not hitting:
-        return []
-    audio_spans = resolve_mask_audio_spans(manifest, hitting)
+    audio_spans = resolve_mask_audio_spans(manifest, hitting) if hitting else []
+    effective_sub_rules = get_effective_term_substitutions(manifest, cfg, enabled_only=True)
+    sub_rule_tuples = [
+        [r.source_zh, r.target_zh, r.source_en, r.target_en]
+        for r in effective_sub_rules
+    ]
     out: list[dict[str, Any]] = []
     for seg in hitting:
-        eff_act = resolve_segment_action(seg, manifest, allow_mask=True)
-        mode_key: Literal["mask", "precise_mask"] = (
-            "precise_mask" if eff_act == "precise_mask" else "mask"
-        )
+        eff_act = resolve_segment_action(seg, manifest, allow_mask=True, cfg=cfg)
+        if eff_act == "substitute":
+            mode_key = "substitute"
+            t_zh, t_en = resolve_segment_mask_terms(seg, "precise_mask")
+        else:
+            mode_key = "precise_mask" if eff_act == "precise_mask" else "mask"
+            t_zh, t_en = resolve_segment_mask_terms(seg, mode_key)  # type: ignore[arg-type]
         is_vis_only = is_visual_ocr_segment(seg) and seg.start_utt is None
-        t_zh, t_en = resolve_segment_mask_terms(seg, mode_key)
         item_payload: dict[str, Any] = {
             "cut_id": seg.cut_id,
             "mode": mode_key,
@@ -1082,6 +1590,8 @@ def get_overlapping_mask_payload(
             "terms_en": sorted({str(x).strip() for x in t_en if str(x).strip()}) if not is_vis_only else [],
             "audio_spans": [[round(s, 3), round(e, 3)] for s, e in audio_spans if e > start_s and s < end_s],
         }
+        if eff_act == "substitute":
+            item_payload["substitutions"] = sub_rule_tuples
         vis_boxes = [
             [round(float(b.x), 4), round(float(b.y), 4), round(float(b.w), 4), round(float(b.h), 4)]
             for b in (getattr(seg, "visual_boxes", None) or [])
@@ -1089,13 +1599,123 @@ def get_overlapping_mask_payload(
         if vis_boxes:
             item_payload["visual_boxes"] = vis_boxes
         out.append(item_payload)
+
+    global_rules = get_active_global_substitutions(manifest, cfg) if include_global_replace else []
+    if global_rules:
+        global_spans = resolve_global_substitution_spans(manifest, cfg)
+        if any(min(end_s, ge) - max(start_s, gs) > 0.05 for gs, ge in global_spans):
+            out.append(
+                {
+                    "cut_id": "__global_replace__",
+                    "mode": "global_substitute",
+                    "rules": [[r.source_zh, r.target_zh, r.source_en, r.target_en] for r in global_rules],
+                }
+            )
     return out
+
+
+def get_clip_active_cut_segments(
+    clip: ClipItem,
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+) -> list[CutSegment]:
+    """Return active CutSegments that apply to this specific clip."""
+    inc_ads = bool(manifest.clean_cut.apply_to_clips and manifest.clean_cut.cut_ads)
+    inc_pol = clip_applies_political_filter(clip, manifest)
+    return get_active_cut_segments(
+        manifest,
+        cfg,
+        include_political_override=inc_pol,
+        include_ads_override=inc_ads,
+    )
+
+
+def get_clip_delete_spans(
+    clip: ClipItem,
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+    *,
+    allow_mask: bool | None = None,
+) -> list[tuple[float, float]]:
+    """Return active delete spans applicable to this specific clip."""
+    inc_ads = bool(manifest.clean_cut.apply_to_clips and manifest.clean_cut.cut_ads)
+    inc_pol = clip_applies_political_filter(clip, manifest)
+    return get_active_delete_spans(
+        manifest,
+        cfg,
+        allow_mask=allow_mask,
+        include_political_override=inc_pol,
+        include_ads_override=inc_ads,
+    )
+
+
+def get_clip_mask_segments(
+    clip: ClipItem,
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+    *,
+    allow_mask: bool | None = None,
+) -> list[CutSegment]:
+    """Return active mask/substitute segments overlapping this clip."""
+    inc_ads = bool(manifest.clean_cut.apply_to_clips and manifest.clean_cut.cut_ads)
+    inc_pol = clip_applies_political_filter(clip, manifest)
+    mask_segs = get_active_mask_segments(
+        manifest,
+        cfg,
+        allow_mask=allow_mask,
+        include_political_override=inc_pol,
+        include_ads_override=inc_ads,
+    )
+    intervals = get_clip_intervals(clip, manifest)
+    return [
+        seg
+        for seg in mask_segs
+        if any(min(ie, float(seg.end_s)) - max(is_, float(seg.start_s)) > 0.05 for is_, ie in intervals)
+    ]
+
+
+def get_clip_mask_payload(
+    clip: ClipItem,
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return deduplicated, sorted mask payload applicable to this specific clip."""
+    apply_links = bool(manifest.clean_cut.apply_to_clips)
+    inc_ads = bool(apply_links and manifest.clean_cut.cut_ads)
+    inc_pol = clip_applies_political_filter(clip, manifest)
+    seen_cm: dict[str, dict[str, Any]] = {}
+    for ss, se in get_clip_intervals(clip, manifest):
+        for m in get_overlapping_mask_payload(
+            ss,
+            se,
+            manifest,
+            cfg,
+            include_political_override=inc_pol,
+            include_ads_override=inc_ads,
+            include_global_replace=apply_links,
+        ):
+            seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
+    return sorted(
+        seen_cm.values(),
+        key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
+    )
+
+
+def get_scan_coverage(manifest: ProjectManifest) -> tuple[bool, bool]:
+    """Return (ads_scanned, political_scanned) for this manifest, keeping legacy manifests compatible."""
+    cc = manifest.clean_cut
+    legacy_both = bool(cc.scanned_at and cc.ads_scanned_at is None and cc.political_scanned_at is None)
+    return bool(cc.ads_scanned_at or legacy_both), bool(cc.political_scanned_at or legacy_both)
 
 
 def describe_applied_filter(
     manifest: ProjectManifest,
     spans: list[tuple[float, float]] | None = None,
     cfg: dict[str, Any] | None = None,
+    *,
+    include_political_override: bool | None = None,
+    include_ads_override: bool | None = None,
+    include_global_replace: bool = True,
 ) -> str:
     """Summarize the content filter state applied to target intervals (or whole project if spans is None)."""
     cc = manifest.clean_cut
@@ -1108,26 +1728,52 @@ def describe_applied_filter(
         return any(min(float(e), float(seg.end_s)) - max(float(s), float(seg.start_s)) > 0.05 for s, e in spans)
 
     all_segs = [s for s in manifest.cut_segments if _overlaps(s)]
-    active_segs = [s for s in get_active_cut_segments(manifest, cfg) if _overlaps(s)]
+    active_segs = [
+        s
+        for s in get_active_cut_segments(
+            manifest,
+            cfg,
+            include_political_override=include_political_override,
+            include_ads_override=include_ads_override,
+        )
+        if _overlaps(s)
+    ]
     ad_cnt = sum(1 for s in active_segs if s.kind == "ad")
     del_pol_cnt = sum(
-        1 for s in active_segs if s.kind == "political_sensitive" and resolve_segment_action(s, manifest) == "delete"
+        1 for s in active_segs if s.kind == "political_sensitive" and resolve_segment_action(s, manifest, cfg=cfg) == "delete"
     )
     mask_pol_cnt = sum(
-        1 for s in active_segs if s.kind == "political_sensitive" and resolve_segment_action(s, manifest) == "mask"
+        1 for s in active_segs if s.kind == "political_sensitive" and resolve_segment_action(s, manifest, cfg=cfg) == "mask"
     )
     precise_pol_cnt = sum(
         1
         for s in active_segs
-        if s.kind == "political_sensitive" and resolve_segment_action(s, manifest) == "precise_mask"
+        if s.kind == "political_sensitive" and resolve_segment_action(s, manifest, cfg=cfg) == "precise_mask"
+    )
+    sub_pol_cnt = sum(
+        1
+        for s in active_segs
+        if s.kind == "political_sensitive" and resolve_segment_action(s, manifest, cfg=cfg) == "substitute"
+    )
+    global_sub_spans = resolve_global_substitution_spans(manifest, cfg) if include_global_replace else []
+    has_global_sub = bool(
+        global_sub_spans
+        and (
+            spans is None
+            or any(min(float(e), ge) - max(float(s), gs) > 0.05 for s, e in spans for gs, ge in global_sub_spans)
+        )
     )
 
     parts: list[str] = []
     if ad_cnt > 0:
         parts.append("去广")
-    any_mask_cnt = mask_pol_cnt + precise_pol_cnt
+    any_mask_cnt = mask_pol_cnt + precise_pol_cnt + sub_pol_cnt
     if del_pol_cnt > 0 and any_mask_cnt > 0:
         parts.append(f"脱敏(智能·{sens_zh})")
+    elif sub_pol_cnt > 0 and (mask_pol_cnt + precise_pol_cnt) > 0:
+        parts.append(f"脱敏(混合替代·{sens_zh})")
+    elif sub_pol_cnt > 0:
+        parts.append(f"脱敏(替代·{sens_zh})")
     elif precise_pol_cnt > 0 and mask_pol_cnt > 0:
         parts.append(f"脱敏(混合遮蔽·{sens_zh})")
     elif precise_pol_cnt > 0:
@@ -1136,19 +1782,59 @@ def describe_applied_filter(
         parts.append(f"脱敏(遮蔽·{sens_zh})")
     elif del_pol_cnt > 0:
         parts.append(f"脱敏(删段·{sens_zh})")
+    if has_global_sub:
+        parts.append("统一替换")
 
     if parts:
         return "已" + "+".join(parts)
 
-    # No active cut applied in these spans
+    want_pol_eff = cc.cut_political_sensitive if include_political_override is None else include_political_override
     has_pol_in_span = any(s.kind == "political_sensitive" and s.enabled for s in all_segs)
     if has_pol_in_span:
-        if not cc.cut_political_sensitive:
+        if not want_pol_eff:
             return "原片直出(未脱敏)"
         return f"原片直出({sens_zh}已放行)"
     if any(s.kind == "ad" and s.enabled for s in all_segs):
         return "原片直出(未去广)"
-    return "原片直出(无敏感)" if cc.scanned_at else ""
+    ads_scanned, pol_scanned = get_scan_coverage(manifest)
+    if ads_scanned and not pol_scanned:
+        return "原片直出(无广告)"
+    if pol_scanned:
+        return "原片直出(无敏感)"
+    return ""
+
+
+def describe_clip_applied_filter(
+    clip: ClipItem,
+    manifest: ProjectManifest,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Summarize the content filter state applied to a single clip."""
+    apply_links = bool(manifest.clean_cut.apply_to_clips)
+    inc_ads = bool(apply_links and manifest.clean_cut.cut_ads)
+    inc_pol = clip_applies_political_filter(clip, manifest)
+    if not apply_links and not inc_pol:
+        return "原片直出(未关联)"
+    intervals = get_clip_intervals(clip, manifest)
+    desc = describe_applied_filter(
+        manifest,
+        intervals,
+        cfg,
+        include_political_override=inc_pol,
+        include_ads_override=inc_ads,
+        include_global_replace=apply_links,
+    )
+    if desc and not desc.startswith("原片直出("):
+        return desc
+    if is_full_video_desensitized(manifest) and apply_links:
+        if not desc or desc == "原片直出(无敏感)" or desc == "原片直出(无广告)":
+            return "原片直出(全片已脱敏·无敏感)"
+        return desc
+    if getattr(clip, "desensitize_enabled", False) and getattr(clip, "desensitize_scanned_at", None):
+        if not desc or desc in ("原片直出(无敏感)", "原片直出(无广告)"):
+            return "原片直出(切片已脱敏·无敏感)"
+        return desc
+    return desc
 
 
 def clip_overlapping_cut_spans(
@@ -1200,13 +1886,15 @@ def should_use_precise_copy(
     manifest: ProjectManifest,
     cfg: dict[str, Any] | None = None,
 ) -> bool:
-    """Use fast stream-copy only when explicitly requested or auto without active political cuts/masks/splice."""
+    """Use fast stream-copy only when explicitly requested or auto without active political cuts/masks/splice/global replace."""
     mode = (manifest.clean_cut.cut_mode or "auto").lower()
     if mode == "precise":
         return True
     if mode == "reencode":
         return False
     if has_active_project_splice(manifest):
+        return False
+    if resolve_global_substitution_spans(manifest, cfg):
         return False
     return not any(seg.kind == "political_sensitive" for seg in get_active_cut_segments(manifest, cfg))
 
@@ -1226,6 +1914,7 @@ def compute_clean_cut_render_hash(
         "cover_title": cc.cover_title,
         "sensitivity": cc.sensitivity,
         "political_action": cc.political_action,
+        "global_replace_enabled": bool(getattr(cc, "global_replace_enabled", False)),
         "cut_mode": cc.cut_mode,
         "precise_copy": should_use_precise_copy(manifest, cfg) and (proj_crop is None) and (not proj_blurs),
         "cut_spans": [[round(s, 3), round(e, 3)] for s, e in get_active_delete_spans(manifest, cfg)],
@@ -1252,32 +1941,19 @@ def sync_all_render_hashes(
     )
 
     manifest.clean_cut.render_hash = compute_clean_cut_render_hash(manifest, cfg)
-    apply_links = bool(manifest.clean_cut.apply_to_clips)
-    delete_spans = get_active_delete_spans(manifest, cfg) if apply_links else []
     for clip in manifest.clips:
-        if apply_links:
-            clip_sp = resolve_clip_splice_spans(clip, manifest)
-            if clip_sp:
-                seen_masks: dict[str, dict[str, Any]] = {}
-                for ss, se in clip_sp:
-                    for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
-                        seen_masks[str(m.get("cut_id") or len(seen_masks))] = m
-                clip_masks = sorted(
-                    seen_masks.values(),
-                    key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
-                )
-            else:
-                clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg)
-        else:
-            clip_masks = []
+        clip_delete_spans = get_clip_delete_spans(clip, manifest, cfg)
+        clip_masks = get_clip_mask_payload(clip, manifest, cfg)
         clip.render_hash = compute_clip_render_hash(
             clip,
             manifest.source.render_video,
-            delete_spans,
+            clip_delete_spans,
             manifest.source.subtitle_sha256,
             mask_payload=clip_masks,
             crop_rect=resolve_effective_crop(manifest, clip),
             blur_regions=resolve_effective_blur_regions(manifest, clip),
+            manifest=manifest,
+            cfg=cfg,
         )
     manifest.compilation.render_hash = compute_compilation_render_hash(manifest)
     manifest.remix.render_hash = compute_remix_render_hash(manifest)
@@ -1451,7 +2127,8 @@ def _build_filter_prompt(
    【脱敏策略推荐（`recommended_action`）与两级精确词表要求】：
    - `"recommended_action": "mask"`（遮蔽敏感词字幕+哔音）：适用于正常科技/商业/工程讨论中**仅顺带提及敏感地名/国别/机构/不规范用语**（删掉或遮住 1~2 个词，整句技术/商业含义依然成立），例如 "Chinese destroyer"、"China's chip policy"、"Taiwan" 作为例子顺带提到或单独错用 `mainland China`；务必在 `sensitive_terms_zh` / `sensitive_terms_en` 列出该段字幕中实际出现的所有需打码词。
    - `"recommended_action": "delete"`（整段删除）：适用于整段或连续数句**围绕中国最高领导人评价与外交姿态点评、重大体制变革预测、涉台军事威慑或针对国安军警/体制的集中负面论述**，仅打码姓氏/人名仍可通过上下文代词还原语境的片段（仍建议列出 `sensitive_terms_zh` / `sensitive_terms_en`）。广告段固定填 `"delete"` 且词表均填 `[]`。
-   - **重要**：每条 `political_sensitive`（包括 `recommended_action="delete"`）还应同步输出 **精准模式词表**（`precise_terms_zh` / `precise_terms_en`），仅逐字摘录上述敏感段中实际出现且构成合规风险的少数核心词（领导人称谓、不规范港台称谓或明确负面定性词），切勿列入中性国名或行业词；如无这类词可返回 `[]`。"""
+   - **重要**：每条 `political_sensitive`（包括 `recommended_action="delete"`）还应同步输出 **精准模式词表**（`precise_terms_zh` / `precise_terms_en`），仅逐字摘录上述敏感段中实际出现且构成合规风险的少数核心词（领导人称谓、不规范港台称谓或明确负面定性词），切勿列入中性国名或行业词；如无这类词可返回 `[]`。
+   - **词级替代合规判断（`substitute_allowed` / `substitute_forbidden_reason`）**：本系统支持将普通中性地名/国别词（如“中国->东大”“台湾->台湾省”）作词级替代以保留原声。但**严格场景禁止替代**：凡涉及明确对台湾的政治性判断、主权定性（台湾总统/中华民国/台独/主权国家）、台海军事冲突/协防描述，或涉及中国最高领导人评价、政治体制/意识形态定性攻击、法定硬红线的片段，**必须设置 `"substitute_allowed": false`** 并在 `substitute_forbidden_reason` 写明理由（系统将强制改为删段或打码消音）；仅一般科技/产业/地理对比中温和提及可设为 `true`。"""
         tasks.append(pol_rules)
 
     ch_lines = [
@@ -1496,6 +2173,8 @@ def _build_filter_prompt(
       "end_utt": 19,
       "severity": "high | medium | low",
       "recommended_action": "delete | mask",
+      "substitute_allowed": true,
+      "substitute_forbidden_reason": "当 substitute_allowed 为 false 时写明不可用替代策略的理由，否则填 \"\"",
       "sensitive_terms_zh": ["常规遮蔽需打码的中文原文词（从上述中文字幕原样摘录）"],
       "sensitive_terms_en": ["term for normal mask verbatim from English subtitle"],
       "precise_terms_zh": ["精准模式仅遮蔽政治体/领导人/不规范中港台称谓/定性判断词的中文原文"],
@@ -1972,20 +2651,39 @@ def scan_cut_segments(
     scan_ads: bool | None = None,
     scan_political: bool | None = None,
     sensitivity: str | None = None,
+    clip_ids: list[str] | None = None,
 ) -> ProjectManifest:
-    """Scan full transcript (+ video keyframes for ads) to detect ad and political-sensitive cut segments."""
+    """Scan full transcript or specific clip intervals (+ video keyframes) to detect ad and political-sensitive cut segments."""
     from .verify_and_plan import _load_audio_envelope, snap_bounds_with_acoustic_guard
 
     t0 = time.monotonic()
+    wanted_clip_ids = [str(cid).strip() for cid in (clip_ids or []) if str(cid).strip()]
+    is_clip_scoped = bool(wanted_clip_ids)
+    target_clips: list[ClipItem] = []
+    target_intervals: list[tuple[float, float]] = []
+    if is_clip_scoped:
+        wanted_set = set(wanted_clip_ids)
+        target_clips = [c for c in manifest.clips if c.clip_id in wanted_set]
+        if not target_clips:
+            raise ValueError("未找到要脱敏的切片")
+        target_intervals = merge_spans(
+            [iv for c in target_clips for iv in get_clip_intervals(c, manifest)],
+            max_gap_s=0.5,
+        )
+
     cf_cfg = cfg.get("content_filter", {})
-    eff_ads = bool(cf_cfg.get("cut_ads", True)) if scan_ads is None else bool(scan_ads)
-    eff_pol = bool(cf_cfg.get("cut_political_sensitive", True)) if scan_political is None else bool(scan_political)
+    eff_ads = False if is_clip_scoped else (bool(cf_cfg.get("cut_ads", True)) if scan_ads is None else bool(scan_ads))
+    eff_pol = (
+        (True if scan_political is None else bool(scan_political))
+        if is_clip_scoped
+        else (bool(cf_cfg.get("cut_political_sensitive", True)) if scan_political is None else bool(scan_political))
+    )
     cfg_sens = str(cf_cfg.get("sensitivity") or "strict").strip().lower()
     if cfg_sens not in ("strict", "balanced", "loose"):
         cfg_sens = "strict"
     if sensitivity:
         eff_sens = str(sensitivity).strip().lower()
-    elif manifest.clean_cut.scanned_at is None:
+    elif manifest.clean_cut.scanned_at is None and not any(c.desensitize_scanned_at for c in manifest.clips):
         eff_sens = cfg_sens
     else:
         eff_sens = str(manifest.clean_cut.sensitivity or cfg_sens).strip().lower()
@@ -1994,24 +2692,58 @@ def scan_cut_segments(
 
     manifest.clean_cut.sensitivity = eff_sens  # type: ignore[assignment]
     cfg_action = str(cf_cfg.get("political_action") or "").strip().lower()
-    if manifest.clean_cut.scanned_at is None and cfg_action in VALID_POLITICAL_ACTIONS:
+    if manifest.clean_cut.scanned_at is None and not any(c.desensitize_scanned_at for c in manifest.clips) and cfg_action in VALID_POLITICAL_ACTIONS:
         manifest.clean_cut.political_action = cfg_action  # type: ignore[assignment]
 
     utts = manifest.utterances
     if not utts:
-        manifest.clean_cut.cut_ads = any(x.kind == "ad" for x in manifest.cut_segments)
-        manifest.clean_cut.cut_political_sensitive = any(
+        now_iso = utc_now_iso()
+        if is_clip_scoped:
+            for c in target_clips:
+                c.desensitize_scanned_at = now_iso
+                c.desensitize_enabled = True
+            if not is_full_video_desensitized(manifest):
+                manifest.clean_cut.desensitize_scope = "clips"
+            sync_all_render_hashes(manifest, cfg)
+            store.save(manifest)
+            return manifest
+        if eff_ads:
+            manifest.clean_cut.ads_scanned_at = now_iso
+        if eff_pol:
+            manifest.clean_cut.desensitize_scope = "full_video"
+            manifest.clean_cut.political_scanned_at = now_iso
+        if eff_ads or eff_pol:
+            manifest.clean_cut.scanned_at = now_iso
+        has_ads = any(x.kind == "ad" for x in manifest.cut_segments)
+        has_pol = any(
             x.kind == "political_sensitive" and segment_matches_sensitivity(x, eff_sens, cfg)
             for x in manifest.cut_segments
         )
-        if not get_active_cut_segments(manifest, cfg) and resolve_effective_crop(manifest) is None:
+        manifest.clean_cut.cut_ads = has_ads if eff_ads else bool(manifest.clean_cut.cut_ads and has_ads and manifest.tasks.remove_ads)
+        manifest.clean_cut.cut_political_sensitive = (
+            has_pol
+            if eff_pol
+            else bool(manifest.clean_cut.cut_political_sensitive and has_pol and manifest.tasks.desensitize)
+        )
+        if not has_active_clean_cut_work(manifest, cfg):
             manifest.clean_cut.enabled = False
-        manifest.clean_cut.scanned_at = utc_now_iso()
         sync_all_render_hashes(manifest, cfg)
         store.save(manifest)
         return manifest
 
     manual_segments = [seg.model_copy(deep=True) for seg in manifest.cut_segments if seg.detector == "manual"]
+
+    scoped_utt_ids: set[int] | None = None
+    if is_clip_scoped:
+        scoped_utt_ids = set()
+        for u in utts:
+            if any(min(te, float(u.end_s)) - max(ts, float(u.start_s)) > 0.05 for ts, te in target_intervals):
+                scoped_utt_ids.add(u.id)
+        for c in target_clips:
+            if not resolve_clip_splice_spans(c, manifest):
+                for u in utts:
+                    if c.start_utt <= u.id <= c.end_utt:
+                        scoped_utt_ids.add(u.id)
 
     llm, scan_provider, scan_model, scan_fallbacks = _select_compliance_llm(cfg, prefer_gemini=False)
 
@@ -2021,7 +2753,41 @@ def scan_cut_segments(
         chunk_size = 380
         overlap = 20
         chunks: list[list[Utterance]] = []
-        if len(utts) <= 420:
+        if is_clip_scoped:
+            uid_to_idx = {u.id: i for i, u in enumerate(utts)}
+            scoped_indices = sorted(uid_to_idx[uid] for uid in (scoped_utt_ids or set()) if uid in uid_to_idx)
+            if scoped_indices:
+                raw_ranges: list[tuple[int, int]] = []
+                g_lo = scoped_indices[0]
+                g_hi = scoped_indices[0]
+                for idx_u in scoped_indices[1:]:
+                    if idx_u - g_hi <= 6:
+                        g_hi = idx_u
+                    else:
+                        raw_ranges.append((g_lo, g_hi))
+                        g_lo = g_hi = idx_u
+                raw_ranges.append((g_lo, g_hi))
+                expanded_ranges: list[tuple[int, int]] = []
+                for r_lo, r_hi in raw_ranges:
+                    e_lo = max(0, r_lo - 2)
+                    e_hi = min(len(utts) - 1, r_hi + 2)
+                    if expanded_ranges and e_lo <= expanded_ranges[-1][1] + 1:
+                        expanded_ranges[-1] = (expanded_ranges[-1][0], max(expanded_ranges[-1][1], e_hi))
+                    else:
+                        expanded_ranges.append((e_lo, e_hi))
+                for e_lo, e_hi in expanded_ranges:
+                    sub_slice = utts[e_lo : e_hi + 1]
+                    if len(sub_slice) <= 420:
+                        chunks.append(sub_slice)
+                    else:
+                        step = max(1, chunk_size - overlap)
+                        for idx in range(0, len(sub_slice), step):
+                            part = sub_slice[idx : idx + chunk_size]
+                            if part:
+                                chunks.append(part)
+                            if idx + chunk_size >= len(sub_slice):
+                                break
+        elif len(utts) <= 420:
             chunks.append(utts)
         else:
             step = max(1, chunk_size - overlap)
@@ -2150,6 +2916,11 @@ def scan_cut_segments(
                     )
                     continue
                 su, eu = anchored
+                if scoped_utt_ids is not None:
+                    overlap_uids = [u.id for u in utts if su <= u.id <= eu and u.id in scoped_utt_ids]
+                    if not overlap_uids:
+                        continue
+                    su, eu = min(overlap_uids), max(overlap_uids)
                 if kind == "political_sensitive" and not _is_valid_political_hit(
                     seg, utts, su, eu, quote_txt, raw_reason
                 ):
@@ -2159,6 +2930,9 @@ def scan_cut_segments(
                     )
                     continue
                 seg_utts = [u for u in utts if su <= u.id <= eu]
+                sub_allowed_raw = seg.get("substitute_allowed")
+                sub_allowed = True if sub_allowed_raw is None else bool(sub_allowed_raw)
+                sub_forbid_reason = str(seg.get("substitute_forbidden_reason") or "").strip()
                 chunk_hits.append(
                     {
                         "kind": kind,
@@ -2167,6 +2941,8 @@ def scan_cut_segments(
                         "eu": eu,
                         "severity": severity,
                         "recommended_action": rec_act,
+                        "substitute_allowed": sub_allowed if kind == "political_sensitive" else False,
+                        "substitute_forbidden_reason": sub_forbid_reason if kind == "political_sensitive" else "",
                         "terms_zh": terms_zh if kind == "political_sensitive" else [],
                         "terms_en": terms_en if kind == "political_sensitive" else [],
                         "precise_zh": _filter_terms_in_utterances(precise_zh, seg_utts)
@@ -2186,7 +2962,12 @@ def scan_cut_segments(
             store.log(f"[clean_cut] AI 扫描分块 {ch_idx + 1}/{len(chunks)} 完成（本块命中 {len(chunk_hits)} 处）")
 
     if eff_pol:
-        guard_hits = _scan_deterministic_hard_redlines(utts)
+        guard_utts = (
+            [u for u in utts if u.id in (scoped_utt_ids or set())]
+            if is_clip_scoped
+            else utts
+        )
+        guard_hits = _scan_deterministic_hard_redlines(guard_utts)
         if guard_hits:
             raw_ai_hits.extend(guard_hits)
             store.log(f"[clean_cut] 硬红线字幕兜底命中 {len(guard_hits)} 句，已纳入强脱敏清单")
@@ -2205,6 +2986,13 @@ def scan_cut_segments(
                     prev["severity"] = "medium"
                 if h.get("recommended_action") == "delete":
                     prev["recommended_action"] = "delete"
+                if h.get("substitute_allowed") is False:
+                    prev["substitute_allowed"] = False
+                    r_forb = str(h.get("substitute_forbidden_reason") or "").strip()
+                    if r_forb and r_forb not in str(prev.get("substitute_forbidden_reason") or ""):
+                        prev["substitute_forbidden_reason"] = (
+                            f"{prev.get('substitute_forbidden_reason', '')}；{r_forb}".strip("；")[:160]
+                        )
                 for key in ("terms_zh", "terms_en", "precise_zh", "precise_en"):
                     for val in h.get(key) or []:
                         if val not in prev[key]:
@@ -2250,30 +3038,36 @@ def scan_cut_segments(
                 if next_start - e_t > 2.5:
                     e_t = round(max(e_t, next_start - 0.15), 3)
 
-        scanned_segments.append(
-            CutSegment(
-                cut_id="",
-                kind=item["kind"],  # type: ignore[arg-type]
-                subtype=item["subtype"],
-                enabled=True,
-                detector="llm",
-                action="inherit",
-                recommended_action=item.get("recommended_action", "delete"),  # type: ignore[arg-type]
-                sensitive_terms_zh=list(item.get("terms_zh") or []),
-                sensitive_terms_en=list(item.get("terms_en") or []),
-                precise_terms_zh=list(item.get("precise_zh") or []),
-                precise_terms_en=list(item.get("precise_en") or []),
-                precise_terms_extracted=(item["kind"] == "political_sensitive"),
-                start_utt=su,
-                end_utt=eu,
-                start_s=round(max(0.0, s_t), 3),
-                end_s=round(min(dur if dur > 0 else e_t, max(s_t + 0.2, e_t)), 3),
-                quote=_utterance_excerpt(utts, su, eu),
-                reason=item["reason"],
-                severity=item["severity"],  # type: ignore[arg-type]
-                chapter_title=_find_chapter_for_time(manifest, s_t),
-            )
+        seg_obj = CutSegment(
+            cut_id="",
+            kind=item["kind"],  # type: ignore[arg-type]
+            subtype=item["subtype"],
+            enabled=True,
+            detector="llm",
+            action="inherit",
+            recommended_action=item.get("recommended_action", "delete"),  # type: ignore[arg-type]
+            substitute_allowed=bool(item.get("substitute_allowed", True)) if item["kind"] == "political_sensitive" else False,
+            substitute_forbidden_reason=str(item.get("substitute_forbidden_reason") or "").strip(),
+            sensitive_terms_zh=list(item.get("terms_zh") or []),
+            sensitive_terms_en=list(item.get("terms_en") or []),
+            precise_terms_zh=list(item.get("precise_zh") or []),
+            precise_terms_en=list(item.get("precise_en") or []),
+            precise_terms_extracted=(item["kind"] == "political_sensitive"),
+            start_utt=su,
+            end_utt=eu,
+            start_s=round(max(0.0, s_t), 3),
+            end_s=round(min(dur if dur > 0 else e_t, max(s_t + 0.2, e_t)), 3),
+            quote=_utterance_excerpt(utts, su, eu),
+            reason=item["reason"],
+            severity=item["severity"],  # type: ignore[arg-type]
+            chapter_title=_find_chapter_for_time(manifest, s_t),
         )
+        if seg_obj.kind == "political_sensitive":
+            block_reason = get_substitute_block_reason(seg_obj, manifest, cfg)
+            if block_reason:
+                seg_obj.substitute_allowed = False
+                seg_obj.substitute_forbidden_reason = block_reason
+        scanned_segments.append(seg_obj)
 
     # Visual resolution-switch ad detection (catch unsubtitled sponsor inserts)
     check_cancelled()
@@ -2318,6 +3112,7 @@ def scan_cut_segments(
             ocr_video,
             dur,
             exclude_bottom_subtitle_band=not clean_exists,
+            time_windows=target_intervals if is_clip_scoped else None,
             log_fn=store.log,
         )
         for vh in vis_ocr_hits:
@@ -2349,7 +3144,75 @@ def scan_cut_segments(
                 )
             )
 
-    all_segments = scanned_segments + manual_segments
+    if is_clip_scoped:
+        def _seg_overlaps_targets(seg: CutSegment) -> bool:
+            return any(
+                min(te, float(seg.end_s)) - max(ts, float(seg.start_s)) > 0.05
+                for ts, te in target_intervals
+            )
+
+        preserved_other = [
+            seg.model_copy(deep=True)
+            for seg in manifest.cut_segments
+            if seg.detector != "manual"
+            and (seg.kind != "political_sensitive" or not _seg_overlaps_targets(seg))
+        ]
+        all_segments = scanned_segments + preserved_other + manual_segments
+        all_segments.sort(key=lambda x: (x.start_s, x.end_s))
+        for idx, seg in enumerate(all_segments, 1):
+            seg.cut_id = f"cut_{idx:02d}"
+
+        manifest.cut_segments = all_segments
+        now_iso = utc_now_iso()
+        for c in target_clips:
+            c.desensitize_scanned_at = now_iso
+            c.desensitize_enabled = True
+        if not is_full_video_desensitized(manifest):
+            manifest.clean_cut.desensitize_scope = "clips"
+        check_cancelled()
+        sync_all_render_hashes(manifest, cfg)
+        store.save(manifest)
+
+        pol_hits_scoped = [
+            x
+            for x in scanned_segments
+            if x.kind == "political_sensitive" and segment_matches_sensitivity(x, eff_sens, cfg)
+        ]
+        merged_spans = merge_spans([(x.start_s, x.end_s) for x in pol_hits_scoped], max_gap_s=0.05)
+        total_cut_s = sum(max(0.0, e - s) for s, e in merged_spans)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        summary = (
+            f"切片脱敏扫描完成（{len(target_clips)} 支切片）："
+            f"本次命中 {len(scanned_segments)} 段（当前标准生效 {len(pol_hits_scoped)} 段，"
+            f"含画面文字 {visual_ocr_count} 段，共 {total_cut_s:.1f}s，标准: {eff_sens}）"
+        )
+        store.log(f"[clean_cut] {summary}")
+        store.append_receipt(
+            run_id=run_id,
+            stage="clean_cut",
+            actor="ai",
+            action="scan_clip_desensitize",
+            model=used_model_label,
+            elapsed_ms=elapsed_ms,
+            summary=summary,
+            details={
+                "clip_ids": [c.clip_id for c in target_clips],
+                "scanned_segments": len(scanned_segments),
+                "effective_segments": len(pol_hits_scoped),
+                "visual_ocr_count": visual_ocr_count,
+                "total_cut_seconds": round(total_cut_s, 1),
+                "sensitivity": eff_sens,
+            },
+        )
+        return manifest
+
+    preserved_other = [
+        seg.model_copy(deep=True)
+        for seg in manifest.cut_segments
+        if seg.detector != "manual"
+        and ((not eff_ads and seg.kind == "ad") or (not eff_pol and seg.kind == "political_sensitive"))
+    ]
+    all_segments = scanned_segments + preserved_other + manual_segments
     all_segments.sort(key=lambda x: (x.start_s, x.end_s))
     for idx, seg in enumerate(all_segments, 1):
         seg.cut_id = f"cut_{idx:02d}"
@@ -2360,10 +3223,24 @@ def scan_cut_segments(
         x.kind == "political_sensitive" and segment_matches_sensitivity(x, eff_sens, cfg)
         for x in all_segments
     )
-    manifest.clean_cut.cut_ads = has_ads
-    manifest.clean_cut.cut_political_sensitive = has_pol
+    if eff_pol:
+        manifest.clean_cut.desensitize_scope = "full_video"
+    manifest.clean_cut.cut_ads = (
+        has_ads if eff_ads else bool(manifest.clean_cut.cut_ads and has_ads and manifest.tasks.remove_ads)
+    )
+    manifest.clean_cut.cut_political_sensitive = (
+        has_pol
+        if eff_pol
+        else bool(manifest.clean_cut.cut_political_sensitive and has_pol and manifest.tasks.desensitize)
+    )
     manifest.clean_cut.enabled = bool(get_active_cut_segments(manifest, cfg)) or (
-        resolve_effective_crop(manifest) is not None and manifest.clean_cut.enabled
+        (
+            bool(resolve_global_substitution_spans(manifest, cfg))
+            or resolve_effective_crop(manifest) is not None
+            or bool(resolve_effective_blur_regions(manifest))
+            or has_active_project_splice(manifest)
+        )
+        and manifest.clean_cut.enabled
     )
     if all_segments:
         from .verify_and_plan import (
@@ -2383,7 +3260,13 @@ def scan_cut_segments(
                     llm=ClipCutLLM(cfg.get("models", {})),
                 )
             manifest.clean_cut.title = cand_title
-    manifest.clean_cut.scanned_at = utc_now_iso()
+    now_iso = utc_now_iso()
+    if eff_ads:
+        manifest.clean_cut.ads_scanned_at = now_iso
+    if eff_pol:
+        manifest.clean_cut.political_scanned_at = now_iso
+    if eff_ads or eff_pol or manifest.clean_cut.scanned_at is None:
+        manifest.clean_cut.scanned_at = now_iso
     check_cancelled()
     sync_all_render_hashes(manifest, cfg)
     store.save(manifest)
@@ -2393,8 +3276,9 @@ def scan_cut_segments(
     merged_spans = merge_spans([(x.start_s, x.end_s) for x in all_segments], max_gap_s=0.05)
     total_cut_s = sum(max(0.0, e - s) for s, e in merged_spans)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
+    scope_zh = "脱敏+去广告" if (eff_ads and eff_pol) else ("仅脱敏" if eff_pol else ("仅去广告" if eff_ads else "无扫描"))
     summary = (
-        f"净版合规扫描完成：命中 {len(all_segments)} 段"
+        f"净版合规扫描完成（{scope_zh}）：命中 {len(all_segments)} 段"
         f"（广告 {ad_cnt} 段，政治敏感 {pol_cnt} 段 [含画面文字 {visual_ocr_count} 段]，共 {total_cut_s:.1f}s，标准: {eff_sens}）"
     )
     store.log(f"[clean_cut] {summary}")
@@ -2407,6 +3291,8 @@ def scan_cut_segments(
         elapsed_ms=elapsed_ms,
         summary=summary,
         details={
+            "scan_ads": eff_ads,
+            "scan_political": eff_pol,
             "ads": ad_cnt,
             "political_sensitive": pol_cnt,
             "visual_ocr_count": visual_ocr_count,

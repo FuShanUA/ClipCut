@@ -443,12 +443,237 @@ def _split_cross_chapter_topic_merges(
     return out, split_logs
 
 
+def _has_ascii_letters(text: str) -> bool:
+    return bool(re.search(r"[A-Za-z]", text or ""))
+
+
+def _is_missing_or_untranslated_theme(manifest: ProjectManifest) -> bool:
+    theme_zh = (manifest.metadata.original_theme_zh or "").strip()
+    orig = (manifest.metadata.original_title or "").strip()
+    if not theme_zh:
+        return True
+    if orig and theme_zh == orig and _has_ascii_letters(orig):
+        return True
+    return False
+
+
+def _sample_utterances_for_metadata(manifest: ProjectManifest, *, max_chars: int = 6000) -> str:
+    utts = manifest.utterances or []
+    if not utts:
+        return ""
+    picked: list[Utterance] = list(utts[:60])
+    if len(utts) > 60:
+        tail_utts = utts[60:]
+        n_tail = min(20, len(tail_utts))
+        step = max(1, len(tail_utts) // n_tail)
+        picked.extend(tail_utts[::step][:n_tail])
+    lines: list[str] = []
+    total = 0
+    for u in picked:
+        parts = []
+        if u.zh:
+            parts.append(u.zh)
+        if u.en and u.en != u.zh:
+            parts.append(u.en)
+        body = " / ".join(parts) if parts else u.raw
+        if not body:
+            continue
+        line = f"[{_fmt_ts(u.start_s)}] {body}"
+        if total + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
+
+
+def ensure_video_metadata(
+    manifest: ProjectManifest,
+    store: ProjectStore | None,
+    cfg: dict[str, Any],
+    run_id: str,
+    *,
+    force: bool = False,
+    llm_cls: Any = None,
+) -> bool:
+    """Populate missing guest_zh / channel_zh / original_theme_zh / full_summary_zh via a lightweight LLM call."""
+    meta = manifest.metadata
+    need_guest = force or not (meta.guest_zh or "").strip()
+    need_channel = force or not (meta.channel_zh or "").strip()
+    need_theme = force or _is_missing_or_untranslated_theme(manifest)
+    need_summary = force or not (meta.full_summary_zh or "").strip()
+    if not (need_guest or need_channel or need_theme or need_summary):
+        return False
+
+    orig_title = (meta.original_title or "").strip()
+    orig_channel = (meta.channel or "").strip()
+    orig_desc = (meta.description or "").strip()[:1500]
+    subtitle_sample = _sample_utterances_for_metadata(manifest, max_chars=6000)
+    if not subtitle_sample and not orig_title and not orig_desc:
+        return False
+
+    models_cfg = cfg.get("models", {})
+    llm = (llm_cls or ClipCutLLM)(models_cfg)
+    text_provider = models_cfg.get("text_provider", "dashscope")
+    analyze_model = models_cfg.get("text_model") or models_cfg.get("analyze_model") or "qwen3.8-max"
+    fallback_models = list(models_cfg.get("text_fallback_models") or DEFAULT_TEXT_FALLBACK_MODELS)
+
+    chapters_text = _format_chapters(manifest)
+    prompt = f"""请根据以下原视频元数据与采样字幕，提取并翻译关键信息。
+
+原视频信息:
+- 原标题: {orig_title or '未知'}
+- 频道: {orig_channel or '未知'}
+- 发布日期: {meta.published_date or '未知'}
+- 时长: {_fmt_ts(manifest.source.duration_s)}
+- 原片简介:
+{orig_desc or '（无）'}
+
+官方章节:
+{chapters_text}
+
+采样字幕（片头及全片采样）:
+{subtitle_sample or '（无字幕，仅可依据原视频信息推断）'}
+
+严格要求:
+1. guest_zh: 受访嘉宾/主讲人姓名。尽量保留真实姓名，若有常见中文译名或头衔可用 `中文名 (English Name)` 格式；若只有英文全名请直接写全名或标准译名（例如 `Alex Good` / `亚历克斯·古德 (Alex Good)`）；若明确属于无嘉宾单人节目且无法辨识主讲人姓名，留空 `""`。不要编造未出现的姓名。
+2. channel_zh: 频道/节目栏目的规范中文译名或公认简称（如原名适合保留英文可保留）。
+3. original_theme_zh: 原视频主题的高质量中文翻译/提炼（自然中文表达，不超过32字）。
+4. full_summary_zh: 150-300字的全片中文内容梗概，用流畅自然的中文客观概括核心议题、观点与论据。
+
+只输出严格 JSON 对象，禁止任何解释文字或 Markdown 代码块:
+{{"guest_zh": "...", "channel_zh": "...", "original_theme_zh": "...", "full_summary_zh": "..."}}"""
+
+    res = llm.generate_json(
+        prompt=prompt,
+        model=analyze_model,
+        provider=text_provider,
+        fallback_models=fallback_models,
+        system_instruction="你是严谨的财经/科技视频总编，只依据给定信息提取并翻译元数据，严格输出合法 JSON。",
+        temperature=0.1,
+        max_output_tokens=2048,
+    )
+    data = res.parsed if isinstance(res.parsed, dict) else {}
+    if not data:
+        return False
+
+    updated_fields: list[str] = []
+    new_guest = str(data.get("guest_zh") or "").strip()
+    new_channel = str(data.get("channel_zh") or "").strip()
+    new_theme = str(data.get("original_theme_zh") or "").strip()
+    new_summary = str(data.get("full_summary_zh") or "").strip()
+
+    if new_guest and (force or not (meta.guest_zh or "").strip()):
+        if meta.guest_zh != new_guest:
+            meta.guest_zh = new_guest
+            updated_fields.append("guest_zh")
+    if new_channel and (force or not (meta.channel_zh or "").strip()):
+        if meta.channel_zh != new_channel:
+            meta.channel_zh = new_channel
+            updated_fields.append("channel_zh")
+    if new_theme and (force or _is_missing_or_untranslated_theme(manifest)):
+        if meta.original_theme_zh != new_theme:
+            meta.original_theme_zh = new_theme
+            updated_fields.append("original_theme_zh")
+    if new_summary and (force or not (meta.full_summary_zh or "").strip()):
+        if meta.full_summary_zh != new_summary:
+            meta.full_summary_zh = new_summary
+            updated_fields.append("full_summary_zh")
+
+    if manifest.cut_segments or manifest.clean_cut.scanned_at:
+        from .content_filter import compute_clean_cut_render_hash
+        from .verify_and_plan import build_default_clean_cut_title, is_untranslated_clean_cut_title
+
+        if is_untranslated_clean_cut_title(manifest, manifest.clean_cut.title):
+            cand_cc_title = build_default_clean_cut_title(manifest)
+            if cand_cc_title != manifest.clean_cut.title:
+                cc = manifest.clean_cut
+                was_up_to_date = bool(cc.output_file and cc.render_hash == cc.last_rendered_hash)
+                cc.title = cand_cc_title
+                cc.render_hash = compute_clean_cut_render_hash(manifest, cfg)
+                if was_up_to_date:
+                    cc.last_rendered_hash = cc.render_hash
+
+    if not updated_fields:
+        return False
+
+    if store is not None:
+        store.save(manifest)
+        store.log(
+            f"[analyze] 已自动补全中文元数据 ({', '.join(updated_fields)}): "
+            f"频道={meta.channel_zh or '-'} / 嘉宾={meta.guest_zh or '-'} / 主题={meta.original_theme_zh or '-'}"
+        )
+        store.append_receipt(
+            run_id=run_id,
+            stage="analyze",
+            actor="ai",
+            action="extract_metadata",
+            model=f"{res.provider}:{res.model}",
+            prompt_tokens=res.prompt_tokens,
+            output_tokens=res.output_tokens,
+            summary=f"自动补全中文元数据: {', '.join(updated_fields)}",
+            details={
+                "updated_fields": updated_fields,
+                "force": force,
+                "guest_zh": meta.guest_zh,
+                "channel_zh": meta.channel_zh,
+                "original_theme_zh": meta.original_theme_zh,
+            },
+        )
+    return True
+
+
 def run_analyze_stage(
     manifest: ProjectManifest,
     store: ProjectStore,
     cfg: dict[str, Any],
     run_id: str,
 ) -> ProjectManifest:
+    if getattr(manifest.clip_plan, "mode", "ai_auto") == "by_speaker":
+        from .speakers import (
+            build_speaker_candidates,
+            detect_speakers_and_turns,
+            sync_topic_map_from_speaker_turns,
+        )
+
+        manifest = detect_speakers_and_turns(manifest, store, cfg, run_id, force=False)
+        try:
+            ensure_video_metadata(manifest, store, cfg, run_id)
+        except Exception as exc:
+            store.log(f"[analyze] 自动补全中文元数据跳过（按发言人）: {exc}")
+        if not manifest.metadata.guest_zh and manifest.speakers:
+            guests = [sp.name for sp in manifest.speakers if sp.role in ("guest", "panelist")]
+            if not guests:
+                guests = [sp.name for sp in manifest.speakers[:2]]
+            manifest.metadata.guest_zh = " / ".join(guests[:3])
+        if not manifest.metadata.original_theme_zh and manifest.metadata.original_title:
+            manifest.metadata.original_theme_zh = manifest.metadata.original_title
+        sync_topic_map_from_speaker_turns(manifest)
+        candidates = build_speaker_candidates(manifest, cfg)
+        manifest.candidates = candidates
+        manifest.suppressed_hot_topics = []
+        store.save(manifest)
+        target_label = "、".join(manifest.clip_plan.target_speakers) if manifest.clip_plan.target_speakers else "全部发言人"
+        store.append_receipt(
+            run_id=run_id,
+            stage="analyze",
+            actor="ai",
+            action="plan_by_speaker",
+            summary=f"按发言人切片初筛完成（目标: {target_label}）：识别 {len(manifest.speakers)} 位发言人、{len(manifest.speaker_turns)} 个轮次，生成 {len(candidates)} 个候选",
+            details={
+                "mode": "by_speaker",
+                "target_speakers": manifest.clip_plan.target_speakers,
+                "speaker_count": len(manifest.speakers),
+                "turn_count": len(manifest.speaker_turns),
+                "candidate_count": len(candidates),
+            },
+        )
+        return manifest
+
+    if getattr(manifest.clip_plan, "mode", "ai_auto") == "by_topic":
+        from .topic_clip import run_topic_analyze
+
+        return run_topic_analyze(manifest, store, cfg, run_id)
+
     models_cfg = cfg.get("models", {})
     llm = ClipCutLLM(models_cfg)
     text_provider = models_cfg.get("text_provider", "dashscope")

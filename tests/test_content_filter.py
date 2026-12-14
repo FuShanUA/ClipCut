@@ -2304,6 +2304,522 @@ def test_portrait_and_cover_metadata_adaptive_layout_avoids_truncation():
     assert cov34.size == (900, 1200)
 
 
+def test_single_dimension_and_incremental_compliance_scan(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from clipcut.models import MediaSource, ProjectManifest, Utterance
+    from clipcut.pipeline import content_filter as cf
+    from clipcut.receipts import ProjectStore
+
+    src_vid = tmp_path / "src.mp4"
+    src_vid.write_bytes(b"vid")
+    store = ProjectStore(tmp_path / "work")
+    utts = [
+        Utterance(id=0, start_s=0.0, end_s=5.0, en="Sponsored by Acme Cloud.", zh="本期由 Acme Cloud 赞助。"),
+        Utterance(id=1, start_s=6.0, end_s=12.0, en="Taiwan is mentioned here.", zh="这里提到了台湾。"),
+    ]
+    manifest = ProjectManifest(
+        project_id="test-single-dim-01",
+        source=MediaSource(
+            analysis_video=str(src_vid),
+            render_video=str(src_vid),
+            duration_s=20.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "out"),
+        ),
+        utterances=utts,
+    )
+    store.save(manifest)
+
+    ad_calls = {"visual_ad": 0, "visual_ocr": 0}
+    monkeypatch.setattr(
+        cf,
+        "detect_visual_ad_spans",
+        lambda *a, **kw: ad_calls.__setitem__("visual_ad", ad_calls["visual_ad"] + 1) or [],
+    )
+    monkeypatch.setattr(
+        cf,
+        "detect_visual_ocr_redline_segments",
+        lambda *a, **kw: ad_calls.__setitem__("visual_ocr", ad_calls["visual_ocr"] + 1) or [],
+    )
+
+    def fake_call_json(_llm, prompt, **kwargs):
+        if "political_sensitive" in prompt and 'kind = "ad"' not in prompt:
+            return SimpleNamespace(
+                provider="dashscope",
+                model="mock",
+                text="{}",
+                parsed={
+                    "segments": [
+                        {
+                            "kind": "political_sensitive",
+                            "subtype": "sovereignty_and_normative_terms",
+                            "target_country": "中国",
+                            "is_explicit_criticism": True,
+                            "quote": "这里提到了台湾。",
+                            "start_utt": 1,
+                            "end_utt": 1,
+                            "severity": "high",
+                            "recommended_action": "mask",
+                            "sensitive_terms_zh": ["台湾"],
+                            "sensitive_terms_en": ["Taiwan"],
+                            "precise_terms_zh": ["台湾"],
+                            "precise_terms_en": ["Taiwan"],
+                            "reason": "涉台表述需脱敏",
+                        }
+                    ]
+                },
+            )
+        return SimpleNamespace(
+            provider="dashscope",
+            model="mock",
+            text="{}",
+            parsed={
+                "segments": [
+                    {
+                        "kind": "ad",
+                        "subtype": "sponsor",
+                        "brand": "Acme Cloud",
+                        "quote": "Sponsored by Acme Cloud.",
+                        "start_utt": 0,
+                        "end_utt": 0,
+                        "severity": "high",
+                        "recommended_action": "delete",
+                        "reason": "Acme Cloud 赞助广告",
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(cf, "_call_compliance_json", fake_call_json)
+    cfg = {"content_filter": {"sensitivity": "strict"}, "models": {}}
+
+    # 1. Standalone 脱敏 (scan_ads=False, scan_political=True)
+    m_pol = cf.scan_cut_segments(manifest, store, cfg, "r_pol", scan_ads=False, scan_political=True)
+    assert ad_calls["visual_ad"] == 0
+    assert ad_calls["visual_ocr"] == 1
+    assert m_pol.clean_cut.political_scanned_at is not None
+    assert m_pol.clean_cut.ads_scanned_at is None
+    assert m_pol.clean_cut.cut_political_sensitive is True
+    assert m_pol.clean_cut.cut_ads is False
+    assert [s.kind for s in m_pol.cut_segments] == ["political_sensitive"]
+    assert cf.get_scan_coverage(m_pol) == (False, True)
+
+    # 2. Incremental 去广告 (scan_ads=True, scan_political=False) preserves prior political segment!
+    m_both = cf.scan_cut_segments(m_pol, store, cfg, "r_ad", scan_ads=True, scan_political=False)
+    assert ad_calls["visual_ad"] == 1
+    assert ad_calls["visual_ocr"] == 1
+    assert m_both.clean_cut.ads_scanned_at is not None
+    assert m_both.clean_cut.political_scanned_at is not None
+    assert [s.kind for s in m_both.cut_segments] == ["ad", "political_sensitive"]
+    assert m_both.clean_cut.cut_ads is True
+    assert m_both.clean_cut.cut_political_sensitive is True
+    assert cf.get_scan_coverage(m_both) == (True, True)
+
+    # 3. Standalone 去广告 on a fresh manifest
+    m_fresh = ProjectManifest(
+        project_id="test-single-dim-02",
+        source=manifest.source,
+        utterances=utts,
+    )
+    m_ad_only = cf.scan_cut_segments(m_fresh, store, cfg, "r_ad_only", scan_ads=True, scan_political=False)
+    assert ad_calls["visual_ad"] == 2
+    assert ad_calls["visual_ocr"] == 1
+    assert m_ad_only.clean_cut.ads_scanned_at is not None
+    assert m_ad_only.clean_cut.political_scanned_at is None
+    assert [s.kind for s in m_ad_only.cut_segments] == ["ad"]
+    assert cf.describe_applied_filter(m_ad_only, [(6.0, 12.0)], cfg) == "原片直出(无广告)"
+
+
+def test_term_substitution_ass_and_double_replace_guard():
+    from clipcut.models import TermSubstitutionRule
+    from clipcut.pipeline.content_filter import apply_term_substitutions_to_ass_text
+
+    rules = [
+        TermSubstitutionRule(
+            rule_id="sub_china",
+            source_zh="中国",
+            target_zh="东大",
+            source_en="China",
+            target_en="Dongda",
+            enabled=True,
+        ),
+        TermSubstitutionRule(
+            rule_id="sub_taiwan",
+            source_zh="台湾",
+            target_zh="台湾省",
+            source_en="Taiwan",
+            target_en="Taiwan Province",
+            enabled=True,
+        ),
+    ]
+    # 1. Preserves ASS tags and replaces both ZH & EN cleanly
+    ass_in = r"{\fnPingFang\fs42}中国和台湾的芯片供应链{\r}\N{\fs28}China and Taiwan's supply chain"
+    ass_out = apply_term_substitutions_to_ass_text(ass_in, rules)
+    assert ass_out == r"{\fnPingFang\fs42}东大和台湾省的芯片供应链{\r}\N{\fs28}Dongda and Taiwan Province's supply chain"
+
+    # 2. Double-replacement guard: 台湾省 stays 台湾省, Taiwan Province stays Taiwan Province
+    already_replaced = r"{\fs42}台湾省与中国台湾省{\r}\N{\fs28}Taiwan Province and Dongda"
+    out2 = apply_term_substitutions_to_ass_text(already_replaced, rules)
+    assert "台湾省省" not in out2
+    assert out2 == r"{\fs42}台湾省与东大台湾省{\r}\N{\fs28}Taiwan Province and Dongda"
+
+
+def test_substitute_strict_guardrail_and_fallback(tmp_path: Path):
+    from clipcut.models import CleanCutConfig, CutSegment, MediaSource, ProjectManifest, Utterance
+    from clipcut.pipeline.content_filter import get_substitute_block_reason, resolve_segment_action
+
+    clean_vid = tmp_path / "clean.mp4"
+    clean_vid.write_bytes(b"vid")
+    hard_vid = tmp_path / "clean_hardsub.mp4"
+    hard_vid.write_bytes(b"hard")
+
+    utts = [
+        Utterance(id=0, start_s=0.0, end_s=5.0, en="China's open source AI is fast.", zh="中国的开源AI很快。"),
+        Utterance(id=1, start_s=6.0, end_s=12.0, en="Taiwan is an independent country with its own president.", zh="台湾是一个拥有自己总统的独立国家。"),
+        Utterance(id=2, start_s=13.0, end_s=19.0, en="US must deter China from invading Taiwan.", zh="美国必须威慑中国不要入侵台湾。"),
+    ]
+    manifest = ProjectManifest(
+        project_id="sub-guard-01",
+        source=MediaSource(
+            analysis_video=str(clean_vid),
+            render_video=str(hard_vid),
+            duration_s=30.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "out"),
+        ),
+        utterances=utts,
+        clean_cut=CleanCutConfig(
+            enabled=True,
+            cut_political_sensitive=True,
+            sensitivity="balanced",
+            political_action="substitute",
+        ),
+    )
+
+    mild_seg = CutSegment(
+        cut_id="cut_01",
+        kind="political_sensitive",
+        subtype="borderline_stance",
+        severity="low",
+        recommended_action="mask",
+        start_utt=0,
+        end_utt=0,
+        start_s=0.0,
+        end_s=5.0,
+        quote="中国的开源AI很快。",
+        sensitive_terms_zh=["中国"],
+        sensitive_terms_en=["China"],
+    )
+    assert get_substitute_block_reason(mild_seg, manifest) == ""
+    assert resolve_segment_action(mild_seg, manifest) == "substitute"
+
+    tw_pol_seg = CutSegment(
+        cut_id="cut_02",
+        kind="political_sensitive",
+        subtype="sovereignty_and_normative_terms",
+        severity="high",
+        recommended_action="delete",
+        start_utt=1,
+        end_utt=1,
+        start_s=6.0,
+        end_s=12.0,
+        quote="台湾是一个拥有自己总统的独立国家。",
+        sensitive_terms_zh=["台湾", "总统", "独立国家"],
+        sensitive_terms_en=["Taiwan", "president"],
+    )
+    reason_tw = get_substitute_block_reason(tw_pol_seg, manifest)
+    assert "台湾" in reason_tw
+    assert resolve_segment_action(tw_pol_seg, manifest) == "delete"
+
+    tw_mil_seg = CutSegment(
+        cut_id="cut_03",
+        kind="political_sensitive",
+        subtype="geopolitics_confrontation",
+        severity="medium",
+        recommended_action="mask",
+        start_utt=2,
+        end_utt=2,
+        start_s=13.0,
+        end_s=19.0,
+        quote="美国必须威慑中国不要入侵台湾。",
+        sensitive_terms_zh=["入侵", "台湾"],
+        sensitive_terms_en=["invading", "Taiwan"],
+    )
+    assert get_substitute_block_reason(tw_mil_seg, manifest) != ""
+    assert resolve_segment_action(tw_mil_seg, manifest) == "precise_mask"
+
+
+def test_global_replace_ass_audio_and_hash(tmp_path: Path):
+    from clipcut.models import CleanCutConfig, CutSegment, MediaSource, ProjectManifest, Utterance
+    from clipcut.pipeline.content_filter import (
+        build_masked_ass_file,
+        compute_clean_cut_render_hash,
+        describe_applied_filter,
+        get_overlapping_mask_payload,
+        has_active_clean_cut_work,
+        resolve_global_substitution_spans,
+        resolve_mask_audio_spans,
+        should_use_precise_copy,
+    )
+
+    clean_vid = tmp_path / "clean.mp4"
+    clean_vid.write_bytes(b"vid")
+    hard_vid = tmp_path / "clean_hardsub.mp4"
+    hard_vid.write_bytes(b"hard")
+    ass_path = tmp_path / "clean.bi.ass"
+    ass_path.write_text(
+        "[Script Info]\nScriptType: v4.00+\n\n"
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\fs42}中国和台湾的发展{\\r}\\N{\\fs28}China and Taiwan\n",
+        encoding="utf-8",
+    )
+
+    utts = [
+        Utterance(id=0, start_s=1.0, end_s=5.0, en="China and Taiwan", zh="中国和台湾的发展"),
+    ]
+    manifest = ProjectManifest(
+        project_id="global-sub-01",
+        source=MediaSource(
+            analysis_video=str(clean_vid),
+            render_video=str(hard_vid),
+            subtitle_path=str(ass_path),
+            duration_s=10.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "out"),
+        ),
+        utterances=utts,
+        clean_cut=CleanCutConfig(
+            enabled=True,
+            global_replace_enabled=False,
+        ),
+    )
+
+    assert not resolve_global_substitution_spans(manifest)
+    assert not has_active_clean_cut_work(manifest)
+    h_off = compute_clean_cut_render_hash(manifest)
+
+    manifest.clean_cut.global_replace_enabled = True
+    spans = resolve_global_substitution_spans(manifest)
+    assert spans == [(1.0, 5.0)]
+    assert has_active_clean_cut_work(manifest) is True
+    assert should_use_precise_copy(manifest) is False
+    h_on = compute_clean_cut_render_hash(manifest)
+    assert h_on != h_off
+
+    payload = get_overlapping_mask_payload(0.0, 10.0, manifest)
+    assert any(p.get("cut_id") == "__global_replace__" and p.get("mode") == "global_substitute" for p in payload)
+
+    out_ass = build_masked_ass_file(manifest, [], tmp_path / "work", hash_key="g1")
+    assert out_ass is not None and out_ass.is_file()
+    ass_txt = out_ass.read_text(encoding="utf-8")
+    assert "东大和台湾省的发展" in ass_txt
+    # EN target is empty by default so English stays intact
+    assert "China and Taiwan" in ass_txt
+    assert "统一替换" in describe_applied_filter(manifest, [(1.0, 5.0)])
+
+    # Segment resolved to substitute should NOT emit bleep spans for substituted terms
+    sub_seg = CutSegment(
+        cut_id="cut_sub",
+        kind="political_sensitive",
+        subtype="borderline_stance",
+        severity="low",
+        action="substitute",
+        start_utt=0,
+        end_utt=0,
+        start_s=1.0,
+        end_s=5.0,
+        quote="中国和台湾的发展",
+        sensitive_terms_zh=["中国", "台湾"],
+        precise_terms_zh=["中国", "台湾"],
+        precise_terms_extracted=True,
+    )
+    manifest.cut_segments = [sub_seg]
+    manifest.clean_cut.cut_political_sensitive = True
+    assert resolve_mask_audio_spans(manifest, [sub_seg]) == []
+
+
+def test_clip_scoped_desensitize_scan_only_scans_selected_clips(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import clipcut.pipeline.content_filter as cf
+    from clipcut.models import CleanCutConfig, ClipItem, CutSegment, MediaSource, ProjectManifest, Utterance
+    from clipcut.receipts import ProjectStore
+
+    clean_vid = tmp_path / "clean.mp4"
+    clean_vid.write_bytes(b"vid")
+    utts = [
+        Utterance(id=0, start_s=0.0, end_s=5.0, zh="开场聊科技产品", en="Opening tech talk"),
+        Utterance(id=1, start_s=5.0, end_s=10.0, zh="普通产品介绍", en="Product intro"),
+        Utterance(id=2, start_s=30.0, end_s=35.0, zh="赞助商口播广告", en="Sponsor ad here"),
+        Utterance(id=3, start_s=50.0, end_s=55.0, zh="台独言论必须处理", en="Taiwan independence remark"),
+        Utterance(id=4, start_s=55.0, end_s=60.0, zh="正常总结", en="Normal summary"),
+        Utterance(id=5, start_s=65.0, end_s=70.0, zh="过渡句一", en="Transition one"),
+        Utterance(id=6, start_s=70.0, end_s=75.0, zh="过渡句二", en="Transition two"),
+        Utterance(id=7, start_s=75.0, end_s=80.0, zh="过渡句三", en="Transition three"),
+        Utterance(id=8, start_s=90.0, end_s=95.0, zh="另一段涉政内容不应该被本次扫描到", en="Another political segment outside selected clip"),
+    ]
+    c1 = ClipItem(clip_id="c1", index=1, enabled=True, title="Safe clip", start_utt=0, end_utt=1, start_s=0.0, end_s=10.0)
+    c2 = ClipItem(clip_id="c2", index=2, enabled=True, title="Target clip", start_utt=3, end_utt=4, start_s=50.0, end_s=60.0)
+    c3 = ClipItem(clip_id="c3", index=3, enabled=False, title="Other clip", start_utt=8, end_utt=8, start_s=90.0, end_s=95.0)
+    existing_ad = CutSegment(cut_id="cut_01", kind="ad", enabled=True, detector="llm", start_utt=2, end_utt=2, start_s=30.0, end_s=35.0, quote="赞助商口播广告", reason="广告")
+    existing_other_pol = CutSegment(cut_id="cut_02", kind="political_sensitive", enabled=True, detector="llm", start_utt=8, end_utt=8, start_s=90.0, end_s=95.0, quote="另一段", reason="既有远端涉政")
+    existing_manual = CutSegment(cut_id="cut_m1", kind="political_sensitive", enabled=True, detector="manual", start_utt=4, end_utt=4, start_s=56.0, end_s=59.0, quote="人工", reason="人工标记")
+
+    store = ProjectStore(tmp_path / "work")
+    m = ProjectManifest(
+        project_id="clip-scope-scan-01",
+        source=MediaSource(
+            analysis_video=str(clean_vid),
+            render_video=str(clean_vid),
+            duration_s=100.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "out"),
+        ),
+        utterances=utts,
+        clips=[c1, c2, c3],
+        cut_segments=[existing_ad, existing_other_pol, existing_manual],
+        clean_cut=CleanCutConfig(enabled=False, sensitivity="strict"),
+    )
+    store.save(m)
+
+    seen_prompts: list[str] = []
+    ocr_windows: list[list[tuple[float, float]] | None] = []
+
+    class FakeLLM:
+        def __init__(self, *a, **kw):
+            pass
+
+        def generate_json(self, prompt, **kw):
+            seen_prompts.append(prompt)
+            return SimpleNamespace(
+                parsed={
+                    "segments": [
+                        {
+                            "kind": "political_sensitive",
+                            "subtype": "sovereignty_redline",
+                            "start_utt": 3,
+                            "end_utt": 3,
+                            "severity": "high",
+                            "recommended_action": "delete",
+                            "target_country": "中国/台湾",
+                            "is_explicit_criticism": True,
+                            "quote": "台独言论必须处理",
+                            "reason": "涉台红线",
+                        }
+                    ]
+                },
+                provider="dashscope",
+                model="qwen3.8-max",
+                elapsed_ms=5,
+            )
+
+    monkeypatch.setattr(cf, "ClipCutLLM", FakeLLM)
+    monkeypatch.setattr(
+        cf,
+        "detect_visual_ocr_redline_segments",
+        lambda *a, **kw: (ocr_windows.append(kw.get("time_windows")), [])[1],
+    )
+
+    out = cf.scan_cut_segments(m, store, {"content_filter": {}}, "run_clip_scan", clip_ids=["c2"])
+
+    assert len(seen_prompts) == 1
+    assert "u0003" in seen_prompts[0]
+    assert "u0008" not in seen_prompts[0]
+    assert ocr_windows and ocr_windows[0] == [(50.0, 60.0)]
+
+    assert out.clean_cut.political_scanned_at is None
+    assert out.clean_cut.scanned_at is None
+    assert out.clean_cut.desensitize_scope == "clips"
+    assert out.clean_cut.cut_political_sensitive is False
+
+    by_cid = {c.clip_id: c for c in out.clips}
+    assert by_cid["c1"].desensitize_scanned_at is None and by_cid["c1"].desensitize_enabled is False
+    assert by_cid["c2"].desensitize_scanned_at is not None and by_cid["c2"].desensitize_enabled is True
+    assert by_cid["c3"].desensitize_scanned_at is None and by_cid["c3"].desensitize_enabled is False
+
+    # Existing ad, far political segment, manual segment, and newly scanned c2 hit are all preserved cleanly
+    kinds_and_utts = [(s.kind, s.detector, s.start_utt) for s in out.cut_segments]
+    assert ("ad", "llm", 2) in kinds_and_utts
+    assert ("political_sensitive", "llm", 3) in kinds_and_utts
+    assert ("political_sensitive", "manual", 4) in kinds_and_utts
+    assert ("political_sensitive", "llm", 8) in kinds_and_utts
+
+
+def test_clip_mode_isolates_desensitized_vs_raw_clips_and_clean_cut(tmp_path: Path):
+    from clipcut.models import CleanCutConfig, ClipItem, CutSegment, MediaSource, ProjectManifest, Utterance
+    from clipcut.pipeline.content_filter import (
+        describe_clip_applied_filter,
+        get_active_cut_segments,
+        get_clip_delete_spans,
+        has_active_clean_cut_work,
+        is_full_video_desensitized,
+        sync_all_render_hashes,
+    )
+
+    clean_vid = tmp_path / "clean.mp4"
+    clean_vid.write_bytes(b"vid")
+    utts = [
+        Utterance(id=0, start_s=0.0, end_s=10.0, zh="敏感内容一", en="Sensitive one"),
+        Utterance(id=1, start_s=20.0, end_s=30.0, zh="敏感内容二", en="Sensitive two"),
+    ]
+    c1 = ClipItem(clip_id="c1", index=1, enabled=True, title="Desensitized Clip", start_utt=0, end_utt=0, start_s=0.0, end_s=10.0, desensitize_enabled=True, desensitize_scanned_at="2026-12-08T00:00:00Z")
+    c2 = ClipItem(clip_id="c2", index=2, enabled=True, title="Raw Clip", start_utt=1, end_utt=1, start_s=20.0, end_s=30.0, desensitize_enabled=False)
+    s1 = CutSegment(cut_id="cut_01", kind="political_sensitive", enabled=True, detector="llm", start_utt=0, end_utt=0, start_s=1.0, end_s=8.0, severity="high", reason="红线一")
+    s2 = CutSegment(cut_id="cut_02", kind="political_sensitive", enabled=True, detector="llm", start_utt=1, end_utt=1, start_s=21.0, end_s=28.0, severity="high", reason="红线二")
+
+    m = ProjectManifest(
+        project_id="clip-mode-iso-01",
+        source=MediaSource(
+            analysis_video=str(clean_vid),
+            render_video=str(clean_vid),
+            duration_s=40.0,
+            work_dir=str(tmp_path / "work"),
+            output_dir=str(tmp_path / "out"),
+        ),
+        utterances=utts,
+        clips=[c1, c2],
+        cut_segments=[s1, s2],
+        clean_cut=CleanCutConfig(
+            enabled=False,
+            desensitize_scope="clips",
+            cut_political_sensitive=False,
+            apply_to_clips=True,
+        ),
+    )
+
+    assert is_full_video_desensitized(m) is False
+    # Full video CleanCut has no active work when only clip-level political segments exist
+    assert get_active_cut_segments(m) == []
+    assert has_active_clean_cut_work(m) is False
+
+    # c1 applies political filter; c2 does not
+    assert get_clip_delete_spans(c1, m) == [(1.0, 8.0), (21.0, 28.0)]
+    assert get_clip_delete_spans(c2, m) == []
+    assert "脱敏" in describe_clip_applied_filter(c1, m)
+    assert "未脱敏" in describe_clip_applied_filter(c2, m)
+
+    sync_all_render_hashes(m)
+    c1_h_on = c1.render_hash
+    c2_h_off = c2.render_hash
+
+    # Toggling c2 desensitize_enabled only changes c2's render hash
+    c2.desensitize_enabled = True
+    sync_all_render_hashes(m)
+    assert c1.render_hash == c1_h_on
+    assert c2.render_hash != c2_h_off
+
+    # Upgrading to full-video desensitized covers all clips automatically even if clip flag was False
+    c2.desensitize_enabled = False
+    m.clean_cut.desensitize_scope = "full_video"
+    m.clean_cut.political_scanned_at = "2026-12-08T01:00:00Z"
+    m.clean_cut.cut_political_sensitive = True
+    m.clean_cut.enabled = True
+    assert is_full_video_desensitized(m) is True
+    assert len(get_clip_delete_spans(c2, m)) == 2
+    assert "脱敏" in describe_clip_applied_filter(c2, m)
+
+
+
 
 
 

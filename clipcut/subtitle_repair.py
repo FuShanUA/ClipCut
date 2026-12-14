@@ -288,6 +288,7 @@ def apply_subtitle_repairs(
             manifest.source.subtitle_sha256,
             crop_rect=resolve_effective_crop(manifest, c),
             blur_regions=resolve_effective_blur_regions(manifest, c),
+            manifest=manifest,
         )
         if c.clip_id in affected or render_full_video:
             c.last_rendered_hash = ""
@@ -318,6 +319,7 @@ def apply_subtitle_repairs(
                 active_cuts,
                 manifest.source.subtitle_sha256,
                 crop_rect=resolve_effective_crop(manifest, c),
+                manifest=manifest,
             )
             c.last_rendered_hash = ""
         manifest.remix.last_rendered_hash = ""

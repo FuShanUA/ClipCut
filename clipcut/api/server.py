@@ -32,15 +32,19 @@ from ..models import (
     ClipItem,
     CutSegment,
     ProjectManifest,
+    PublishDraft,
     PublishRecord,
     RemixItem,
     SpliceConfig,
     SpliceSegment,
     SubtitleRepairItem,
+    TaskSelection,
+    TermSubstitutionRule,
     utc_now_iso,
 )
 from ..pipeline.content_filter import (
     DEFAULT_POLITICAL_PROFILES,
+    DEFAULT_TERM_SUBSTITUTIONS,
     VALID_POLITICAL_ACTIONS,
     VALID_SEGMENT_ACTIONS,
     VALID_SEVERITIES,
@@ -49,17 +53,34 @@ from ..pipeline.content_filter import (
     get_active_cut_segments,
     get_active_cut_spans,
     get_active_delete_spans,
+    get_clip_delete_spans,
+    get_clip_mask_payload,
+    get_default_term_substitutions,
+    get_effective_term_substitutions,
     get_overlapping_mask_payload,
     get_political_profiles,
+    get_scan_coverage,
+    get_substitute_block_reason,
+    has_active_clean_cut_work,
     has_clean_source_video,
+    is_full_video_desensitized,
+    normalize_term_substitutions,
     scan_cut_segments,
     segment_matches_sensitivity,
     sync_all_render_hashes,
 )
+from ..pipeline.speakers import (
+    apply_speaker_plan_fast,
+    detect_speakers_and_turns,
+)
 from ..pipeline.orchestrator import (
     ALL_STAGES,
+    _apply_model_overrides,
     inspect_rendered_assets,
     reset_project_strategy,
+    resolve_pending_task_stages,
+    resolve_scan_flags,
+    resolve_task_stages,
     run_existing_project_stages,
 )
 from ..pipeline.verify_and_plan import (
@@ -73,7 +94,9 @@ from ..pipeline.verify_and_plan import (
     compute_remix_render_hash,
     compute_remix_source_signature,
     distill_clean_cut_title,
+    distill_clip_title,
     distill_compilation_title,
+    distill_remix_title,
     distill_target_publish_description,
     distill_wechat_short_title,
     get_compilation_clips,
@@ -416,14 +439,25 @@ class OpenProjectRequest(BaseModel):
     manual_title: str | None = None
     manual_description: str | None = None
     fetch_online: bool = True
+    tasks: TaskSelection | None = None
+
+
+class PatchTasksRequest(BaseModel):
+    desensitize: bool | None = None
+    remove_ads: bool | None = None
+    clip: bool | None = None
 
 
 class RunStagesRequest(BaseModel):
-    stages: list[str] = Field(default_factory=lambda: ["signals", "scan_cuts", "analyze", "verify_and_plan"])
+    stages: list[str] | None = None
+    include_render: bool = False
     force_render: bool = False
     render_targets: list[str] | None = None
     text_model: str | None = None
     multimodal_model: str | None = None
+    tasks: TaskSelection | None = None
+    scan_ads: bool | None = None
+    scan_political: bool | None = None
 
 
 class ReplanStrategyRequest(BaseModel):
@@ -431,6 +465,7 @@ class ReplanStrategyRequest(BaseModel):
     force_signals: bool = False
     text_model: str | None = None
     multimodal_model: str | None = None
+    tasks: TaskSelection | None = None
 
 
 class BatchClipsRequest(BaseModel):
@@ -453,6 +488,7 @@ class PatchClipRequest(BaseModel):
     title_en: str | None = None
     start_utt: int | None = None
     end_utt: int | None = None
+    desensitize_enabled: bool | None = None
     crop_override: ClipCropOverride | None = None
     blur_override: ClipBlurOverride | None = None
     splice_edit: SpliceConfig | None = None
@@ -540,6 +576,14 @@ class ScanCleanCutRequest(BaseModel):
     cut_ads: bool | None = None
     cut_political_sensitive: bool | None = None
     sensitivity: str | None = None
+    clip_ids: list[str] | None = None
+
+
+class DesensitizeClipsRequest(BaseModel):
+    clip_ids: list[str]
+    sensitivity: str | None = None
+    political_action: str | None = None
+    force: bool = False
 
 
 class CutSegmentPatch(BaseModel):
@@ -579,6 +623,10 @@ class PatchCleanCutRequest(BaseModel):
     cut_political_sensitive: bool | None = None
     sensitivity: str | None = None
     political_action: str | None = None
+    desensitize_scope: Literal["full_video", "clips"] | None = None
+    global_replace_enabled: bool | None = None
+    term_substitutions: list[TermSubstitutionRule] | None = None
+    reset_term_substitutions: bool = False
     apply_to_clips: bool | None = None
     cut_mode: str | None = None
     segments: list[CutSegmentPatch] | None = None
@@ -586,10 +634,46 @@ class PatchCleanCutRequest(BaseModel):
     delete_ids: list[str] | None = None
 
 
+class PatchClipPlanRequest(BaseModel):
+    mode: Literal["ai_auto", "by_speaker", "by_topic"] | None = None
+    target_speakers: list[str] | None = None
+    speaker_min_seconds: float | None = None
+    merge_same_speaker_gap_s: float | None = None
+    exclude_filler_turns: bool | None = None
+    topic_query: str | None = None
+    topic_min_seconds: float | None = None
+    topic_include_context: bool | None = None
+
+
+class DetectSpeakersRequest(BaseModel):
+    force: bool = False
+    text_model: str | None = None
+
+
+class ApplySpeakerPlanRequest(BaseModel):
+    target_speakers: list[str] | None = None
+    speaker_min_seconds: float | None = None
+    merge_same_speaker_gap_s: float | None = None
+    exclude_filler_turns: bool | None = None
+    force_detect: bool = False
+    text_model: str | None = None
+
+
+class ApplyTopicPlanRequest(BaseModel):
+    topic_query: str
+    topic_min_seconds: float | None = None
+    topic_include_context: bool | None = None
+    text_model: str | None = None
+
+
 class PatchMetadataRequest(BaseModel):
     channel_zh: str | None = None
     guest_zh: str | None = None
     published_date: str | None = None
+
+
+class ExtractMetadataRequest(BaseModel):
+    force: bool = False
 
 
 class RefreshCoverRequest(BaseModel):
@@ -624,6 +708,7 @@ class PublishRequest(BaseModel):
     collection: str | None = None
     tid: int | None = None
     ui_schema: int | None = None
+    force_reupload: bool = False
 
 
 class ShortenWechatTitleRequest(BaseModel):
@@ -641,6 +726,7 @@ class BatchPublishRequest(BaseModel):
     is_public: bool = False
     collection: str | None = None
     skip_already_published: bool = True
+    force_reupload: bool = False
     tid: int | None = None
     extra_tags: list[str] | None = None
 
@@ -678,6 +764,8 @@ class PoliticalProfileSchema(BaseModel):
 class UpdateContentFilterConfigRequest(BaseModel):
     default_sensitivity: str | None = None
     default_political_action: str | None = None
+    default_global_replace_enabled: bool | None = None
+    term_substitutions: list[TermSubstitutionRule] | None = None
     political_profiles: dict[str, PoliticalProfileSchema] | None = None
 
 
@@ -748,6 +836,7 @@ def list_projects():
                         "video_path": m.source.render_video,
                         "duration_s": m.source.duration_s,
                         "clip_count": len(m.clips),
+                        "tasks": m.tasks.model_dump(),
                         "updated_at": m.updated_at,
                     }
                 )
@@ -800,6 +889,11 @@ def open_project(req: OpenProjectRequest):
                 if manifest.utterances
                 else "无字幕模式（支持画面裁剪与全片导出）"
             )
+            if req.tasks is not None:
+                manifest.tasks = req.tasks.model_copy(deep=True)
+            store.save(manifest)
+        if req.tasks is not None and manifest.tasks != req.tasks:
+            manifest.tasks = req.tasks.model_copy(deep=True)
             store.save(manifest)
 
         _register_project(
@@ -823,13 +917,9 @@ def get_project(project_id: str):
         store,
         bool(job.get("running")) or bool(running_pub_jobs),
     )
+    cfg = load_editorial_config()
     if not bool(job.get("running")) and manifest.clean_cut.enabled:
-        cfg = load_editorial_config()
-        if (
-            not get_active_cut_segments(manifest, cfg)
-            and resolve_effective_crop(manifest) is None
-            and not resolve_effective_blur_regions(manifest)
-        ):
+        if not has_active_clean_cut_work(manifest, cfg):
             manifest.clean_cut.enabled = False
             sync_all_render_hashes(manifest, cfg=cfg)
             store.save(manifest)
@@ -875,22 +965,126 @@ def get_project(project_id: str):
             if exp_ch != manifest.compilation.render_hash:
                 manifest.compilation.render_hash = exp_ch
                 dirty_hashes = True
+            for c in manifest.clips:
+                exp_clip_h = compute_clip_render_hash(
+                    c,
+                    manifest.source.render_video,
+                    get_clip_delete_spans(c, manifest, cfg),
+                    manifest.source.subtitle_sha256,
+                    mask_payload=get_clip_mask_payload(c, manifest, cfg),
+                    crop_rect=resolve_effective_crop(manifest, c),
+                    blur_regions=resolve_effective_blur_regions(manifest, c),
+                    manifest=manifest,
+                    cfg=cfg,
+                )
+                if exp_clip_h != c.render_hash:
+                    c.render_hash = exp_clip_h
+                    dirty_hashes = True
         if dirty_hashes:
             store.save(manifest)
+    substitute_block_reasons = {
+        s.cut_id: reason
+        for s in manifest.cut_segments
+        if s.kind == "political_sensitive"
+        and (reason := get_substitute_block_reason(s, manifest, cfg))
+    }
+    effective_term_subs = [
+        r.model_dump() for r in get_effective_term_substitutions(manifest, cfg, enabled_only=False)
+    ]
     return {
         "manifest": manifest.model_dump(),
         "job": job,
         "publish_jobs": running_pub_jobs,
         "assets": inspect_rendered_assets(manifest),
         "can_mask": has_clean_source_video(manifest),
+        "substitute_block_reasons": substitute_block_reasons,
+        "effective_term_substitutions": effective_term_subs,
     }
+
+
+def _sync_clean_cut_with_tasks(manifest: ProjectManifest, cfg: dict[str, Any]) -> None:
+    """Keep clean_cut ad/political flags and enabled state aligned with manifest.tasks."""
+    cc = manifest.clean_cut
+    scope = str(getattr(cc, "desensitize_scope", "full_video") or "full_video")
+    has_ads = any(s.kind == "ad" for s in manifest.cut_segments)
+    has_pol = any(
+        s.kind == "political_sensitive" and segment_matches_sensitivity(s, cc.sensitivity, cfg)
+        for s in manifest.cut_segments
+    )
+    cc.cut_ads = bool(manifest.tasks.remove_ads and has_ads)
+    cc.cut_political_sensitive = bool(manifest.tasks.desensitize and has_pol and scope == "full_video")
+    if get_active_cut_segments(manifest, cfg):
+        cc.enabled = True
+    elif not has_active_clean_cut_work(manifest, cfg):
+        cc.enabled = False
+
+
+@app.patch("/api/projects/{project_id}/tasks")
+def patch_project_tasks(project_id: str, req: PatchTasksRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    cfg = load_editorial_config()
+    store.save_undo_snapshot(manifest, "调整任务组合")
+
+    if req.desensitize is not None:
+        manifest.tasks.desensitize = bool(req.desensitize)
+    if req.remove_ads is not None:
+        manifest.tasks.remove_ads = bool(req.remove_ads)
+    if req.clip is not None:
+        manifest.tasks.clip = bool(req.clip)
+
+    _sync_clean_cut_with_tasks(manifest, cfg)
+    sync_all_render_hashes(manifest, cfg=cfg)
+    store.save(manifest)
+    store.append_receipt(
+        run_id=f"human_{uuid.uuid4().hex[:6]}",
+        stage="human_edit",
+        actor="human",
+        action="edit_tasks",
+        summary=f"调整并列任务组合：{manifest.tasks.label_zh()}",
+        details=manifest.tasks.model_dump(),
+    )
+    return {"manifest": manifest.model_dump()}
+
 
 
 @app.post("/api/projects/{project_id}/run")
 def run_project_stages(project_id: str, req: RunStagesRequest):
     store = _get_store(project_id)
+    manifest = store.load()
+    cfg = load_editorial_config()
+    if req.tasks is not None:
+        manifest.tasks = req.tasks.model_copy(deep=True)
+        _sync_clean_cut_with_tasks(manifest, cfg)
+        sync_all_render_hashes(manifest, cfg=cfg)
+        store.save(manifest)
+
+    if req.stages is None:
+        if manifest.tasks.is_empty:
+            raise HTTPException(status_code=400, detail="请至少选择脱敏、去广告或切片中的一项任务")
+        derived_stages, derived_targets, d_ads, d_pol = resolve_pending_task_stages(
+            manifest,
+            include_render=req.include_render,
+            has_subtitles=True,
+        )
+        if not derived_stages:
+            return {"started": False, "job_id": "", "stages": [], "message": "当前勾选的任务均已完成"}
+        effective_stages = derived_stages
+        effective_render_targets = (
+            req.render_targets
+            if req.render_targets is not None
+            else (derived_targets if "render" in effective_stages else None)
+        )
+        eff_scan_ads = d_ads if req.scan_ads is None else req.scan_ads
+        eff_scan_pol = d_pol if req.scan_political is None else req.scan_political
+    else:
+        effective_stages = list(req.stages)
+        effective_render_targets = req.render_targets
+        eff_scan_ads = req.scan_ads
+        eff_scan_pol = req.scan_political
+
     job_id = f"job_{uuid.uuid4().hex[:8]}"
-    token = _start_job_entry(project_id, job_id, req.stages, cancellable=True)
+    token = _start_job_entry(project_id, job_id, effective_stages, cancellable=True)
     assert token is not None
 
     def _worker():
@@ -898,12 +1092,14 @@ def run_project_stages(project_id: str, req: RunStagesRequest):
             with use_cancel_token(token):
                 run_existing_project_stages(
                     store.work_dir,
-                    req.stages,
+                    effective_stages,
                     force_render=req.force_render,
-                    render_targets=req.render_targets,
+                    render_targets=effective_render_targets,
                     text_model=req.text_model,
                     multimodal_model=req.multimodal_model,
                     cancel_token=token,
+                    scan_ads=eff_scan_ads,
+                    scan_political=eff_scan_pol,
                 )
             _finish_job_entry(project_id, job_id, token)
         except JobCancelledError:
@@ -912,7 +1108,7 @@ def run_project_stages(project_id: str, req: RunStagesRequest):
             _finish_job_entry(project_id, job_id, token, error=str(exc))
 
     threading.Thread(target=_worker, daemon=True).start()
-    return {"started": True, "job_id": job_id, "stages": req.stages}
+    return {"started": True, "job_id": job_id, "stages": effective_stages}
 
 
 @app.post("/api/projects/{project_id}/cancel")
@@ -996,13 +1192,20 @@ def get_rendered_assets(project_id: str):
 def replan_strategy(project_id: str, req: ReplanStrategyRequest):
     store = _get_store(project_id)
     manifest = store.load()
+    if req.tasks is not None:
+        manifest.tasks = req.tasks.model_copy(deep=True)
+        store.save(manifest)
+    if manifest.tasks.is_empty:
+        raise HTTPException(status_code=400, detail="请至少选择脱敏、去广告或切片中的一项任务")
     has_signals = (
         not req.force_signals
         and (store.work_dir / "audio_envelope.npz").exists()
         and manifest.stages.get("signals") is not None
         and manifest.stages["signals"].status == "completed"
     )
-    stages = ["scan_cuts", "analyze", "verify_and_plan"] if has_signals else ["signals", "scan_cuts", "analyze", "verify_and_plan"]
+    planned_stages, _ = resolve_task_stages(manifest.tasks, include_render=False, has_subtitles=True)
+    stages = [s for s in planned_stages if not (has_signals and s == "signals")]
+    scan_ads, scan_political = resolve_scan_flags(manifest)
 
     job_id = f"replan_{uuid.uuid4().hex[:8]}"
     token = _start_job_entry(project_id, job_id, stages, cancellable=True)
@@ -1030,6 +1233,8 @@ def replan_strategy(project_id: str, req: ReplanStrategyRequest):
                     text_model=req.text_model,
                     multimodal_model=req.multimodal_model,
                     cancel_token=token,
+                    scan_ads=scan_ads,
+                    scan_political=scan_political,
                 )
             _finish_job_entry(project_id, job_id, token)
         except JobCancelledError:
@@ -1118,6 +1323,73 @@ def batch_clips(project_id: str, req: BatchClipsRequest):
     return {"manifest": manifest.model_dump(), "enabled_count": enabled_count}
 
 
+@app.post("/api/projects/{project_id}/clips/desensitize")
+def desensitize_clips_endpoint(project_id: str, req: DesensitizeClipsRequest):
+    store = _get_store(project_id)
+    cfg = load_editorial_config()
+    manifest = store.load()
+    wanted = [str(cid).strip() for cid in (req.clip_ids or []) if str(cid).strip()]
+    if not wanted:
+        raise HTTPException(status_code=400, detail="请至少选择 1 个切片执行脱敏")
+    by_id = {c.clip_id for c in manifest.clips}
+    valid_clip_ids = [cid for cid in dict.fromkeys(wanted) if cid in by_id]
+    if not valid_clip_ids:
+        raise HTTPException(status_code=404, detail="未找到指定的切片")
+    if not manifest.utterances:
+        raise HTTPException(status_code=400, detail="当前视频无字幕文本，无法执行切片脱敏扫描")
+
+    if is_full_video_desensitized(manifest) and not req.force:
+        return {
+            "started": False,
+            "already_desensitized": True,
+            "scope": "full_video",
+            "message": "全片已完成脱敏，所有切片均已自动脱敏，无需重复扫描",
+            "manifest": manifest.model_dump(),
+        }
+
+    store.save_undo_snapshot(manifest, f"按切片脱敏（{len(valid_clip_ids)} 支切片）")
+    if req.sensitivity in ("strict", "balanced", "loose"):
+        manifest.clean_cut.sensitivity = req.sensitivity  # type: ignore[assignment]
+    if req.political_action in VALID_POLITICAL_ACTIONS:
+        manifest.clean_cut.political_action = req.political_action  # type: ignore[assignment]
+    if not is_full_video_desensitized(manifest):
+        manifest.clean_cut.desensitize_scope = "clips"
+    store.save(manifest)
+
+    job_id = f"clip_desens_{uuid.uuid4().hex[:8]}"
+    token = _start_job_entry(project_id, job_id, ["clean_cut_scan"], cancellable=True)
+    assert token is not None
+
+    def _worker():
+        try:
+            m_run = store.load()
+            with use_cancel_token(token):
+                scan_cut_segments(
+                    m_run,
+                    store,
+                    cfg,
+                    job_id,
+                    scan_ads=False,
+                    scan_political=True,
+                    sensitivity=req.sensitivity,
+                    clip_ids=valid_clip_ids,
+                )
+            _finish_job_entry(project_id, job_id, token)
+        except JobCancelledError:
+            store.log("[clean_cut] 切片脱敏扫描已手动中止")
+            _finish_job_entry(project_id, job_id, token, cancelled=True, error=None)
+        except Exception as exc:
+            _finish_job_entry(project_id, job_id, token, error=str(exc))
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {
+        "started": True,
+        "already_desensitized": False,
+        "job_id": job_id,
+        "clip_ids": valid_clip_ids,
+    }
+
+
 @app.post("/api/projects/{project_id}/clips/reorder")
 def reorder_clips(project_id: str, req: ReorderClipsRequest):
     store = _get_store(project_id)
@@ -1140,6 +1412,7 @@ def reorder_clips(project_id: str, req: ReorderClipsRequest):
     return {"manifest": manifest.model_dump()}
 
 
+
 @app.post("/api/projects/{project_id}/clips/reset-order")
 def reset_clip_order(project_id: str):
     store = _get_store(project_id)
@@ -1156,6 +1429,194 @@ def reset_clip_order(project_id: str):
         summary="按原片时间轴顺序一键复原切片排序",
     )
     return {"manifest": manifest.model_dump()}
+
+@app.patch("/api/projects/{project_id}/clip-plan")
+def patch_clip_plan(project_id: str, req: PatchClipPlanRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    store.save_undo_snapshot(manifest, "修改切片策划模式与筛选条件")
+
+    cp = manifest.clip_plan
+    if req.mode in ("ai_auto", "by_speaker", "by_topic"):
+        cp.mode = req.mode
+    if req.target_speakers is not None:
+        cp.target_speakers = [str(s).strip() for s in req.target_speakers if str(s).strip()]
+    if req.speaker_min_seconds is not None:
+        cp.speaker_min_seconds = max(5.0, float(req.speaker_min_seconds))
+    if req.merge_same_speaker_gap_s is not None:
+        cp.merge_same_speaker_gap_s = max(0.0, float(req.merge_same_speaker_gap_s))
+    if req.exclude_filler_turns is not None:
+        cp.exclude_filler_turns = bool(req.exclude_filler_turns)
+    if req.topic_query is not None:
+        cp.topic_query = str(req.topic_query).strip()
+    if req.topic_min_seconds is not None:
+        cp.topic_min_seconds = max(10.0, float(req.topic_min_seconds))
+    if req.topic_include_context is not None:
+        cp.topic_include_context = bool(req.topic_include_context)
+
+    store.save(manifest)
+    store.append_receipt(
+        run_id=f"human_{uuid.uuid4().hex[:6]}",
+        stage="human_edit",
+        actor="human",
+        action="edit_clip_plan",
+        summary=(
+            f"调整切片方式：{cp.mode}，主题={cp.topic_query or '未设'}，"
+            f"指定发言人={cp.target_speakers or ['全部']}"
+        ),
+        details=cp.model_dump(),
+    )
+    return {"manifest": manifest.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/speakers/detect")
+def detect_project_speakers(project_id: str, req: DetectSpeakersRequest | None = Body(default=None)):
+    store = _get_store(project_id)
+    manifest = store.load()
+    if not manifest.utterances:
+        raise HTTPException(status_code=400, detail="无字幕文件，无法识别发言人")
+    req_obj = req or DetectSpeakersRequest()
+    job_id = f"spk_{uuid.uuid4().hex[:8]}"
+    token = _start_job_entry(project_id, job_id, ["analyze"], cancellable=True)
+    assert token is not None
+
+    def _worker():
+        try:
+            with use_cancel_token(token):
+                cfg = _apply_model_overrides(load_editorial_config(), req_obj.text_model, None)
+                m = store.load()
+                detect_speakers_and_turns(m, store, cfg, run_id=job_id, force=req_obj.force)
+            _finish_job_entry(project_id, job_id, token)
+        except JobCancelledError:
+            _finish_job_entry(project_id, job_id, token, cancelled=True, error=None)
+        except Exception as exc:
+            _finish_job_entry(project_id, job_id, token, error=str(exc))
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"started": True, "job_id": job_id}
+
+
+@app.post("/api/projects/{project_id}/clips/apply-speaker-plan")
+def apply_speaker_plan_endpoint(project_id: str, req: ApplySpeakerPlanRequest | None = Body(default=None)):
+    store = _get_store(project_id)
+    manifest = store.load()
+    if not manifest.utterances:
+        raise HTTPException(status_code=400, detail="无字幕文件，无法按发言人切片")
+    cfg = load_editorial_config()
+    req_obj = req or ApplySpeakerPlanRequest()
+
+    store.save_undo_snapshot(manifest, "按发言人筛选生成切片")
+    cp = manifest.clip_plan
+    cp.mode = "by_speaker"
+    if req_obj.target_speakers is not None:
+        cp.target_speakers = [str(s).strip() for s in req_obj.target_speakers if str(s).strip()]
+    if req_obj.speaker_min_seconds is not None:
+        cp.speaker_min_seconds = max(5.0, float(req_obj.speaker_min_seconds))
+    if req_obj.merge_same_speaker_gap_s is not None:
+        cp.merge_same_speaker_gap_s = max(0.0, float(req_obj.merge_same_speaker_gap_s))
+    if req_obj.exclude_filler_turns is not None:
+        cp.exclude_filler_turns = bool(req_obj.exclude_filler_turns)
+    manifest.tasks.clip = True
+    store.save(manifest)
+
+    if manifest.speaker_turns and not req_obj.force_detect:
+        updated = apply_speaker_plan_fast(manifest, store, cfg, run_id=f"spk_{uuid.uuid4().hex[:6]}")
+        return {"applied_sync": True, "started": False, "manifest": updated.model_dump()}
+
+    sig_st = manifest.stages.get("signals")
+    stages: list[str] = []
+    if not sig_st or sig_st.status != "completed":
+        stages.append("signals")
+    stages.extend(["analyze", "verify_and_plan"])
+
+    job_id = f"spkplan_{uuid.uuid4().hex[:8]}"
+    token = _start_job_entry(project_id, job_id, stages, cancellable=True)
+    assert token is not None
+
+    def _worker():
+        try:
+            with use_cancel_token(token):
+                if req_obj.force_detect:
+                    m = store.load()
+                    m.speakers = []
+                    m.speaker_turns = []
+                    store.save(m)
+                run_existing_project_stages(
+                    store.work_dir,
+                    stages,
+                    text_model=req_obj.text_model,
+                    cancel_token=token,
+                )
+            _finish_job_entry(project_id, job_id, token)
+        except JobCancelledError:
+            _finish_job_entry(project_id, job_id, token, cancelled=True, error=None)
+        except Exception as exc:
+            _finish_job_entry(project_id, job_id, token, error=str(exc))
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {
+        "applied_sync": False,
+        "started": True,
+        "job_id": job_id,
+        "stages": stages,
+        "manifest": manifest.model_dump(),
+    }
+
+
+@app.post("/api/projects/{project_id}/clips/apply-topic-plan")
+def apply_topic_plan_endpoint(project_id: str, req: ApplyTopicPlanRequest):
+    store = _get_store(project_id)
+    manifest = store.load()
+    if not manifest.utterances:
+        raise HTTPException(status_code=400, detail="无字幕文件，无法按主题语义切片")
+    topic_q = str(req.topic_query or "").strip()
+    if not topic_q:
+        raise HTTPException(status_code=400, detail="请先输入需要围绕切片的主题条件")
+
+    store.save_undo_snapshot(manifest, "按主题语义切片")
+    cp = manifest.clip_plan
+    cp.mode = "by_topic"
+    cp.topic_query = topic_q
+    if req.topic_min_seconds is not None:
+        cp.topic_min_seconds = max(10.0, float(req.topic_min_seconds))
+    if req.topic_include_context is not None:
+        cp.topic_include_context = bool(req.topic_include_context)
+    manifest.tasks.clip = True
+    store.save(manifest)
+
+    sig_st = manifest.stages.get("signals")
+    stages: list[str] = []
+    if not sig_st or sig_st.status != "completed":
+        stages.append("signals")
+    stages.extend(["analyze", "verify_and_plan"])
+
+    job_id = f"topic_{uuid.uuid4().hex[:8]}"
+    token = _start_job_entry(project_id, job_id, stages, cancellable=True)
+    assert token is not None
+
+    def _worker():
+        try:
+            with use_cancel_token(token):
+                run_existing_project_stages(
+                    store.work_dir,
+                    stages,
+                    text_model=req.text_model,
+                    cancel_token=token,
+                )
+            _finish_job_entry(project_id, job_id, token)
+        except JobCancelledError:
+            _finish_job_entry(project_id, job_id, token, cancelled=True, error=None)
+        except Exception as exc:
+            _finish_job_entry(project_id, job_id, token, error=str(exc))
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {
+        "started": True,
+        "job_id": job_id,
+        "stages": stages,
+        "manifest": manifest.model_dump(),
+    }
+
 
 
 @app.post("/api/projects/{project_id}/clips/from-splice")
@@ -1238,31 +1699,16 @@ def create_clip_from_splice(project_id: str, req: CreateClipFromSpliceRequest):
         splice_edit=clip_splice,
     )
 
-    apply_links = bool(manifest.clean_cut.apply_to_clips)
-    active_cuts = get_active_delete_spans(manifest, cfg) if apply_links else []
-    clip_sp = resolve_clip_splice_spans(new_clip, manifest)
-    if apply_links:
-        if clip_sp:
-            seen_cm: dict[str, dict[str, Any]] = {}
-            for ss, se in clip_sp:
-                for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
-                    seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
-            clip_masks = sorted(
-                seen_cm.values(),
-                key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
-            )
-        else:
-            clip_masks = get_overlapping_mask_payload(new_clip.start_s, new_clip.end_s, manifest, cfg)
-    else:
-        clip_masks = []
     new_clip.render_hash = compute_clip_render_hash(
         new_clip,
         manifest.source.render_video,
-        active_cuts,
+        get_clip_delete_spans(new_clip, manifest, cfg),
         manifest.source.subtitle_sha256,
-        mask_payload=clip_masks,
+        mask_payload=get_clip_mask_payload(new_clip, manifest, cfg),
         crop_rect=resolve_effective_crop(manifest, new_clip),
         blur_regions=resolve_effective_blur_regions(manifest, new_clip),
+        manifest=manifest,
+        cfg=cfg,
     )
 
     manifest.clips.append(new_clip)
@@ -1279,6 +1725,28 @@ def create_clip_from_splice(project_id: str, req: CreateClipFromSpliceRequest):
     return {"clip": new_clip.model_dump(), "manifest": manifest.model_dump()}
 
 
+def _sync_target_publish_draft_titles(
+    target_obj: Any,
+    *,
+    title_changed: bool,
+    cover_title_changed: bool,
+    new_title: str,
+    new_cover_title: str,
+) -> None:
+    """Keep persisted publish_draft titles aligned when edited or regenerated in main workspace."""
+    draft = getattr(target_obj, "publish_draft", None)
+    if draft is None:
+        return
+    if title_changed:
+        draft.title = new_title
+        draft.wechat_title = ""
+        if not (new_cover_title or "").strip():
+            draft.cover_title = new_title
+    if cover_title_changed:
+        draft.cover_title = (new_cover_title or "").strip() or new_title
+    draft.updated_at = utc_now_iso()
+
+
 @app.patch("/api/projects/{project_id}/clips/{clip_id}")
 def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
     store = _get_store(project_id)
@@ -1290,6 +1758,7 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
 
     before = {
         "enabled": target.enabled,
+        "desensitize_enabled": target.desensitize_enabled,
         "title": target.title,
         "cover_title": target.cover_title,
         "start_utt": target.start_utt,
@@ -1306,6 +1775,8 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
     n_utts = len(manifest.utterances)
     if req.enabled is not None:
         target.enabled = req.enabled
+    if req.desensitize_enabled is not None:
+        target.desensitize_enabled = bool(req.desensitize_enabled)
     title_changed = False
     if req.title is not None:
         new_t = req.title.strip() or target.title
@@ -1390,33 +1861,31 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         target.splice_edit = None
 
     splice_changed = target.splice_edit != before_splice
-    active_cuts = get_active_delete_spans(manifest, cfg) if manifest.clean_cut.apply_to_clips else []
-    clip_sp = resolve_clip_splice_spans(target, manifest)
-    if manifest.clean_cut.apply_to_clips:
-        if clip_sp:
-            seen_cm: dict[str, dict[str, Any]] = {}
-            for ss, se in clip_sp:
-                for m in get_overlapping_mask_payload(ss, se, manifest, cfg):
-                    seen_cm[str(m.get("cut_id") or len(seen_cm))] = m
-            clip_masks = sorted(
-                seen_cm.values(),
-                key=lambda x: (float(x.get("start_s", 0.0)), str(x.get("cut_id", ""))),
-            )
-        else:
-            clip_masks = get_overlapping_mask_payload(target.start_s, target.end_s, manifest, cfg)
-    else:
-        clip_masks = []
     target.render_hash = compute_clip_render_hash(
         target,
         manifest.source.render_video,
-        active_cuts,
+        get_clip_delete_spans(target, manifest, cfg),
         manifest.source.subtitle_sha256,
-        mask_payload=clip_masks,
+        mask_payload=get_clip_mask_payload(target, manifest, cfg),
         crop_rect=resolve_effective_crop(manifest, target),
         blur_regions=resolve_effective_blur_regions(manifest, target),
+        manifest=manifest,
+        cfg=cfg,
     )
     enabled_changed = req.enabled is not None and target.enabled != before["enabled"]
-    _sync_derived_hashes_after_clip_change(manifest, mark_remix_stale=(enabled_changed or bounds_changed or splice_changed))
+    desens_changed = req.desensitize_enabled is not None and target.desensitize_enabled != before["desensitize_enabled"]
+    _sync_derived_hashes_after_clip_change(
+        manifest,
+        mark_remix_stale=(enabled_changed or bounds_changed or splice_changed or desens_changed),
+    )
+    if title_changed or cover_title_changed:
+        _sync_target_publish_draft_titles(
+            target,
+            title_changed=title_changed,
+            cover_title_changed=cover_title_changed,
+            new_title=target.title,
+            new_cover_title=target.cover_title,
+        )
     store.save(manifest)
     if (cover_title_changed or (title_changed and not target.cover_title)) and target.cover_file:
         refresh_single_cover(manifest, store, cfg, clip_id)
@@ -1425,6 +1894,7 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
 
     after = {
         "enabled": target.enabled,
+        "desensitize_enabled": target.desensitize_enabled,
         "title": target.title,
         "cover_title": target.cover_title,
         "start_utt": target.start_utt,
@@ -1444,6 +1914,29 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
         diff={"clip_id": clip_id, "before": before, "after": after},
     )
     return {"manifest": manifest.model_dump()}
+
+
+
+@app.post("/api/projects/{project_id}/clips/{clip_id}/suggest-title")
+def suggest_clip_title_endpoint(project_id: str, clip_id: str):
+    store = _get_store(project_id)
+    cfg = load_editorial_config()
+    manifest = store.load()
+    if not any(c.clip_id == clip_id for c in manifest.clips):
+        raise HTTPException(status_code=404, detail=f"未找到切片: {clip_id}")
+    store.save_undo_snapshot(manifest, f"AI 提炼切片标题 {clip_id}")
+    distilled = distill_clip_title(
+        manifest,
+        clip_id,
+        store,
+        cfg,
+        run_id=f"cliptitle_{uuid.uuid4().hex[:6]}",
+    )
+    clip_obj = next((c for c in manifest.clips if c.clip_id == clip_id), None)
+    if clip_obj and clip_obj.cover_file and not (clip_obj.cover_title or "").strip():
+        refresh_single_cover(manifest, store, cfg, clip_id)
+        manifest = store.load()
+    return {"manifest": manifest.model_dump(), "title": distilled}
 
 
 @app.post("/api/projects/{project_id}/clips/{clip_id}/render")
@@ -1629,7 +2122,17 @@ def patch_remix(project_id: str, req: PatchRemixRequest):
     if r.manual_script_locked:
         r.planned_source_signature = compute_remix_source_signature(manifest)
 
+    if title_changed or cover_title_changed:
+        _sync_target_publish_draft_titles(
+            r,
+            title_changed=title_changed,
+            cover_title_changed=cover_title_changed,
+            new_title=r.title,
+            new_cover_title=r.cover_title,
+        )
     r.render_hash = compute_remix_render_hash(manifest)
+    if title_changed or cover_title_changed:
+        sync_all_render_hashes(manifest, cfg=cfg)
     store.save(manifest)
     if (cover_title_changed or (title_changed and not r.cover_title)) and r.cover_file:
         refresh_single_cover(manifest, store, cfg, "remix")
@@ -1642,6 +2145,7 @@ def patch_remix(project_id: str, req: PatchRemixRequest):
         summary=f"人工更新 Remix 编排（卡片:{r.card_mode}，BGM:{'开' if r.enable_bgm else '关'}，启用段落 {sum(1 for x in r.items if x.enabled)}/{len(r.items)}）",
     )
     return {"manifest": manifest.model_dump()}
+
 
 
 def _set_render_stage_state(
@@ -1709,6 +2213,26 @@ def _launch_target_render_job(
     return {"started": True, "job_id": job_id}
 
 
+@app.post("/api/projects/{project_id}/remix/suggest-title")
+def suggest_remix_title_endpoint(project_id: str):
+    store = _get_store(project_id)
+    cfg = load_editorial_config()
+    manifest = store.load()
+    store.save_undo_snapshot(manifest, "AI 提炼混剪标题")
+    distilled = distill_remix_title(
+        manifest,
+        store,
+        cfg,
+        run_id=f"rmxtitle_{uuid.uuid4().hex[:6]}",
+    )
+    sync_all_render_hashes(manifest, cfg=cfg)
+    store.save(manifest)
+    if manifest.remix.cover_file and not (manifest.remix.cover_title or "").strip():
+        refresh_single_cover(manifest, store, cfg, "remix")
+        manifest = store.load()
+    return {"manifest": manifest.model_dump(), "title": distilled}
+
+
 @app.post("/api/projects/{project_id}/remix/render")
 def render_remix_endpoint(project_id: str, force: bool = False):
     store = _get_store(project_id)
@@ -1767,6 +2291,14 @@ def patch_compilation(project_id: str, req: PatchCompilationRequest):
     if req.card_fade_s is not None:
         c.card_fade_s = max(0.05, min(1.0, float(req.card_fade_s)))
 
+    if title_changed or cover_title_changed:
+        _sync_target_publish_draft_titles(
+            c,
+            title_changed=title_changed,
+            cover_title_changed=cover_title_changed,
+            new_title=c.title,
+            new_cover_title=c.cover_title,
+        )
     c.render_hash = compute_compilation_render_hash(manifest)
     store.save(manifest)
     if (cover_title_changed or (title_changed and not c.cover_title)) and c.cover_file:
@@ -1780,6 +2312,7 @@ def patch_compilation(project_id: str, req: PatchCompilationRequest):
         summary=f"人工更新切片精选集设置（启用:{c.enabled}，片头卡片停留:{c.card_duration_s:.1f}s，已选 {len(get_compilation_clips(manifest))} 支切片）",
     )
     return {"manifest": manifest.model_dump()}
+
 
 
 @app.post("/api/projects/{project_id}/compilation/suggest-title")
@@ -1796,6 +2329,14 @@ def suggest_compilation_title_endpoint(project_id: str):
         cfg,
         run_id=f"comptitle_{uuid.uuid4().hex[:6]}",
     )
+    _sync_target_publish_draft_titles(
+        manifest.compilation,
+        title_changed=True,
+        cover_title_changed=False,
+        new_title=manifest.compilation.title,
+        new_cover_title=manifest.compilation.cover_title,
+    )
+    store.save(manifest)
     if manifest.compilation.cover_file and not manifest.compilation.cover_title:
         refresh_single_cover(manifest, store, cfg, "compilation")
         manifest = store.load()
@@ -1822,6 +2363,13 @@ def render_compilation_endpoint(project_id: str, force: bool = False):
 def scan_clean_cut_endpoint(project_id: str, req: ScanCleanCutRequest):
     store = _get_store(project_id)
     cfg = load_editorial_config()
+    manifest_chk = store.load()
+    def_ads, def_pol = resolve_scan_flags(manifest_chk)
+    eff_ads = def_ads if req.cut_ads is None else bool(req.cut_ads)
+    eff_pol = def_pol if req.cut_political_sensitive is None else bool(req.cut_political_sensitive)
+    if not eff_ads and not eff_pol:
+        raise HTTPException(status_code=400, detail="请至少选择脱敏或去广告中的一项进行扫描")
+
     job_id = f"scan_{uuid.uuid4().hex[:8]}"
     token = _start_job_entry(project_id, job_id, ["clean_cut_scan"], cancellable=True)
     assert token is not None
@@ -1835,9 +2383,10 @@ def scan_clean_cut_endpoint(project_id: str, req: ScanCleanCutRequest):
                     store,
                     cfg,
                     job_id,
-                    scan_ads=req.cut_ads,
-                    scan_political=req.cut_political_sensitive,
+                    scan_ads=eff_ads,
+                    scan_political=eff_pol,
                     sensitivity=req.sensitivity,
+                    clip_ids=req.clip_ids,
                 )
             _finish_job_entry(project_id, job_id, token)
         except JobCancelledError:
@@ -1871,6 +2420,30 @@ def patch_metadata(project_id: str, req: PatchMetadataRequest):
     manifest.compilation.render_hash = compute_compilation_render_hash(manifest)
     store.save(manifest)
     return {"manifest": manifest.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/metadata/extract")
+def extract_metadata_endpoint(project_id: str, req: ExtractMetadataRequest | None = None):
+    from ..pipeline.analyze import ensure_video_metadata
+
+    store = _get_store(project_id)
+    cfg = load_editorial_config()
+    manifest = store.load()
+    force = bool(req.force) if req is not None else False
+    updated = ensure_video_metadata(
+        manifest,
+        store,
+        cfg,
+        f"meta_{uuid.uuid4().hex[:6]}",
+        force=force,
+    )
+    if updated:
+        manifest = store.load()
+        manifest.remix.render_hash = compute_remix_render_hash(manifest)
+        manifest.compilation.render_hash = compute_compilation_render_hash(manifest)
+        store.save(manifest)
+    return {"manifest": manifest.model_dump(), "updated": updated}
+
 
 
 @app.patch("/api/projects/{project_id}/crop")
@@ -1921,6 +2494,7 @@ def patch_project_crop(project_id: str, req: PatchCropRequest):
     return {"manifest": manifest.model_dump()}
 
 
+
 @app.patch("/api/projects/{project_id}/blur-mask")
 def patch_project_blur_mask(project_id: str, req: PatchBlurMaskRequest):
     store = _get_store(project_id)
@@ -1958,6 +2532,7 @@ def patch_project_blur_mask(project_id: str, req: PatchBlurMaskRequest):
         ),
     )
     return {"manifest": manifest.model_dump()}
+
 
 
 @app.patch("/api/projects/{project_id}/splice")
@@ -2004,6 +2579,7 @@ def patch_project_splice(project_id: str, req: PatchSpliceRequest):
         ),
     )
     return {"manifest": manifest.model_dump()}
+
 
 
 @app.post("/api/projects/{project_id}/blur-mask/track")
@@ -2084,6 +2660,10 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
         and req.cut_political_sensitive is None
         and req.sensitivity is None
         and req.political_action is None
+        and req.desensitize_scope is None
+        and req.global_replace_enabled is None
+        and req.term_substitutions is None
+        and not req.reset_term_substitutions
         and req.apply_to_clips is None
         and req.cut_mode is None
         and req.segments is None
@@ -2113,6 +2693,19 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
         cc.sensitivity = req.sensitivity  # type: ignore[assignment]
     if req.political_action in VALID_POLITICAL_ACTIONS:
         cc.political_action = req.political_action  # type: ignore[assignment]
+    scope_changed = False
+    if req.desensitize_scope in ("full_video", "clips"):
+        if req.desensitize_scope != getattr(cc, "desensitize_scope", "full_video"):
+            cc.desensitize_scope = req.desensitize_scope  # type: ignore[assignment]
+            scope_changed = True
+    if req.reset_term_substitutions:
+        cc.term_substitutions = None
+    elif req.term_substitutions is not None:
+        cc.term_substitutions = normalize_term_substitutions(req.term_substitutions)
+    if req.global_replace_enabled is not None:
+        cc.global_replace_enabled = bool(req.global_replace_enabled)
+        if cc.global_replace_enabled and has_active_clean_cut_work(manifest, cfg):
+            cc.enabled = True
     if req.apply_to_clips is not None:
         cc.apply_to_clips = req.apply_to_clips
     if req.cut_mode in ("auto", "precise", "reencode"):
@@ -2240,8 +2833,10 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
     )
     if added_kind == "ad":
         cc.cut_ads = True
+        manifest.tasks.remove_ads = True
     elif added_kind == "political_sensitive":
         cc.cut_political_sensitive = True
+        manifest.tasks.desensitize = True
     if req.cut_ads is not None:
         cc.cut_ads = bool(req.cut_ads) and has_ads
     if req.cut_political_sensitive is not None:
@@ -2253,16 +2848,24 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
             cc.cut_political_sensitive = True
     if not has_ads:
         cc.cut_ads = False
-    if not has_pol:
+    if not has_pol or getattr(cc, "desensitize_scope", "full_video") != "full_video":
         cc.cut_political_sensitive = False
-    if (
-        not get_active_cut_segments(manifest, cfg)
-        and resolve_effective_crop(manifest) is None
-        and not resolve_effective_blur_regions(manifest)
-        and not has_active_project_splice(manifest)
-    ):
+    elif scope_changed and getattr(cc, "desensitize_scope", "full_video") == "full_video":
+        _, pol_scanned = get_scan_coverage(manifest)
+        if pol_scanned and manifest.tasks.desensitize:
+            cc.cut_political_sensitive = True
+            cc.enabled = True
+    if not has_active_clean_cut_work(manifest, cfg):
         cc.enabled = False
 
+    if title_changed or cover_title_changed:
+        _sync_target_publish_draft_titles(
+            cc,
+            title_changed=title_changed,
+            cover_title_changed=cover_title_changed,
+            new_title=cc.title,
+            new_cover_title=cc.cover_title,
+        )
     sync_all_render_hashes(manifest, cfg=cfg)
     if only_title_fields and was_up_to_date:
         cc.last_rendered_hash = cc.render_hash
@@ -2277,7 +2880,21 @@ def patch_clean_cut(project_id: str, req: PatchCleanCutRequest):
         action="edit_clean_cut",
         summary=f"人工更新全片净版设置（启用:{cc.enabled}，广告:{cc.cut_ads}，政敏:{cc.cut_political_sensitive}，同步切片:{cc.apply_to_clips}，分段 {len(manifest.cut_segments)} 处）",
     )
-    return {"manifest": manifest.model_dump()}
+    substitute_block_reasons = {
+        s.cut_id: reason
+        for s in manifest.cut_segments
+        if s.kind == "political_sensitive"
+        and (reason := get_substitute_block_reason(s, manifest, cfg))
+    }
+    effective_term_subs = [
+        r.model_dump() for r in get_effective_term_substitutions(manifest, cfg, enabled_only=False)
+    ]
+    return {
+        "manifest": manifest.model_dump(),
+        "substitute_block_reasons": substitute_block_reasons,
+        "effective_term_substitutions": effective_term_subs,
+    }
+
 
 
 @app.post("/api/projects/{project_id}/clean-cut/suggest-title")
@@ -2292,6 +2909,14 @@ def suggest_clean_cut_title_endpoint(project_id: str):
         cfg,
         run_id=f"cctitle_{uuid.uuid4().hex[:6]}",
     )
+    _sync_target_publish_draft_titles(
+        manifest.clean_cut,
+        title_changed=True,
+        cover_title_changed=False,
+        new_title=manifest.clean_cut.title,
+        new_cover_title=manifest.clean_cut.cover_title,
+    )
+    store.save(manifest)
     if manifest.clean_cut.cover_file and not manifest.clean_cut.cover_title:
         refresh_single_cover(manifest, store, cfg, "clean_cut")
         manifest = store.load()
@@ -2303,16 +2928,12 @@ def render_clean_cut_endpoint(project_id: str, force: bool = False):
     store = _get_store(project_id)
     cfg = load_editorial_config()
     manifest_chk = store.load()
-    if (
-        not get_active_cut_segments(manifest_chk, cfg)
-        and resolve_effective_crop(manifest_chk) is None
-        and not resolve_effective_blur_regions(manifest_chk)
-    ):
+    if not has_active_clean_cut_work(manifest_chk, cfg):
         if manifest_chk.clean_cut.enabled:
             manifest_chk.clean_cut.enabled = False
             sync_all_render_hashes(manifest_chk, cfg=cfg)
             store.save(manifest_chk)
-        raise HTTPException(status_code=400, detail="当前没有任何需要剪切、脱敏、画面裁剪或遮蔽的内容，无需输出全片净版")
+        raise HTTPException(status_code=400, detail="当前没有任何需要剪切、脱敏、统一替换、画面裁剪或遮蔽的内容，无需输出全片净版")
     return _launch_target_render_job(
         project_id,
         store,
@@ -2442,6 +3063,7 @@ def api_publish_project(project_id: str, req: PublishRequest):
                 collection=req.collection,
                 tid=req.tid,
                 ui_schema=req.ui_schema,
+                force_reupload=req.force_reupload,
                 cancel_token=token,
             )
             _finish_publish_job_entry(project_id, job_id, token)
@@ -2491,6 +3113,34 @@ def suggest_publish_desc_endpoint(project_id: str, req: SuggestPublishDescReques
     return {"manifest": manifest.model_dump(), "desc": distilled}
 
 
+def _resolve_batch_target_info(
+    manifest: ProjectManifest,
+    tid: str,
+    clip_by_id: dict[str, ClipItem],
+) -> tuple[str, str | None, list[PublishRecord], PublishDraft | None, str] | None:
+    if tid == "remix":
+        rmx = manifest.remix
+        fallback_t = (rmx.title or manifest.metadata.original_theme_zh or rmx.cover_title or "高光混剪").strip()
+        return ("AI混剪", rmx.output_file, rmx.publish_records, rmx.publish_draft, fallback_t)
+    if tid == "compilation":
+        cmp = manifest.compilation
+        fallback_t = (cmp.title or manifest.metadata.original_theme_zh or cmp.cover_title or "切片精选集").strip()
+        return ("精选集", cmp.output_file, cmp.publish_records, cmp.publish_draft, fallback_t)
+    if tid == "clean_cut":
+        cc = manifest.clean_cut
+        fallback_t = (
+            cc.title
+            or cc.cover_title
+            or f"{manifest.metadata.original_theme_zh or manifest.metadata.original_title or '全片'}（净版）"
+        ).strip()
+        return ("全片净版", cc.output_file, cc.publish_records, cc.publish_draft, fallback_t)
+    clip = clip_by_id.get(tid)
+    if clip is not None:
+        fallback_t = (clip.title or clip.cover_title).strip()
+        return (f"#{clip.index:02d}", clip.output_file, clip.publish_records, clip.publish_draft, fallback_t)
+    return None
+
+
 @app.post("/api/projects/{project_id}/publish/batch")
 def api_publish_batch_project(project_id: str, req: BatchPublishRequest):
     store = _get_store(project_id)
@@ -2501,68 +3151,91 @@ def api_publish_batch_project(project_id: str, req: BatchPublishRequest):
     clip_by_id = {c.clip_id: c for c in manifest_chk.clips}
     if req.targets is not None:
         raw_targets = list(dict.fromkeys(str(t).strip() for t in req.targets if str(t).strip()))
-        unknown = [t for t in raw_targets if t not in clip_by_id]
+        unknown = [t for t in raw_targets if _resolve_batch_target_info(manifest_chk, t, clip_by_id) is None]
         if unknown:
-            raise HTTPException(status_code=400, detail=f"包含未知或非独立切片目标: {', '.join(unknown)}")
+            raise HTTPException(status_code=400, detail=f"包含未知发布目标: {', '.join(unknown)}")
     else:
-        raw_targets = [c.clip_id for c in manifest_chk.clips if c.enabled]
+        raw_targets = []
+        if (
+            manifest_chk.remix.enabled
+            and manifest_chk.remix.output_file
+            and Path(manifest_chk.remix.output_file).exists()
+        ):
+            raw_targets.append("remix")
+        if (
+            manifest_chk.compilation.enabled
+            and manifest_chk.compilation.output_file
+            and Path(manifest_chk.compilation.output_file).exists()
+        ):
+            raw_targets.append("compilation")
+        if (
+            manifest_chk.clean_cut.enabled
+            and manifest_chk.clean_cut.output_file
+            and Path(manifest_chk.clean_cut.output_file).exists()
+        ):
+            raw_targets.append("clean_cut")
+        raw_targets.extend(c.clip_id for c in manifest_chk.clips if c.enabled)
 
     if not raw_targets:
-        raise HTTPException(status_code=400, detail="当前没有选中的独立切片可发布")
+        raise HTTPException(status_code=400, detail="当前没有选中的目标可发布")
 
     skipped_unrendered: list[str] = []
     skipped_already_published: list[str] = []
     runnable_targets: list[str] = []
-    for cid in raw_targets:
-        clip = clip_by_id[cid]
-        vpath = Path(clip.output_file) if clip.output_file else None
+    for tid_str in raw_targets:
+        info = _resolve_batch_target_info(manifest_chk, tid_str, clip_by_id)
+        assert info is not None
+        _, output_file, pub_records, _, _ = info
+        vpath = Path(output_file) if output_file else None
         if vpath is None or not vpath.exists():
-            skipped_unrendered.append(cid)
+            skipped_unrendered.append(tid_str)
             continue
         if req.skip_already_published:
-            done_plats = {r.platform for r in clip.publish_records if r.status in ("published", "draft")}
+            done_plats = {r.platform for r in pub_records if r.status in ("published", "draft")}
             if all(p in done_plats for p in req.platforms):
-                skipped_already_published.append(cid)
+                skipped_already_published.append(tid_str)
                 continue
-        runnable_targets.append(cid)
+        runnable_targets.append(tid_str)
 
     if not runnable_targets:
         if skipped_unrendered and not skipped_already_published:
-            raise HTTPException(status_code=400, detail="所选切片均尚未渲染，请先点击「渲染选中」生成成片")
+            raise HTTPException(status_code=400, detail="所选目标均尚未渲染，请先点击「渲染选中」生成成片")
         if skipped_already_published:
-            raise HTTPException(status_code=400, detail="所选已渲染切片在目标平台均已存草稿或已发布（如需重传请取消「跳过已上传」）")
-        raise HTTPException(status_code=400, detail="没有符合批量上传条件的已渲染切片")
+            raise HTTPException(status_code=400, detail="所选已渲染目标在目标平台均已存草稿或已发布（如需重传请取消「跳过已上传」）")
+        raise HTTPException(status_code=400, detail="没有符合批量上传条件的已渲染目标")
 
     batch_title_errors: list[str] = []
-    for cid in runnable_targets:
-        clip = clip_by_id[cid]
+    for tid_str in runnable_targets:
+        info = _resolve_batch_target_info(manifest_chk, tid_str, clip_by_id)
+        assert info is not None
+        label, _, _, pub_draft, fallback_t = info
         eff_title = (
-            clip.publish_draft.title.strip()
-            if clip.publish_draft and clip.publish_draft.title.strip()
-            else (clip.title or clip.cover_title).strip()
+            pub_draft.title.strip()
+            if pub_draft and pub_draft.title.strip()
+            else fallback_t
         )
         saved_wx = (
-            clip.publish_draft.wechat_title.strip()
-            if clip.publish_draft and clip.publish_draft.wechat_title
+            pub_draft.wechat_title.strip()
+            if pub_draft and pub_draft.wechat_title
             else ""
         )
         if "bilibili" in req.platforms:
             if not eff_title:
-                batch_title_errors.append(f"#{clip.index:02d} B站标题不能为空")
+                batch_title_errors.append(f"{label} B站标题不能为空")
             elif len(eff_title) > BILI_TITLE_MAX_CHARS:
                 batch_title_errors.append(
-                    f"#{clip.index:02d} B站标题 {len(eff_title)} 字，超过 {BILI_TITLE_MAX_CHARS} 字上限"
+                    f"{label} B站标题 {len(eff_title)} 字，超过 {BILI_TITLE_MAX_CHARS} 字上限"
                 )
         if "wechat" in req.platforms and saved_wx and len(saved_wx) > WECHAT_TITLE_MAX_CHARS:
             batch_title_errors.append(
-                f"#{clip.index:02d} 视频号标题 {len(saved_wx)} 字，超过 {WECHAT_TITLE_MAX_CHARS} 字上限"
+                f"{label} 视频号标题 {len(saved_wx)} 字，超过 {WECHAT_TITLE_MAX_CHARS} 字上限"
             )
         if "xiaohongshu" in req.platforms:
             if not eff_title:
-                batch_title_errors.append(f"#{clip.index:02d} 小红书标题不能为空")
+                batch_title_errors.append(f"{label} 小红书标题不能为空")
             elif len(eff_title) > XHS_TITLE_MAX_CHARS:
                 batch_title_errors.append(
-                    f"#{clip.index:02d} 小红书标题 {len(eff_title)} 字，超过 {XHS_TITLE_MAX_CHARS} 字上限"
+                    f"{label} 小红书标题 {len(eff_title)} 字，超过 {XHS_TITLE_MAX_CHARS} 字上限"
                 )
     if batch_title_errors:
         raise HTTPException(status_code=400, detail="；".join(batch_title_errors))
@@ -2597,6 +3270,7 @@ def api_publish_batch_project(project_id: str, req: BatchPublishRequest):
                 is_public=req.is_public,
                 collection=col_str,
                 skip_already_published=req.skip_already_published,
+                force_reupload=bool(req.force_reupload or (not req.skip_already_published)),
                 tid=req.tid,
                 extra_tags=req.extra_tags,
                 run_id=job_id,
@@ -2866,6 +3540,8 @@ def get_content_filter_config():
     return {
         "default_sensitivity": default_sens,
         "default_political_action": default_action,
+        "default_global_replace_enabled": bool(cf.get("global_replace_enabled", False)),
+        "term_substitutions": [r.model_dump() for r in get_default_term_substitutions(cfg)],
         "political_profiles": get_political_profiles(cfg),
     }
 
@@ -2886,6 +3562,13 @@ def put_content_filter_config(req: UpdateContentFilterConfigRequest):
         if def_action not in VALID_POLITICAL_ACTIONS:
             raise HTTPException(status_code=400, detail=f"未知默认脱敏策略: {req.default_political_action}")
         cf["political_action"] = def_action
+
+    if req.default_global_replace_enabled is not None:
+        cf["global_replace_enabled"] = bool(req.default_global_replace_enabled)
+
+    if req.term_substitutions is not None:
+        normalized_subs = normalize_term_substitutions(req.term_substitutions)
+        cf["term_substitutions"] = [r.model_dump() for r in normalized_subs]
 
     if req.political_profiles is not None:
         normalized: dict[str, dict[str, Any]] = {}
@@ -2946,6 +3629,8 @@ def reset_content_filter_config(req: ResetContentFilterConfigRequest):
         profiles = copy.deepcopy(DEFAULT_POLITICAL_PROFILES)
         cf["sensitivity"] = "strict"
         cf["political_action"] = "auto"
+        cf["global_replace_enabled"] = False
+        cf["term_substitutions"] = copy.deepcopy(DEFAULT_TERM_SUBSTITUTIONS)
     cf["political_profiles"] = profiles
     save_editorial_config(cfg)
     return {

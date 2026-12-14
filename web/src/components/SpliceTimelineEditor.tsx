@@ -178,7 +178,8 @@ export default function SpliceTimelineEditor({
   const [markIn, setMarkIn] = useState<number | null>(null);
   const [markOut, setMarkOut] = useState<number | null>(null);
   const [undoStack, setUndoStack] = useState<SpliceSegment[][]>([]);
-  const [showSubtitles, setShowSubtitles] = useState(utterances.length > 0);
+  const [showSubtitles, setShowSubtitles] = useState(false);
+  const [showFinetune, setShowFinetune] = useState(false);
   const [subFilter, setSubFilter] = useState("");
   const [showNewClipInput, setShowNewClipInput] = useState(false);
   const [newClipTitle, setNewClipTitle] = useState("");
@@ -193,6 +194,7 @@ export default function SpliceTimelineEditor({
     setMarkIn(null);
     setMarkOut(null);
     setExpandFullRange(false);
+    setShowFinetune(false);
     setShowNewClipInput(false);
     setNewClipTitle("");
     setSelectedSegId((prev) =>
@@ -581,28 +583,21 @@ export default function SpliceTimelineEditor({
   const deltaS = keptDur - originalDur;
 
   return (
-    <div className="splice-panel">
-      {/* Top Toolbar */}
+    <div className="splice-panel splice-panel-compact">
+      {/* Row 1: Header & Save Actions */}
       <div className="splice-toolbar">
-        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-          <span style={{ fontWeight: 600, color: "var(--text-0)" }}>直接剪接</span>
+        <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+          <span className="visual-edit-tag visual-edit-tag-crop">剪接</span>
           {canSwitchScope && (
-            <div style={{ display: "inline-flex", gap: 3 }}>
-              <button
-                type="button"
-                className={`sm ${scope === "clip" ? "primary" : ""}`}
-                onClick={() => onScopeChange("clip")}
-              >
-                当前切片
-              </button>
-              <button
-                type="button"
-                className={`sm ${scope === "project" ? "primary" : ""}`}
-                onClick={() => onScopeChange("project")}
-              >
-                原片全片
-              </button>
-            </div>
+            <select
+              aria-label="剪接作用域"
+              className="compact-select"
+              value={scope}
+              onChange={(e) => onScopeChange(e.target.value as "project" | "clip")}
+            >
+              <option value="clip">当前切片</option>
+              <option value="project">原片全片</option>
+            </select>
           )}
           {scope === "clip" && activeClip && (
             <button
@@ -615,7 +610,7 @@ export default function SpliceTimelineEditor({
             </button>
           )}
           <span className="tag" style={{ background: "rgba(34, 211, 238, 0.14)", color: "#67e8f9" }}>
-            保留 {enabledSegs.length} 段 · 输出 {fmtSec(keptDur)} / 原 {fmtSec(originalDur)}
+            保留 {enabledSegs.length}段 · {fmtSec(keptDur)}/{fmtSec(originalDur)}
             {Math.abs(deltaS) >= 0.1 ? ` (${deltaS > 0 ? "+" : ""}${deltaS.toFixed(1)}s)` : ""}
           </span>
           {reordered && (
@@ -628,6 +623,93 @@ export default function SpliceTimelineEditor({
           )}
         </div>
 
+        <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="sm primary"
+            disabled={saving || enabledSegs.length === 0}
+            onClick={onSave}
+          >
+            {saving ? "保存中..." : "保存剪接"}
+          </button>
+          <button
+            type="button"
+            className="sm"
+            disabled={saving || enabledSegs.length === 0}
+            onClick={onSaveAndRender}
+          >
+            保存并渲染
+          </button>
+          {!showNewClipInput ? (
+            <button
+              type="button"
+              className="sm"
+              disabled={saving || enabledSegs.length === 0}
+              onClick={() => setShowNewClipInput(true)}
+            >
+              另存为切片
+            </button>
+          ) : (
+            <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+              <input
+                type="text"
+                value={newClipTitle}
+                onChange={(e) => setNewClipTitle(e.target.value)}
+                placeholder="新切片标题（留空自动）"
+                style={{ width: 150, padding: "2px 6px", fontSize: 11 }}
+              />
+              <button
+                type="button"
+                className="sm primary"
+                disabled={saving || enabledSegs.length === 0}
+                onClick={() => {
+                  onSaveAsNewClip(newClipTitle);
+                  setShowNewClipInput(false);
+                  setNewClipTitle("");
+                }}
+              >
+                确认
+              </button>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => {
+                  setShowNewClipInput(false);
+                  setNewClipTitle("");
+                }}
+              >
+                取消
+              </button>
+            </span>
+          )}
+          <button
+            type="button"
+            className="sm"
+            disabled={saving}
+            onClick={onResetToOriginal}
+            title="还原到打开编辑器前的初始状态"
+          >
+            还原
+          </button>
+          {hasSavedSplice && (
+            <button
+              type="button"
+              className="sm danger"
+              disabled={saving}
+              onClick={onClearSaved}
+              title="清除已保存的剪接记录"
+            >
+              清除
+            </button>
+          )}
+          <button type="button" className="sm" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Editing Toolstrip */}
+      <div className="splice-toolbar splice-toolbar-sub">
         <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
           <button
             type="button"
@@ -648,7 +730,7 @@ export default function SpliceTimelineEditor({
             }}
             title="以当前指针设入点"
           >
-            设入点 [{markIn !== null ? fmtShort(markIn) : ""}]
+            [ 入点{markIn !== null ? ` ${fmtShort(markIn)}` : ""}
           </button>
           <button
             type="button"
@@ -660,7 +742,7 @@ export default function SpliceTimelineEditor({
             }}
             title="以当前指针设出点"
           >
-            设出点 ]{markOut !== null ? fmtShort(markOut) : ""}[
+            ] 出点{markOut !== null ? ` ${fmtShort(markOut)}` : ""}
           </button>
           {validMarkRange && (
             <>
@@ -670,7 +752,7 @@ export default function SpliceTimelineEditor({
                 disabled={enabledSegs.length === 0}
                 onClick={handleCarveMarked}
               >
-                ✂ 删此区间
+                删区间
               </button>
               <button
                 type="button"
@@ -678,10 +760,10 @@ export default function SpliceTimelineEditor({
                 onClick={handleAppendMarked}
                 title="将该区间追加为输出序列中的新保留段"
               >
-                + 添加保留段
+                + 保留段
               </button>
               <button type="button" className="sm" onClick={handleKeepOnlyMarked}>
-                仅留此区间
+                仅留区间
               </button>
               <button
                 type="button"
@@ -695,6 +777,7 @@ export default function SpliceTimelineEditor({
               </button>
             </>
           )}
+          <span className="toolbar-sep" />
           <button
             type="button"
             className="sm"
@@ -702,7 +785,7 @@ export default function SpliceTimelineEditor({
             onClick={onPlayFromStart}
             title="按当前剪接顺序从头预览播放"
           >
-            ▶ 预览剪接
+            ▶ 预览
           </button>
           <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, cursor: "pointer" }}>
             <input
@@ -721,6 +804,9 @@ export default function SpliceTimelineEditor({
           >
             ↩ 撤销{undoStack.length > 0 ? `(${undoStack.length})` : ""}
           </button>
+        </div>
+
+        <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
           <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}>
             缩放
             <input
@@ -730,10 +816,30 @@ export default function SpliceTimelineEditor({
               step={0.5}
               value={zoom}
               onChange={(e) => setZoom(Number(e.target.value))}
-              style={{ width: 64 }}
+              style={{ width: 56 }}
             />
             <span className="mono">{zoom}x</span>
           </label>
+          {selectedSeg && (
+            <button
+              type="button"
+              className={`sm ${showFinetune ? "primary" : ""}`}
+              onClick={() => setShowFinetune((v) => !v)}
+              title="展开或收起选中片段的 ±0.1s/±0.5s 边界微调"
+            >
+              微调边界
+            </button>
+          )}
+          {utterances.length > 0 && (
+            <button
+              type="button"
+              className={`sm ${showSubtitles ? "primary" : ""}`}
+              onClick={() => setShowSubtitles((v) => !v)}
+              title="展开或收起字幕联动面板"
+            >
+              字幕联动 ({rangeUtterances.length})
+            </button>
+          )}
         </div>
       </div>
 
@@ -854,9 +960,9 @@ export default function SpliceTimelineEditor({
         </div>
       </div>
 
-      {/* Ordered Output Sequence Strip (Drag to Reorder) */}
+      {/* Row 4: Compact Single-Line Ordered Sequence Strip & Deleted Chips */}
       <div className="splice-order-strip">
-        <div className="splice-order-cards">
+        <div className="splice-order-chips scroller">
           {enabledSegs.map((seg, idx) => {
             const isSelected = seg.seg_id === selectedSegId;
             const snippet = getSegSubtitleSnippet(seg);
@@ -888,25 +994,25 @@ export default function SpliceTimelineEditor({
                   setSelectedSegId(seg.seg_id);
                   onSeek(seg.start_s, false);
                 }}
-                className={`splice-order-card ${isSelected ? "selected" : ""} ${
+                className={`splice-order-chip ${isSelected ? "selected" : ""} ${
                   dragOverSegId === seg.seg_id ? "drag-over" : ""
                 }`}
-                title="拖拽调整拼接顺序，点击跳转起点"
+                title={snippet ? `拖拽排序，点击跳起点｜${snippet}` : "拖拽调整拼接顺序，点击跳转起点"}
               >
-                <div className="splice-order-card-head">
-                  <span className="splice-seg-badge">#{idx + 1}</span>
-                  <span className="mono" style={{ fontSize: 11 }}>
-                    {fmtSec(seg.start_s)}–{fmtSec(seg.end_s)}
-                  </span>
-                  <span className="mono" style={{ fontSize: 10, color: "var(--text-2)", marginLeft: "auto" }}>
-                    {(seg.end_s - seg.start_s).toFixed(1)}s
-                  </span>
-                </div>
-                {snippet && <div className="splice-order-snippet">{snippet}</div>}
-                <div className="splice-order-card-actions" onClick={(e) => e.stopPropagation()}>
+                <span className="splice-seg-badge">#{idx + 1}</span>
+                <span className="mono" style={{ fontSize: 11 }}>
+                  {fmtShort(seg.start_s)}–{fmtShort(seg.end_s)}
+                </span>
+                <span className="mono" style={{ fontSize: 10, color: "var(--text-2)" }}>
+                  {(seg.end_s - seg.start_s).toFixed(1)}s
+                </span>
+                <span
+                  style={{ display: "inline-flex", gap: 2, marginLeft: 2 }}
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <button
                     type="button"
-                    className="sm"
+                    className="sm chip-btn"
                     disabled={idx === 0}
                     onClick={() => handleMoveEnabledSegment(seg.seg_id, -1)}
                     title="前移"
@@ -915,7 +1021,7 @@ export default function SpliceTimelineEditor({
                   </button>
                   <button
                     type="button"
-                    className="sm"
+                    className="sm chip-btn"
                     disabled={idx === enabledSegs.length - 1}
                     onClick={() => handleMoveEnabledSegment(seg.seg_id, 1)}
                     title="后移"
@@ -924,23 +1030,36 @@ export default function SpliceTimelineEditor({
                   </button>
                   <button
                     type="button"
-                    className="sm danger"
+                    className="sm danger chip-btn"
                     disabled={enabledSegs.length <= 1}
                     onClick={() => handleDeleteSegment(seg.seg_id)}
                     title="删除此段（可随时恢复）"
                   >
-                    删
+                    ×
                   </button>
-                </div>
+                </span>
               </div>
             );
           })}
+          {disabledSegs.length > 0 && (
+            <>
+              <span className="toolbar-sep" />
+              {disabledSegs.map((ds) => (
+                <span key={ds.seg_id} className="splice-deleted-chip">
+                  <span className="mono">{fmtShort(ds.start_s)}–{fmtShort(ds.end_s)}</span>
+                  <button type="button" className="sm chip-btn" onClick={() => handleRestoreSegment(ds.seg_id)}>
+                    恢复
+                  </button>
+                </span>
+              ))}
+            </>
+          )}
         </div>
 
-        {/* Fine-tune Selected Segment & Disabled Chips */}
-        <div className="splice-finetune-row">
-          {selectedSeg ? (
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+        {/* Optional Fine-tune Selected Segment Drawer */}
+        {showFinetune && selectedSeg && (
+          <div className="splice-finetune-row">
+            <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
               <span style={{ fontSize: 11, color: "var(--text-1)", fontWeight: 600 }}>
                 微调 {selectedSeg.enabled ? `#${enabledOrderMap.get(selectedSeg.seg_id)}` : "已删段"}:
               </span>
@@ -980,204 +1099,92 @@ export default function SpliceTimelineEditor({
                 彻底移除
               </button>
             </div>
-          ) : null}
-
-          {disabledSegs.length > 0 && (
-            <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap", marginTop: 4 }}>
-              <span style={{ fontSize: 11, color: "var(--text-2)" }}>已删 {disabledSegs.length} 段：</span>
-              {disabledSegs.map((ds) => (
-                <span key={ds.seg_id} className="splice-deleted-chip">
-                  <span className="mono">{fmtShort(ds.start_s)}–{fmtShort(ds.end_s)}</span>
-                  <button type="button" className="sm" onClick={() => handleRestoreSegment(ds.seg_id)}>
-                    恢复
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
-      {/* Subtitle Linkage Drawer */}
-      {utterances.length > 0 && (
+      {/* Optional Subtitle Linkage Drawer */}
+      {showSubtitles && utterances.length > 0 && (
         <div className="splice-sub-drawer">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <button
-              type="button"
-              className={`sm ${showSubtitles ? "primary" : ""}`}
-              onClick={() => setShowSubtitles((v) => !v)}
-            >
-              {showSubtitles ? "▾ 收起字幕联动" : "▸ 展开字幕联动"} ({rangeUtterances.length})
-            </button>
-            {showSubtitles && (
-              <input
-                type="text"
-                placeholder="筛选字幕关键词..."
-                value={subFilter}
-                onChange={(e) => setSubFilter(e.target.value)}
-                style={{ width: 180, padding: "2px 8px", fontSize: 11 }}
-              />
-            )}
+            <input
+              type="text"
+              placeholder="筛选字幕关键词..."
+              value={subFilter}
+              onChange={(e) => setSubFilter(e.target.value)}
+              style={{ width: 180, padding: "2px 8px", fontSize: 11 }}
+            />
             <span style={{ fontSize: 11, color: "var(--text-2)" }}>
               取消勾选字幕行将自动挖除该句；点击时间跳转并可在句首切分或设入/出点
             </span>
           </div>
-          {showSubtitles && (
-            <div className="splice-sub-list scroller">
-              {rangeUtterances.slice(0, 260).map((u) => {
-                const kept = isUtteranceKept(u);
-                const isCur = currentTime >= u.start_s && currentTime <= u.end_s + 0.12;
-                return (
-                  <div
-                    key={u.id}
-                    className={`splice-sub-row ${kept ? "" : "cut"} ${isCur ? "playing" : ""}`}
+          <div className="splice-sub-list scroller">
+            {rangeUtterances.slice(0, 260).map((u) => {
+              const kept = isUtteranceKept(u);
+              const isCur = currentTime >= u.start_s && currentTime <= u.end_s + 0.12;
+              return (
+                <div
+                  key={u.id}
+                  className={`splice-sub-row ${kept ? "" : "cut"} ${isCur ? "playing" : ""}`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={kept}
+                    onChange={(e) => handleToggleUtterance(u, e.target.checked)}
+                    title={kept ? "取消勾选以删去该句" : "勾选恢复该句"}
+                  />
+                  <span
+                    className="utt-time"
+                    onClick={() => onSeek(u.start_s, false)}
+                    title="点击跳转"
                   >
-                    <input
-                      type="checkbox"
-                      checked={kept}
-                      onChange={(e) => handleToggleUtterance(u, e.target.checked)}
-                      title={kept ? "取消勾选以删去该句" : "勾选恢复该句"}
-                    />
-                    <span
-                      className="utt-time"
-                      onClick={() => onSeek(u.start_s, false)}
-                      title="点击跳转"
-                    >
-                      {fmtShort(u.start_s)}
-                    </span>
-                    <div className="splice-sub-text" onClick={() => onSeek(u.start_s, false)}>
-                      <span>{u.zh || u.en}</span>
-                      {u.zh && u.en && (
-                        <span style={{ color: "var(--text-2)", marginLeft: 6, fontSize: 11 }}>
-                          {u.en}
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ display: "flex", gap: 3 }}>
-                      <button
-                        type="button"
-                        className="sm"
-                        onClick={() => handleSplitAt(u.start_s)}
-                        title="在该句起点切分"
-                      >
-                        ✂
-                      </button>
-                      <button
-                        type="button"
-                        className="sm"
-                        onClick={() => setMarkIn(round2(u.start_s))}
-                        title="设入点 ["
-                      >
-                        [
-                      </button>
-                      <button
-                        type="button"
-                        className="sm"
-                        onClick={() => setMarkOut(round2(u.end_s))}
-                        title="设出点 ]"
-                      >
-                        ]
-                      </button>
-                    </div>
+                    {fmtShort(u.start_s)}
+                  </span>
+                  <div className="splice-sub-text" onClick={() => onSeek(u.start_s, false)}>
+                    <span>{u.zh || u.en}</span>
+                    {u.zh && u.en && (
+                      <span style={{ color: "var(--text-2)", marginLeft: 6, fontSize: 11 }}>
+                        {u.en}
+                      </span>
+                    )}
                   </div>
-                );
-              })}
-              {rangeUtterances.length > 260 && (
-                <div style={{ fontSize: 11, color: "var(--text-2)", padding: 6 }}>
-                  仅显示前 260 句，可使用上方关键词筛选定位。
+                  <div style={{ display: "flex", gap: 3 }}>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => handleSplitAt(u.start_s)}
+                      title="在该句起点切分"
+                    >
+                      ✂
+                    </button>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => setMarkIn(round2(u.start_s))}
+                      title="设入点 ["
+                    >
+                      [
+                    </button>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => setMarkOut(round2(u.end_s))}
+                      title="设出点 ]"
+                    >
+                      ]
+                    </button>
+                  </div>
                 </div>
-              )}
-            </div>
-          )}
+              );
+            })}
+            {rangeUtterances.length > 260 && (
+              <div style={{ fontSize: 11, color: "var(--text-2)", padding: 6 }}>
+                仅显示前 260 句，可使用上方关键词筛选定位。
+              </div>
+            )}
+          </div>
         </div>
       )}
-
-      {/* Action Footer */}
-      <div className="splice-footer">
-        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="sm primary"
-            disabled={saving || enabledSegs.length === 0}
-            onClick={onSave}
-          >
-            {saving ? "保存中..." : "保存剪接"}
-          </button>
-          <button
-            type="button"
-            className="sm"
-            disabled={saving || enabledSegs.length === 0}
-            onClick={onSaveAndRender}
-          >
-            保存并渲染
-          </button>
-          {!showNewClipInput ? (
-            <button
-              type="button"
-              className="sm"
-              disabled={saving || enabledSegs.length === 0}
-              onClick={() => setShowNewClipInput(true)}
-            >
-              另存为新切片
-            </button>
-          ) : (
-            <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-              <input
-                type="text"
-                value={newClipTitle}
-                onChange={(e) => setNewClipTitle(e.target.value)}
-                placeholder="新切片标题（可留空自动命名）"
-                style={{ width: 190, padding: "2px 6px", fontSize: 11 }}
-              />
-              <button
-                type="button"
-                className="sm primary"
-                disabled={saving || enabledSegs.length === 0}
-                onClick={() => {
-                  onSaveAsNewClip(newClipTitle);
-                  setShowNewClipInput(false);
-                  setNewClipTitle("");
-                }}
-              >
-                确认创建
-              </button>
-              <button
-                type="button"
-                className="sm"
-                onClick={() => {
-                  setShowNewClipInput(false);
-                  setNewClipTitle("");
-                }}
-              >
-                取消
-              </button>
-            </span>
-          )}
-        </div>
-        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="sm"
-            disabled={saving}
-            onClick={onResetToOriginal}
-          >
-            还原初始
-          </button>
-          {hasSavedSplice && (
-            <button
-              type="button"
-              className="sm danger"
-              disabled={saving}
-              onClick={onClearSaved}
-            >
-              清除已保存剪接
-            </button>
-          )}
-          <button type="button" className="sm" onClick={onClose}>
-            关闭
-          </button>
-        </div>
-      </div>
     </div>
   );
 }

@@ -564,10 +564,12 @@ def detect_visual_ocr_redline_segments(
     duration_s: float,
     *,
     exclude_bottom_subtitle_band: bool = False,
+    time_windows: list[tuple[float, float]] | None = None,
     log_fn: Any = None,
 ) -> list[dict[str, Any]]:
     """
     Two-stage coarse-to-fine OCR scanner detecting on-screen hard-redline banners/titles.
+    When `time_windows` is provided, extracts and scans only frames within those intervals.
     Returns [{start_s, end_s, quote, matched_labels, visual_boxes}].
     """
     if not video_path.is_file():
@@ -578,84 +580,154 @@ def detect_visual_ocr_redline_segments(
     check_cancelled()
     eff_dur = max(0.0, float(duration_s or 0.0))
 
+    merged_windows: list[tuple[float, float]] = []
+    if time_windows is not None:
+        raw_wins: list[tuple[float, float]] = []
+        for s_raw, e_raw in time_windows:
+            ws = max(0.0, float(s_raw))
+            we = min(eff_dur, float(e_raw)) if eff_dur > 0.0 else float(e_raw)
+            if we - ws > 0.2:
+                raw_wins.append((ws, we))
+        raw_wins.sort()
+        for ws, we in raw_wins:
+            if merged_windows and ws <= merged_windows[-1][1] + 1.0:
+                merged_windows[-1] = (merged_windows[-1][0], max(merged_windows[-1][1], we))
+            else:
+                merged_windows.append((ws, we))
+        if not merged_windows:
+            return []
+
     with tempfile.TemporaryDirectory(prefix="clipcut_ocr_") as td:
         td_path = Path(td)
         coarse_dir = td_path / "coarse"
         coarse_dir.mkdir(parents=True, exist_ok=True)
 
-        pts_list = _probe_keyframe_pts(video_path)
-        avg_gap = (
-            (pts_list[-1] - pts_list[0]) / max(1, len(pts_list) - 1)
-            if len(pts_list) >= 3
-            else 99.0
-        )
-        use_nokey = len(pts_list) >= 3 and avg_gap <= 8.0
+        coarse_imgs: list[Path] = []
+        coarse_times: list[float] = []
+        coarse_win_bounds: list[tuple[float, float]] = []
 
-        if use_nokey:
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-skip_frame",
-                "nokey",
-                "-i",
-                str(video_path),
-                "-vsync",
-                "0",
-                "-vf",
-                "scale=960:-2",
-                "-q:v",
-                "5",
-                str(coarse_dir / "c_%05d.jpg"),
-            ]
+        if merged_windows:
+            step_est = 2.0
+            for wi, (ws, we) in enumerate(merged_windows):
+                check_cancelled()
+                w_dur = max(0.5, we - ws)
+                ext_timeout = max(60, int(w_dur * 0.35) + 45)
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{ws:.3f}",
+                    "-i",
+                    str(video_path),
+                    "-t",
+                    f"{w_dur:.3f}",
+                    "-vf",
+                    "fps=0.5,scale=960:-2",
+                    "-q:v",
+                    "5",
+                    str(coarse_dir / f"w{wi:03d}_%05d.jpg"),
+                ]
+                try:
+                    ext_res = run_cancellable_subprocess(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=ext_timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    if log_fn:
+                        log_fn(f"[clean_cut] 切片画面 OCR 抽帧超时（{ws:.1f}s-{we:.1f}s），跳过该区间")
+                    continue
+                if ext_res.returncode != 0:
+                    continue
+                win_imgs = sorted(coarse_dir.glob(f"w{wi:03d}_*.jpg"))
+                for f_idx, fp in enumerate(win_imgs):
+                    ts = min(we, ws + f_idx * step_est)
+                    coarse_imgs.append(fp)
+                    coarse_times.append(ts)
+                    coarse_win_bounds.append((ws, we))
+            if not coarse_imgs:
+                return []
+            if eff_dur <= 0.0:
+                eff_dur = max(we for _, we in merged_windows)
         else:
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(video_path),
-                "-vf",
-                "fps=0.25,scale=960:-2",
-                "-q:v",
-                "5",
-                str(coarse_dir / "c_%05d.jpg"),
-            ]
-
-        extract_timeout = max(180, int(eff_dur * 0.15) + 120)
-        try:
-            ext_res = run_cancellable_subprocess(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=extract_timeout,
+            pts_list = _probe_keyframe_pts(video_path)
+            avg_gap = (
+                (pts_list[-1] - pts_list[0]) / max(1, len(pts_list) - 1)
+                if len(pts_list) >= 3
+                else 99.0
             )
-        except subprocess.TimeoutExpired:
-            if log_fn:
-                log_fn(
-                    f"[clean_cut] 画面文字 OCR 抽帧超时（>{extract_timeout}s，mode={'nokey' if use_nokey else 'fps'}），已跳过画面文字扫描"
+            use_nokey = len(pts_list) >= 3 and avg_gap <= 8.0
+
+            if use_nokey:
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-skip_frame",
+                    "nokey",
+                    "-i",
+                    str(video_path),
+                    "-vsync",
+                    "0",
+                    "-vf",
+                    "scale=960:-2",
+                    "-q:v",
+                    "5",
+                    str(coarse_dir / "c_%05d.jpg"),
+                ]
+            else:
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(video_path),
+                    "-vf",
+                    "fps=0.25,scale=960:-2",
+                    "-q:v",
+                    "5",
+                    str(coarse_dir / "c_%05d.jpg"),
+                ]
+
+            extract_timeout = max(180, int(eff_dur * 0.15) + 120)
+            try:
+                ext_res = run_cancellable_subprocess(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=extract_timeout,
                 )
-            return []
-        if ext_res.returncode != 0:
-            return []
-        coarse_imgs = sorted(coarse_dir.glob("c_*.jpg"))
-        if not coarse_imgs:
-            return []
+            except subprocess.TimeoutExpired:
+                if log_fn:
+                    log_fn(
+                        f"[clean_cut] 画面文字 OCR 抽帧超时（>{extract_timeout}s，mode={'nokey' if use_nokey else 'fps'}），已跳过画面文字扫描"
+                    )
+                return []
+            if ext_res.returncode != 0:
+                return []
+            coarse_imgs = sorted(coarse_dir.glob("c_*.jpg"))
+            if not coarse_imgs:
+                return []
 
-        if use_nokey and len(pts_list) >= len(coarse_imgs):
-            coarse_times = [float(pts_list[i]) for i in range(len(coarse_imgs))]
-        elif use_nokey and pts_list:
-            coarse_times = [
-                float(pts_list[i]) if i < len(pts_list) else float(pts_list[-1]) + (i - len(pts_list) + 1) * avg_gap
-                for i in range(len(coarse_imgs))
-            ]
-        else:
-            coarse_times = [i * 4.0 for i in range(len(coarse_imgs))]
+            if use_nokey and len(pts_list) >= len(coarse_imgs):
+                coarse_times = [float(pts_list[i]) for i in range(len(coarse_imgs))]
+            elif use_nokey and pts_list:
+                coarse_times = [
+                    float(pts_list[i]) if i < len(pts_list) else float(pts_list[-1]) + (i - len(pts_list) + 1) * avg_gap
+                    for i in range(len(coarse_imgs))
+                ]
+            else:
+                coarse_times = [i * 4.0 for i in range(len(coarse_imgs))]
 
-        if eff_dur <= 0.0 and coarse_times:
-            eff_dur = coarse_times[-1] + max(4.0, avg_gap if use_nokey else 4.0)
+            if eff_dur <= 0.0 and coarse_times:
+                eff_dur = coarse_times[-1] + max(4.0, avg_gap if use_nokey else 4.0)
+            step_est = avg_gap if use_nokey else 4.0
+            coarse_win_bounds = [(0.0, eff_dur)] * len(coarse_imgs)
 
         ocr_map, engine_name = _run_ocr_on_frames(coarse_imgs, mode="fast")
         if engine_name == "none":
@@ -671,20 +743,29 @@ def detect_visual_ocr_redline_segments(
                 hit_indices.append((idx_f, coarse_times[idx_f], m_boxes, lbs))
 
         if log_fn:
+            scope_hint = f"（限定 {len(merged_windows)} 个切片区间）" if merged_windows else ""
             log_fn(
-                f"[clean_cut] 画面文字 OCR 粗扫 {len(coarse_imgs)} 帧（{engine_name}），"
+                f"[clean_cut] 画面文字 OCR 粗扫{scope_hint} {len(coarse_imgs)} 帧（{engine_name}），"
                 f"命中 {len(hit_indices)} 帧"
             )
         if not hit_indices:
             return []
 
-        step_est = avg_gap if use_nokey else 4.0
         max_merge_gap = max(14.0, step_est * 2.5)
         groups: list[dict[str, Any]] = []
         for idx_f, ts, m_boxes, lbs in hit_indices:
-            prev_t = coarse_times[idx_f - 1] if idx_f > 0 else max(0.0, ts - step_est)
-            next_t = coarse_times[idx_f + 1] if idx_f + 1 < len(coarse_times) else min(eff_dur, ts + step_est)
-            if groups and ts - groups[-1]["last_hit_t"] <= max_merge_gap:
+            w_lo, w_hi = coarse_win_bounds[idx_f]
+            prev_t = (
+                coarse_times[idx_f - 1]
+                if (idx_f > 0 and coarse_win_bounds[idx_f - 1] == (w_lo, w_hi))
+                else max(w_lo, ts - step_est)
+            )
+            next_t = (
+                coarse_times[idx_f + 1]
+                if (idx_f + 1 < len(coarse_times) and coarse_win_bounds[idx_f + 1] == (w_lo, w_hi))
+                else min(w_hi, ts + step_est)
+            )
+            if groups and groups[-1]["win_bounds"] == (w_lo, w_hi) and ts - groups[-1]["last_hit_t"] <= max_merge_gap:
                 g = groups[-1]
                 g["last_hit_t"] = ts
                 g["next_kf_t"] = max(g["next_kf_t"], next_t)
@@ -695,6 +776,7 @@ def detect_visual_ocr_redline_segments(
             else:
                 groups.append(
                     {
+                        "win_bounds": (w_lo, w_hi),
                         "prev_kf_t": prev_t,
                         "first_hit_t": ts,
                         "last_hit_t": ts,
@@ -708,11 +790,12 @@ def detect_visual_ocr_redline_segments(
         refined: list[dict[str, Any]] = []
         for gi, g in enumerate(groups):
             check_cancelled()
+            w_lo, w_hi = g["win_bounds"]
             all_boxes = list(g["boxes"])
             labels = list(g["labels"])
 
-            lead_s = max(0.0, float(g["prev_kf_t"]))
-            lead_e = min(eff_dur, float(g["first_hit_t"]) + 0.5)
+            lead_s = max(w_lo, float(g["prev_kf_t"]))
+            lead_e = min(w_hi, float(g["first_hit_t"]) + 0.5)
             exact_start = float(g["first_hit_t"])
             if lead_e - lead_s >= 0.4:
                 lead_rows = _sample_window_ocr(
@@ -733,7 +816,7 @@ def detect_visual_ocr_redline_segments(
                                 labels.append(lb)
 
             trail_s = max(lead_s, float(g["last_hit_t"]) - 0.5)
-            trail_e = min(eff_dur, float(g["next_kf_t"]) + 0.2)
+            trail_e = min(w_hi, float(g["next_kf_t"]) + 0.2)
             exact_end = float(g["last_hit_t"])
             if trail_e - trail_s >= 0.4:
                 trail_rows = _sample_window_ocr(
@@ -753,8 +836,8 @@ def detect_visual_ocr_redline_segments(
                             if lb not in labels:
                                 labels.append(lb)
 
-            start_s = round(max(0.0, exact_start - 0.35), 3)
-            end_s = round(min(eff_dur, max(start_s + 0.6, exact_end + 0.75)), 3)
+            start_s = round(max(w_lo, exact_start - 0.35), 3)
+            end_s = round(min(w_hi, max(start_s + 0.6, exact_end + 0.75)), 3)
             if not all_boxes:
                 continue
 

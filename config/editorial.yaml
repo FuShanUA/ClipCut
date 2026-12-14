@@ -146,6 +146,20 @@ content_filter:
   cut_political_sensitive: true
   sensitivity: balanced
   political_action: precise_mask
+  global_replace_enabled: false
+  term_substitutions:
+  - rule_id: sub_china
+    source_zh: 中国
+    target_zh: 东大
+    source_en: China
+    target_en: ''
+    enabled: true
+  - rule_id: sub_taiwan
+    source_zh: 台湾
+    target_zh: 台湾省
+    source_en: Taiwan
+    target_en: ''
+    enabled: true
   apply_to_clips: true
   cut_mode: auto
   political_profiles:

@@ -620,8 +620,9 @@ def ingest_source(
             if def_sens in ("strict", "balanced", "loose"):
                 manifest.clean_cut.sensitivity = def_sens  # type: ignore[assignment]
             def_action = str(cf_cfg.get("political_action") or "").strip().lower()
-            if def_action in ("auto", "delete", "mask", "precise_mask"):
+            if def_action in ("auto", "delete", "mask", "precise_mask", "substitute"):
                 manifest.clean_cut.political_action = def_action  # type: ignore[assignment]
+            manifest.clean_cut.global_replace_enabled = bool(cf_cfg.get("global_replace_enabled", False))
         except Exception:
             pass
 

@@ -36,6 +36,7 @@ export interface Utterance {
   en: string;
   zh: string;
   raw: string;
+  speaker?: string;
   silence_before_ms: number;
   silence_after_ms: number;
   audio_rms_z: number;
@@ -53,6 +54,7 @@ export interface TopicMapItem {
   start_s: number;
   end_s: number;
   chapter_title: string;
+  speaker?: string;
   title: string;
   summary: string;
   punchline_utt: number | null;
@@ -252,7 +254,9 @@ export interface ClipItem {
   enabled: boolean;
   categories: string[];
   matched_hot_topics: string[];
+  matched_topics?: string[];
   chapter_title: string;
+  speaker?: string;
   title: string;
   cover_title?: string;
   title_en: string;
@@ -277,6 +281,8 @@ export interface ClipItem {
   cover_file: string | null;
   cover_hash?: string;
   rendered_filter_tag?: string;
+  desensitize_enabled?: boolean;
+  desensitize_scanned_at?: string | null;
   crop_override?: ClipCropOverride | null;
   blur_override?: ClipBlurOverride | null;
   splice_edit?: SpliceConfig | null;
@@ -351,7 +357,53 @@ export interface CompilationConfig {
   publish_draft?: PublishDraft | null;
 }
 
-export type PoliticalAction = "auto" | "delete" | "mask" | "precise_mask";
+export type PoliticalAction = "auto" | "delete" | "mask" | "precise_mask" | "substitute";
+export type DesensitizeScope = "full_video" | "clips";
+
+export interface TermSubstitutionRule {
+  rule_id: string;
+  source_zh: string;
+  target_zh: string;
+  source_en: string;
+  target_en: string;
+  enabled: boolean;
+}
+
+export interface SpeakerInfo {
+  speaker_id: string;
+  name: string;
+  aliases: string[];
+  role: "host" | "guest" | "panelist" | "narrator" | "audience" | "other";
+  turn_count: number;
+  utterance_count: number;
+  total_duration_s: number;
+  sample_quote: string;
+}
+
+export interface SpeakerTurn {
+  turn_id: string;
+  speaker_id: string;
+  speaker_name: string;
+  start_utt: number;
+  end_utt: number;
+  start_s: number;
+  end_s: number;
+  title: string;
+  summary: string;
+  key_quote: string;
+  is_filler: boolean;
+}
+
+export interface ClipPlanConfig {
+  mode: "ai_auto" | "by_speaker" | "by_topic";
+  target_speakers: string[];
+  speaker_min_seconds: number;
+  merge_same_speaker_gap_s: number;
+  exclude_filler_turns: boolean;
+  topic_query?: string;
+  topic_min_seconds?: number;
+  topic_include_context?: boolean;
+}
 
 export interface VisualMaskBox {
   x: number;
@@ -367,8 +419,10 @@ export interface CutSegment {
   subtype?: string;
   enabled: boolean;
   detector: "llm" | "visual" | "visual_ocr" | "manual";
-  action?: "inherit" | "delete" | "mask" | "precise_mask";
+  action?: "inherit" | "delete" | "mask" | "precise_mask" | "substitute";
   recommended_action?: "delete" | "mask";
+  substitute_allowed?: boolean;
+  substitute_forbidden_reason?: string;
   sensitive_terms_zh?: string[];
   sensitive_terms_en?: string[];
   precise_terms_zh?: string[];
@@ -394,9 +448,14 @@ export interface CleanCutConfig {
   cut_political_sensitive: boolean;
   sensitivity: "strict" | "balanced" | "loose";
   political_action?: PoliticalAction;
+  desensitize_scope?: DesensitizeScope;
+  global_replace_enabled?: boolean;
+  term_substitutions?: TermSubstitutionRule[] | null;
   apply_to_clips: boolean;
   cut_mode: "auto" | "precise" | "reencode";
   scanned_at?: string | null;
+  ads_scanned_at?: string | null;
+  political_scanned_at?: string | null;
   render_hash: string;
   last_rendered_hash: string;
   output_file: string | null;
@@ -405,6 +464,12 @@ export interface CleanCutConfig {
   rendered_filter_tag?: string;
   publish_records?: PublishRecord[];
   publish_draft?: PublishDraft | null;
+}
+
+export interface TaskSelection {
+  desensitize: boolean;
+  remove_ads: boolean;
+  clip: boolean;
 }
 
 export interface ProjectManifest {
@@ -436,6 +501,10 @@ export interface ProjectManifest {
   };
   stages: Record<string, StageStatus>;
   primary_topics: string[];
+  tasks?: TaskSelection;
+  clip_plan?: ClipPlanConfig;
+  speakers?: SpeakerInfo[];
+  speaker_turns?: SpeakerTurn[];
   utterances: Utterance[];
   topic_map: TopicMapItem[];
   suppressed_hot_topics: SuppressedHotTopic[];
@@ -473,6 +542,7 @@ export interface ProjectSummary {
   video_path: string;
   duration_s: number;
   clip_count: number;
+  tasks?: TaskSelection;
   updated_at: string;
 }
 
@@ -508,6 +578,8 @@ export interface PoliticalProfile {
 export interface ContentFilterConfig {
   default_sensitivity: "strict" | "balanced" | "loose";
   default_political_action?: PoliticalAction;
+  default_global_replace_enabled?: boolean;
+  term_substitutions?: TermSubstitutionRule[];
   political_profiles: Record<"strict" | "balanced" | "loose", PoliticalProfile>;
 }
 

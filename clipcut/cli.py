@@ -12,12 +12,13 @@ from .adapters.ingest import resolve_work_dir, scan_input_path
 from .pipeline.orchestrator import (
     ALL_STAGES,
     find_existing_plan,
+    resolve_task_stages,
     run_existing_project_stages,
     run_pipeline,
 )
 from .publish import publish_to_platforms
 from .receipts import ProjectStore
-from .models import SubtitleRepairItem
+from .models import ClipPlanConfig, SubtitleRepairItem, TaskSelection
 from .subtitle_repair import apply_subtitle_repairs
 
 app = typer.Typer(name="clipcut", help="ClipCut — 严肃自动化视频切片与精装 Remix 工具")
@@ -71,27 +72,150 @@ def scan(path: str = typer.Argument(..., help="视频文件或目录路径")):
         )
 
 
+def _resolve_cli_tasks(
+    tasks_opt: str | None,
+    desensitize: bool | None,
+    remove_ads: bool | None,
+    clip: bool | None,
+) -> TaskSelection:
+    """Resolve composable CLI task flags into a validated TaskSelection."""
+    alias_map = {
+        "desensitize": "desensitize",
+        "pol": "desensitize",
+        "political": "desensitize",
+        "脱敏": "desensitize",
+        "remove_ads": "remove_ads",
+        "remove-ads": "remove_ads",
+        "ads": "remove_ads",
+        "ad": "remove_ads",
+        "去广告": "remove_ads",
+        "去广": "remove_ads",
+        "clip": "clip",
+        "clips": "clip",
+        "切片": "clip",
+    }
+    if tasks_opt is not None and tasks_opt.strip():
+        state = {"desensitize": False, "remove_ads": False, "clip": False}
+        raw_tokens = [tok.strip() for tok in tasks_opt.replace("+", ",").split(",") if tok.strip()]
+        for tok in raw_tokens:
+            key = alias_map.get(tok.lower()) or alias_map.get(tok)
+            if not key:
+                console.print(f"[red]未知任务项: {tok}（支持: 脱敏 / 去广告 / 切片 / desensitize / remove_ads / clip）[/red]")
+                raise typer.Exit(code=1)
+            state[key] = True
+        if desensitize is not None:
+            state["desensitize"] = bool(desensitize)
+        if remove_ads is not None:
+            state["remove_ads"] = bool(remove_ads)
+        if clip is not None:
+            state["clip"] = bool(clip)
+        tasks = TaskSelection(**state)
+    else:
+        explicit = (desensitize, remove_ads, clip)
+        if any(v is True for v in explicit) and not any(v is False for v in explicit):
+            tasks = TaskSelection(
+                desensitize=bool(desensitize) if desensitize is not None else False,
+                remove_ads=bool(remove_ads) if remove_ads is not None else False,
+                clip=bool(clip) if clip is not None else False,
+            )
+        elif any(v is not None for v in explicit):
+            tasks = TaskSelection(
+                desensitize=True if desensitize is None else bool(desensitize),
+                remove_ads=True if remove_ads is None else bool(remove_ads),
+                clip=True if clip is None else bool(clip),
+            )
+        else:
+            tasks = TaskSelection()
+
+    if tasks.is_empty:
+        console.print("[red]至少需要选择脱敏、去广告、切片中的一项任务[/red]")
+        raise typer.Exit(code=1)
+    return tasks
+
+
+def _print_cut_segments_table(manifest) -> None:
+    table = Table(title=f"脱敏/去广告扫描结果 (共 {len(manifest.cut_segments)} 段)")
+    table.add_column("#", justify="right")
+    table.add_column("类型")
+    table.add_column("级别")
+    table.add_column("区间")
+    table.add_column("时长")
+    table.add_column("原因")
+    for idx, seg in enumerate(manifest.cut_segments, start=1):
+        kind_zh = "广告" if seg.kind == "ad" else "政治敏感"
+        dur_s = max(0.0, seg.end_s - seg.start_s)
+        table.add_row(
+            f"{idx:02d}",
+            kind_zh,
+            seg.severity,
+            f"{int(seg.start_s // 60):02d}:{int(seg.start_s % 60):02d}-{int(seg.end_s // 60):02d}:{int(seg.end_s % 60):02d}",
+            f"{dur_s:.1f}s",
+            (seg.reason or "")[:48],
+        )
+    console.print(table)
+
+
 @app.command()
 def plan(
     path: str = typer.Argument(..., help="视频文件或包含视频的目录路径"),
     subtitle: Optional[str] = typer.Option(None, "--subtitle", "-s", help="显式指定字幕文件 (.srt/.vtt)"),
     url: Optional[str] = typer.Option(None, "--url", "-u", help="原视频链接（用于拉取标题/简介/章节）"),
     title: Optional[str] = typer.Option(None, "--title", help="手动覆盖原视频标题"),
+    tasks: Optional[str] = typer.Option(None, "--tasks", help="组合任务（逗号或+分隔）：脱敏,去广告,切片 / desensitize,remove_ads,clip"),
+    desensitize: Optional[bool] = typer.Option(None, "--desensitize/--no-desensitize", help="启用/关闭脱敏"),
+    remove_ads: Optional[bool] = typer.Option(None, "--remove-ads/--no-remove-ads", help="启用/关闭去广告"),
+    clip: Optional[bool] = typer.Option(None, "--clip/--no-clip", help="启用/关闭切片"),
+    clip_mode: Optional[str] = typer.Option(None, "--clip-mode", help="切片模式：ai_auto | by_speaker | by_topic"),
+    speakers: Optional[str] = typer.Option(None, "--speakers", help="按发言人切片时指定目标发言人（逗号分隔）"),
+    topic: Optional[str] = typer.Option(None, "--topic", help="按主题语义切片时指定主题条件（如 'Palantir股票相关'、'Palantir或数据治理技术相关'）"),
+    political_action: Optional[str] = typer.Option(None, "--political-action", help="脱敏方式：auto | delete | mask | precise_mask | substitute"),
+    desensitize_scope: Optional[str] = typer.Option(None, "--desensitize-scope", help="脱敏模式：full_video (全片脱敏) | clips (按切片脱敏)"),
+    desensitize_clips: Optional[str] = typer.Option(None, "--desensitize-clips", help="按切片脱敏时指定切片ID/序号（逗号分隔，或 all 扫描全部已规划切片）"),
+    global_replace: Optional[bool] = typer.Option(None, "--global-replace/--no-global-replace", help="开启/关闭全片统一词级替换开关"),
     text_model: Optional[str] = typer.Option(None, "--text-model", help="文本分析模型"),
     multimodal_model: Optional[str] = typer.Option(None, "--multimodal-model", help="多模态复核模型"),
     force: bool = typer.Option(False, "--force", help="忽略已完成策划并强制重跑"),
     yes: bool = typer.Option(False, "--yes", "-y", help="目录含多视频时不交互提示，默认选第一个"),
 ):
-    """【推荐】制定切片策略与Remix规划（不执行重型渲染，产出后供人工审阅选择）"""
+    """【推荐】制定任务策略与规划（支持脱敏/去广告/切片任意组合，跳过重型渲染）"""
     video_path = _select_video_from_input(path, non_interactive=yes)
-    stages = ["ingest", "signals", "scan_cuts", "analyze", "verify_and_plan"]
+    task_sel = _resolve_cli_tasks(tasks, desensitize, remove_ads, clip)
+    eff_desens_clips = [s.strip() for s in desensitize_clips.split(",") if s.strip()] if desensitize_clips else None
+    eff_desens_scope = (
+        desensitize_scope.strip().lower()
+        if desensitize_scope and desensitize_scope.strip().lower() in ("full_video", "clips")
+        else ("clips" if eff_desens_clips else "full_video")
+    )
+    derived, _ = resolve_task_stages(task_sel, include_render=False, desensitize_scope=eff_desens_scope)
+    stages = ["ingest", *derived]
 
-    console.print(f"目标视频: {video_path.name}", markup=False)
+    target_speaker_list = [s.strip() for s in speakers.split(",") if s.strip()] if speakers else None
+    topic_q = topic.strip() if topic and topic.strip() else None
+    eff_clip_mode = (
+        clip_mode.strip().lower()
+        if clip_mode
+        else ("by_topic" if topic_q else ("by_speaker" if target_speaker_list else None))
+    )
+    clip_plan_cfg = (
+        ClipPlanConfig(
+            mode=eff_clip_mode,  # type: ignore[arg-type]
+            target_speakers=target_speaker_list or [],
+            topic_query=topic_q or "",
+        )
+        if eff_clip_mode in ("ai_auto", "by_speaker", "by_topic")
+        else None
+    )
+
+    console.print(f"目标视频: {video_path.name} | 任务: {task_sel.label_zh()}", markup=False)
     if not force:
         existing = find_existing_plan(
             video_path,
             subtitle_path=subtitle,
             expected_title=title,
+            tasks=task_sel,
+            clip_mode=eff_clip_mode,
+            target_speakers=target_speaker_list,
+            topic_query=topic_q,
         )
         if existing is not None:
             console.print("[bold green]检测到已完成策划，直接复用。[/bold green]")
@@ -107,31 +231,43 @@ def plan(
         stages=stages,
         text_model=text_model,
         multimodal_model=multimodal_model,
+        tasks=task_sel,
+        clip_plan=clip_plan_cfg,
+        political_action=political_action,
+        global_replace_enabled=global_replace,
+        desensitize_scope=eff_desens_scope if (desensitize_scope or eff_desens_clips) else None,
+        desensitize_clip_ids=eff_desens_clips,
     )
 
-    table = Table(title=f"切片策略规划完成 (共 {len(manifest.clips)} 支独立切片 + {len(manifest.remix.items)} 段 Remix)")
-    table.add_column("#", justify="right")
-    table.add_column("预选")
-    table.add_column("评分")
-    table.add_column("标题")
-    table.add_column("类别")
-    table.add_column("区间")
-    table.add_column("时长")
-    for c in manifest.clips:
-        enabled_tag = "[green]✓ 预选[/green]" if c.enabled else "[dim]未启用[/dim]"
-        table.add_row(
-            f"{c.index:02d}",
-            enabled_tag,
-            f"{getattr(c, 'score', 7.5):.1f}",
-            c.title,
-            ",".join(c.categories),
-            f"{int(c.start_s // 60):02d}:{int(c.start_s % 60):02d}-{int(c.end_s // 60):02d}:{int(c.end_s % 60):02d}",
-            f"{c.end_s - c.start_s:.0f}s",
-        )
-    console.print(table)
-    console.print(f"\n[bold green]切片策略制定完成！当前未渲染任何视频。[/bold green]")
+    if task_sel.clip:
+        table = Table(title=f"切片策略规划完成 (共 {len(manifest.clips)} 支独立切片 + {len(manifest.remix.items)} 段 Remix)")
+        table.add_column("#", justify="right")
+        table.add_column("预选")
+        table.add_column("评分")
+        table.add_column("标题")
+        table.add_column("类别")
+        table.add_column("区间")
+        table.add_column("时长")
+        for c in manifest.clips:
+            enabled_tag = "[green]✓ 预选[/green]" if c.enabled else "[dim]未启用[/dim]"
+            table.add_row(
+                f"{c.index:02d}",
+                enabled_tag,
+                f"{getattr(c, 'score', 7.5):.1f}",
+                c.title,
+                ",".join(c.categories),
+                f"{int(c.start_s // 60):02d}:{int(c.start_s % 60):02d}-{int(c.end_s // 60):02d}:{int(c.end_s % 60):02d}",
+                f"{c.end_s - c.start_s:.0f}s",
+            )
+        console.print(table)
+        if task_sel.needs_compliance_scan:
+            console.print(f"合规扫描命中: {len(manifest.cut_segments)} 段")
+    else:
+        _print_cut_segments_table(manifest)
+
+    console.print(f"\n[bold green]{task_sel.label_zh()}策略制定完成！当前未渲染任何视频。[/bold green]")
     console.print(f"👉 推荐运行 [cyan]clipcut serve[/cyan] 打开网页工作台人工勾选、微调并按需渲染；")
-    console.print(f"👉 或直接运行 [cyan]clipcut render \"{video_path}\"[/cyan] 渲染当前预选的切片。")
+    console.print(f"👉 或直接运行 [cyan]clipcut render \"{video_path}\"[/cyan] 渲染当前预选成果。")
 
 
 @app.command()
@@ -140,6 +276,17 @@ def run(
     subtitle: Optional[str] = typer.Option(None, "--subtitle", "-s", help="显式指定字幕文件 (.srt/.vtt)"),
     url: Optional[str] = typer.Option(None, "--url", "-u", help="原视频链接（用于拉取标题/简介/章节）"),
     title: Optional[str] = typer.Option(None, "--title", help="手动覆盖原视频标题"),
+    tasks: Optional[str] = typer.Option(None, "--tasks", help="组合任务（逗号或+分隔）：脱敏,去广告,切片 / desensitize,remove_ads,clip"),
+    desensitize: Optional[bool] = typer.Option(None, "--desensitize/--no-desensitize", help="启用/关闭脱敏"),
+    remove_ads: Optional[bool] = typer.Option(None, "--remove-ads/--no-remove-ads", help="启用/关闭去广告"),
+    clip: Optional[bool] = typer.Option(None, "--clip/--no-clip", help="启用/关闭切片"),
+    clip_mode: Optional[str] = typer.Option(None, "--clip-mode", help="切片模式：ai_auto | by_speaker | by_topic"),
+    speakers: Optional[str] = typer.Option(None, "--speakers", help="按发言人切片时指定目标发言人（逗号分隔）"),
+    topic: Optional[str] = typer.Option(None, "--topic", help="按主题语义切片时指定主题条件（如 'Palantir股票相关'、'Palantir或数据治理技术相关'）"),
+    political_action: Optional[str] = typer.Option(None, "--political-action", help="脱敏方式：auto | delete | mask | precise_mask | substitute"),
+    desensitize_scope: Optional[str] = typer.Option(None, "--desensitize-scope", help="脱敏模式：full_video (全片脱敏) | clips (按切片脱敏)"),
+    desensitize_clips: Optional[str] = typer.Option(None, "--desensitize-clips", help="按切片脱敏时指定切片ID/序号（逗号分隔，或 all 扫描全部已规划切片）"),
+    global_replace: Optional[bool] = typer.Option(None, "--global-replace/--no-global-replace", help="开启/关闭全片统一词级替换开关"),
     stage: Optional[str] = typer.Option(None, "--stage", help="仅运行指定阶段，逗号分隔，如 signals,analyze"),
     text_model: Optional[str] = typer.Option(None, "--text-model", help="文本分析模型（如 qwen4-max / dashscope:qwen3.8-max / gemini:gemini-2.5-flash）"),
     multimodal_model: Optional[str] = typer.Option(None, "--multimodal-model", help="多模态复核模型（如 qwen3.5-omni-plus / qwen3.8-omni-flash / gemini:gemini-2.5-flash）"),
@@ -147,16 +294,43 @@ def run(
     force_render: bool = typer.Option(False, "--force-render", help="忽略增量哈希缓存强制重渲"),
     yes: bool = typer.Option(False, "--yes", "-y", help="目录含多视频时不交互提示，默认选第一个"),
 ):
-    """一键运行完整五阶段切片与精装 Remix 流水线"""
+    """一键运行脱敏/去广告/切片及渲染流水线"""
     video_path = _select_video_from_input(path, non_interactive=yes)
+    task_sel = _resolve_cli_tasks(tasks, desensitize, remove_ads, clip)
+    eff_desens_clips = [s.strip() for s in desensitize_clips.split(",") if s.strip()] if desensitize_clips else None
+    eff_desens_scope = (
+        desensitize_scope.strip().lower()
+        if desensitize_scope and desensitize_scope.strip().lower() in ("full_video", "clips")
+        else ("clips" if eff_desens_clips else "full_video")
+    )
     if stage:
         stages = [s.strip() for s in stage.split(",") if s.strip() in ALL_STAGES]
-    elif dry_run:
-        stages = ["ingest", "signals", "analyze", "verify_and_plan"]
     else:
-        stages = ALL_STAGES
+        derived, _ = resolve_task_stages(
+            task_sel,
+            include_render=not dry_run,
+            desensitize_scope=eff_desens_scope,
+        )
+        stages = ["ingest", *derived]
 
-    console.print(f"目标视频: {video_path.name}", markup=False)
+    target_speaker_list = [s.strip() for s in speakers.split(",") if s.strip()] if speakers else None
+    topic_q = topic.strip() if topic and topic.strip() else None
+    eff_clip_mode = (
+        clip_mode.strip().lower()
+        if clip_mode
+        else ("by_topic" if topic_q else ("by_speaker" if target_speaker_list else None))
+    )
+    clip_plan_cfg = (
+        ClipPlanConfig(
+            mode=eff_clip_mode,  # type: ignore[arg-type]
+            target_speakers=target_speaker_list or [],
+            topic_query=topic_q or "",
+        )
+        if eff_clip_mode in ("ai_auto", "by_speaker", "by_topic")
+        else None
+    )
+
+    console.print(f"目标视频: {video_path.name} | 任务: {task_sel.label_zh()}", markup=False)
     console.print(f"执行阶段: {' -> '.join(stages)}")
 
     manifest, store = run_pipeline(
@@ -168,25 +342,36 @@ def run(
         force_render=force_render,
         text_model=text_model,
         multimodal_model=multimodal_model,
+        tasks=task_sel,
+        clip_plan=clip_plan_cfg,
+        political_action=political_action,
+        global_replace_enabled=global_replace,
+        desensitize_scope=eff_desens_scope if (desensitize_scope or eff_desens_clips) else None,
+        desensitize_clip_ids=eff_desens_clips,
     )
 
-    table = Table(title=f"切片结果 ({len(manifest.clips)} 支独立切片 + {len(manifest.remix.items)} 段 Remix)")
-    table.add_column("#", justify="right")
-    table.add_column("标题")
-    table.add_column("类别")
-    table.add_column("区间")
-    table.add_column("时长")
-    table.add_column("复核")
-    for c in manifest.clips:
-        table.add_row(
-            f"{c.index:02d}",
-            c.title,
-            ",".join(c.categories),
-            f"{int(c.start_s // 60):02d}:{int(c.start_s % 60):02d}-{int(c.end_s // 60):02d}:{int(c.end_s % 60):02d}",
-            f"{c.end_s - c.start_s:.0f}s",
-            c.multimodal_status,
-        )
-    console.print(table)
+    if task_sel.clip:
+        table = Table(title=f"切片结果 ({len(manifest.clips)} 支独立切片 + {len(manifest.remix.items)} 段 Remix)")
+        table.add_column("#", justify="right")
+        table.add_column("标题")
+        table.add_column("类别")
+        table.add_column("区间")
+        table.add_column("时长")
+        table.add_column("复核")
+        for c in manifest.clips:
+            table.add_row(
+                f"{c.index:02d}",
+                c.title,
+                ",".join(c.categories),
+                f"{int(c.start_s // 60):02d}:{int(c.start_s % 60):02d}-{int(c.end_s // 60):02d}:{int(c.end_s % 60):02d}",
+                f"{c.end_s - c.start_s:.0f}s",
+                c.multimodal_status,
+            )
+        console.print(table)
+    else:
+        _print_cut_segments_table(manifest)
+        if manifest.clean_cut.output_file:
+            console.print(f"净版输出: {manifest.clean_cut.output_file}")
     console.print(f"项目状态: {store.manifest_path}")
     console.print(f"审计日志: {store.receipts_path}")
     console.print(f"成品目录: {manifest.source.output_dir}")

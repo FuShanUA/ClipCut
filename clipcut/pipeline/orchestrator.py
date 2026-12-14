@@ -11,15 +11,106 @@ from ..adapters.ingest import ingest_source, resolve_work_dir, sha256_file
 from ..cancel import JobCancelToken, JobCancelledError, check_cancelled, use_cancel_token
 from ..config import load_editorial_config
 from ..llm import parse_provider_model
-from ..models import ProjectManifest, StageStatus, utc_now_iso
+from ..models import ClipPlanConfig, ProjectManifest, StageStatus, TaskSelection, utc_now_iso
 from ..receipts import ProjectStore
 from ..render.renderer import run_render_stage
 from .analyze import run_analyze_stage
-from .content_filter import scan_cut_segments
+from .content_filter import get_scan_coverage, is_full_video_desensitized, scan_cut_segments
 from .signals import run_signals_stage
 from .verify_and_plan import plan_remix_from_clips, run_verify_and_plan_stage
 
 ALL_STAGES = ["ingest", "signals", "scan_cuts", "analyze", "verify_and_plan", "render"]
+
+CLIP_RENDER_TARGETS = ["clips", "remix", "compilation"]
+CLEAN_CUT_RENDER_TARGETS = ["clean_cut"]
+
+
+def resolve_task_stages(
+    tasks: TaskSelection,
+    *,
+    include_render: bool = False,
+    has_subtitles: bool = True,
+    desensitize_scope: str = "full_video",
+) -> tuple[list[str], list[str]]:
+    """Map the parallel task selection onto pipeline stages and render targets.
+
+    脱敏 / 去广告 only need the compliance scan plus a clean-cut render, so a project
+    can skip clip analysis entirely. 按切片脱敏模式下不自动跑全片脱敏扫描，而在选片阶段后针对选定切片执行。
+    """
+    needs_scan = bool(tasks.remove_ads or (tasks.desensitize and desensitize_scope == "full_video"))
+    wants_clips = bool(tasks.clip and has_subtitles)
+    stages: list[str] = []
+    if has_subtitles and (needs_scan or wants_clips):
+        stages.append("signals")
+    if needs_scan and has_subtitles:
+        stages.append("scan_cuts")
+    if wants_clips:
+        stages.extend(["analyze", "verify_and_plan"])
+
+    render_targets: list[str] = []
+    if wants_clips:
+        render_targets.extend(CLIP_RENDER_TARGETS)
+    if needs_scan:
+        render_targets.extend(CLEAN_CUT_RENDER_TARGETS)
+    if include_render and (needs_scan or wants_clips):
+        stages.append("render")
+    return stages, render_targets
+
+
+def resolve_scan_flags(manifest: ProjectManifest) -> tuple[bool, bool]:
+    """Return (scan_ads, scan_political) implied by the project's task selection and desensitize scope."""
+    tasks = getattr(manifest, "tasks", None) or TaskSelection()
+    scope = str(getattr(manifest.clean_cut, "desensitize_scope", "full_video") or "full_video")
+    return bool(tasks.remove_ads), bool(tasks.desensitize and scope == "full_video")
+
+
+def resolve_pending_task_stages(
+    manifest: ProjectManifest,
+    *,
+    include_render: bool = False,
+    has_subtitles: bool | None = None,
+) -> tuple[list[str], list[str], bool | None, bool | None]:
+    """Resolve only the missing pipeline stages and scan flags needed for manifest.tasks."""
+    tasks = getattr(manifest, "tasks", None) or TaskSelection()
+    subs_ok = bool(manifest.utterances) if has_subtitles is None else bool(has_subtitles)
+    scope = str(getattr(manifest.clean_cut, "desensitize_scope", "full_video") or "full_video")
+    ads_scanned, pol_scanned = get_scan_coverage(manifest)
+    need_ads = bool(tasks.remove_ads and subs_ok and not ads_scanned)
+    need_pol = bool(tasks.desensitize and scope == "full_video" and subs_ok and not pol_scanned)
+    need_scan = need_ads or need_pol
+
+    an_st = manifest.stages.get("analyze")
+    vp_st = manifest.stages.get("verify_and_plan")
+    clip_done = bool(an_st and an_st.status == "completed" and vp_st and vp_st.status == "completed")
+    need_clip = bool(tasks.clip and subs_ok and not clip_done)
+
+    sig_st = manifest.stages.get("signals")
+    signals_done = bool(sig_st and sig_st.status == "completed")
+
+    stages: list[str] = []
+    if (need_scan or need_clip) and not signals_done:
+        stages.append("signals")
+    if need_scan:
+        stages.append("scan_cuts")
+    if need_clip:
+        stages.extend(["analyze", "verify_and_plan"])
+
+    _, render_targets = resolve_task_stages(
+        tasks,
+        include_render=include_render,
+        has_subtitles=subs_ok,
+        desensitize_scope=scope,
+    )
+    if include_render and render_targets:
+        stages.append("render")
+
+    return (
+        stages,
+        render_targets,
+        need_ads if need_scan else None,
+        need_pol if need_scan else None,
+    )
+
 
 DELIVERABLE_DOC_NAMES = {
     "clips_index.md",
@@ -36,8 +127,12 @@ def find_existing_plan(
     *,
     subtitle_path: str | Path | None = None,
     expected_title: str | None = None,
+    tasks: TaskSelection | None = None,
+    clip_mode: str | None = None,
+    target_speakers: list[str] | None = None,
+    topic_query: str | None = None,
 ) -> ProjectManifest | None:
-    """Return a completed planning manifest for this exact media and subtitle."""
+    """Return a completed planning manifest for this exact media, subtitle, and task selection."""
     from ..receipts import ProjectStore
 
     vpath = Path(video_path).expanduser().resolve()
@@ -55,16 +150,54 @@ def find_existing_plan(
         return None
     if expected_title and manifest.metadata.original_title != expected_title.strip():
         return None
-
-    required_stages = ("signals", "analyze", "verify_and_plan")
-    for stage_name in required_stages:
-        status = manifest.stages.get(stage_name)
-        if not status or status.status != "completed":
+    if clip_mode is not None and getattr(manifest.clip_plan, "mode", "ai_auto") != clip_mode:
+        return None
+    if target_speakers is not None:
+        want_spk = [s.strip().lower() for s in target_speakers if s.strip()]
+        have_spk = [s.strip().lower() for s in (getattr(manifest.clip_plan, "target_speakers", None) or []) if s.strip()]
+        if want_spk != have_spk:
             return None
-    if not manifest.topic_map:
-        return None
-    if not (manifest.clips or manifest.remix.items):
-        return None
+    if topic_query is not None:
+        want_tq = topic_query.strip().lower()
+        have_tq = str(getattr(manifest.clip_plan, "topic_query", "") or "").strip().lower()
+        if want_tq != have_tq:
+            return None
+
+    if tasks is None:
+        required_stages = ("signals", "analyze", "verify_and_plan")
+        for stage_name in required_stages:
+            status = manifest.stages.get(stage_name)
+            if not status or status.status != "completed":
+                return None
+        if not manifest.topic_map:
+            return None
+        if not (manifest.clips or manifest.remix.items):
+            return None
+    else:
+        if tasks.is_empty:
+            return None
+        sig_status = manifest.stages.get("signals")
+        if not sig_status or sig_status.status != "completed":
+            return None
+        if tasks.clip:
+            for stage_name in ("analyze", "verify_and_plan"):
+                status = manifest.stages.get(stage_name)
+                if not status or status.status != "completed":
+                    return None
+            if not manifest.topic_map:
+                return None
+            if not (manifest.clips or manifest.remix.items):
+                return None
+        scope = str(getattr(manifest.clean_cut, "desensitize_scope", "full_video") or "full_video")
+        if tasks.remove_ads or (tasks.desensitize and scope == "full_video"):
+            scan_status = manifest.stages.get("scan_cuts")
+            if not scan_status or scan_status.status != "completed":
+                return None
+            ads_scanned, pol_scanned = get_scan_coverage(manifest)
+            if tasks.remove_ads and not ads_scanned:
+                return None
+            if tasks.desensitize and scope == "full_video" and not pol_scanned:
+                return None
 
     if not manifest.source.subtitle_path:
         return None
@@ -75,7 +208,11 @@ def find_existing_plan(
     if not manifest.source.subtitle_sha256:
         # Projects created before the hash field was introduced can be migrated
         # only when the subtitle was not modified after analyze completed.
-        planned_at = manifest.stages["analyze"].finished_at or manifest.updated_at
+        planned_at = (
+            manifest.stages["analyze"].finished_at
+            or manifest.stages["scan_cuts"].finished_at
+            or manifest.updated_at
+        )
         try:
             planned_timestamp = datetime.fromisoformat(planned_at).timestamp()
         except (TypeError, ValueError):
@@ -141,10 +278,16 @@ def run_pipeline(
     fetch_online: bool = True,
     text_model: str | None = None,
     multimodal_model: str | None = None,
+    tasks: TaskSelection | None = None,
+    clip_plan: ClipPlanConfig | None = None,
+    political_action: str | None = None,
+    global_replace_enabled: bool | None = None,
+    desensitize_scope: str | None = None,
+    desensitize_clip_ids: list[str] | None = None,
 ) -> tuple[ProjectManifest, ProjectStore]:
     cfg = _apply_model_overrides(load_editorial_config(config_path), text_model, multimodal_model)
     run_id = f"run_{uuid.uuid4().hex[:8]}"
-    target_stages = stages or ALL_STAGES
+    target_stages = list(stages) if stages else list(ALL_STAGES)
 
     # Stage 1: ingest (always needed to locate/load manifest)
     t_ing = time.monotonic()
@@ -158,6 +301,41 @@ def run_pipeline(
         fetch_online=fetch_online,
         run_id=run_id,
     )
+    if tasks is not None:
+        manifest.tasks = tasks.model_copy(deep=True)
+    if clip_plan is not None:
+        manifest.clip_plan = clip_plan.model_copy(deep=True)
+    if political_action in ("auto", "delete", "mask", "precise_mask", "substitute"):
+        manifest.clean_cut.political_action = political_action  # type: ignore[assignment]
+    if desensitize_scope in ("full_video", "clips"):
+        manifest.clean_cut.desensitize_scope = desensitize_scope  # type: ignore[assignment]
+    if global_replace_enabled is not None:
+        manifest.clean_cut.global_replace_enabled = bool(global_replace_enabled)
+    if (
+        tasks is not None
+        or clip_plan is not None
+        or political_action is not None
+        or desensitize_scope is not None
+        or global_replace_enabled is not None
+    ):
+        store.save(manifest)
+    eff_scope = str(getattr(manifest.clean_cut, "desensitize_scope", "full_video") or "full_video")
+    if tasks is not None:
+        if not stages:
+            derived, _ = resolve_task_stages(
+                manifest.tasks,
+                include_render="render" in target_stages,
+                has_subtitles=bool(manifest.utterances),
+                desensitize_scope=eff_scope,
+            )
+            target_stages = ["ingest", *derived]
+    task_render_targets: list[str] | None = None
+    if tasks is not None:
+        _, task_render_targets = resolve_task_stages(
+            manifest.tasks,
+            has_subtitles=bool(manifest.utterances),
+            desensitize_scope=eff_scope,
+        )
     _mark_stage(
         manifest,
         store,
@@ -171,17 +349,71 @@ def run_pipeline(
         int((time.monotonic() - t_ing) * 1000),
     )
 
+    def _run_scan_cuts_with_metadata(m: ProjectManifest) -> ProjectManifest:
+        updated_m = scan_cut_segments(
+            m, store, cfg, run_id, scan_ads=resolve_scan_flags(m)[0], scan_political=resolve_scan_flags(m)[1]
+        )
+        try:
+            from .analyze import ensure_video_metadata
+
+            ensure_video_metadata(updated_m, store, cfg, run_id)
+        except Exception as exc:
+            store.log(f"[pipeline] 扫描后自动补全中文元数据跳过: {exc}")
+        return updated_m
+
     stage_runners: dict[str, Any] = {
         "signals": lambda m: run_signals_stage(m, store, run_id),
-        "scan_cuts": lambda m: scan_cut_segments(m, store, cfg, run_id, scan_ads=True, scan_political=True),
+        "scan_cuts": _run_scan_cuts_with_metadata,
         "analyze": lambda m: run_analyze_stage(m, store, cfg, run_id),
         "verify_and_plan": lambda m: run_verify_and_plan_stage(m, store, cfg, run_id),
-        "render": lambda m: run_render_stage(m, store, cfg, run_id, force=force_render),
+        "render": lambda m: run_render_stage(
+            m, store, cfg, run_id, force=force_render, render_targets=task_render_targets
+        ),
     }
+
+    clip_desensitize_done = False
+
+    def _maybe_run_clip_desensitize(cur_manifest: ProjectManifest) -> ProjectManifest:
+        nonlocal clip_desensitize_done
+        if clip_desensitize_done:
+            return cur_manifest
+        clip_desensitize_done = True
+        scope_now = str(getattr(cur_manifest.clean_cut, "desensitize_scope", "full_video") or "full_video")
+        if (
+            scope_now != "clips"
+            or not desensitize_clip_ids
+            or is_full_video_desensitized(cur_manifest)
+            or not cur_manifest.clips
+        ):
+            return cur_manifest
+        raw_tokens = [str(tok).strip() for tok in desensitize_clip_ids if str(tok).strip()]
+        resolved_ids: list[str] = []
+        if any(tok.lower() == "all" for tok in raw_tokens):
+            resolved_ids = [c.clip_id for c in cur_manifest.clips]
+        else:
+            by_id = {c.clip_id: c.clip_id for c in cur_manifest.clips}
+            by_idx = {str(c.index): c.clip_id for c in cur_manifest.clips}
+            for tok in raw_tokens:
+                cid = by_id.get(tok) or by_idx.get(tok)
+                if cid and cid not in resolved_ids:
+                    resolved_ids.append(cid)
+        if not resolved_ids:
+            return cur_manifest
+        return scan_cut_segments(
+            cur_manifest,
+            store,
+            cfg,
+            run_id,
+            scan_ads=False,
+            scan_political=True,
+            clip_ids=resolved_ids,
+        )
 
     for st_name in ALL_STAGES[1:]:
         if st_name not in target_stages:
             continue
+        if st_name == "render":
+            manifest = _maybe_run_clip_desensitize(manifest)
         _mark_stage(manifest, store, st_name, "running", "执行中...")
         t0 = time.monotonic()
         try:
@@ -204,6 +436,7 @@ def run_pipeline(
             )
             raise
 
+    manifest = _maybe_run_clip_desensitize(manifest)
     return manifest, store
 
 
@@ -217,6 +450,8 @@ def run_existing_project_stages(
     text_model: str | None = None,
     multimodal_model: str | None = None,
     cancel_token: JobCancelToken | None = None,
+    scan_ads: bool | None = None,
+    scan_political: bool | None = None,
 ) -> ProjectManifest:
     cfg = _apply_model_overrides(load_editorial_config(config_path), text_model, multimodal_model)
     store = ProjectStore(work_dir)
@@ -246,12 +481,29 @@ def run_existing_project_stages(
                     pass
             return m
 
+        def _run_scan_cuts_existing(m: ProjectManifest) -> ProjectManifest:
+            updated_m = scan_cut_segments(
+                m,
+                store,
+                cfg,
+                run_id,
+                scan_ads=resolve_scan_flags(m)[0] if scan_ads is None else scan_ads,
+                scan_political=resolve_scan_flags(m)[1] if scan_political is None else scan_political,
+            )
+            try:
+                from .analyze import ensure_video_metadata
+
+                ensure_video_metadata(updated_m, store, cfg, run_id)
+            except Exception as exc:
+                store.log(f"[pipeline] 扫描后自动补全中文元数据跳过: {exc}")
+            return updated_m
+
         stage_runners: dict[str, Any] = {
             "signals": lambda m: run_signals_stage(m, store, run_id),
             "analyze": lambda m: run_analyze_stage(m, store, cfg, run_id),
             "verify_and_plan": lambda m: run_verify_and_plan_stage(m, store, cfg, run_id),
             "replan_remix": _run_replan_remix,
-            "scan_cuts": lambda m: scan_cut_segments(m, store, cfg, run_id, scan_ads=True, scan_political=True),
+            "scan_cuts": _run_scan_cuts_existing,
             "render": lambda m: run_render_stage(
                 m, store, cfg, run_id, force=force_render, render_targets=render_targets
             ),
@@ -439,6 +691,8 @@ def reset_project_strategy(
     manifest.primary_topics = []
     manifest.metadata.chapter_audits = []
     manifest.topic_map = []
+    manifest.speakers = []
+    manifest.speaker_turns = []
     manifest.suppressed_hot_topics = []
     manifest.candidates = []
     manifest.clips = []
@@ -484,11 +738,14 @@ def reset_project_strategy(
         if def_sens in ("strict", "balanced", "loose"):
             manifest.clean_cut.sensitivity = def_sens  # type: ignore[assignment]
         def_action = str(cf_cfg.get("political_action") or "").strip().lower()
-        if def_action in ("auto", "delete", "mask", "precise_mask"):
+        if def_action in ("auto", "delete", "mask", "precise_mask", "substitute"):
             manifest.clean_cut.political_action = def_action  # type: ignore[assignment]
+        manifest.clean_cut.global_replace_enabled = bool(cf_cfg.get("global_replace_enabled", False))
     except Exception:
         pass
     manifest.clean_cut.scanned_at = None
+    manifest.clean_cut.ads_scanned_at = None
+    manifest.clean_cut.political_scanned_at = None
     manifest.clean_cut.render_hash = ""
     if delete_rendered_files:
         manifest.clean_cut.output_file = None
