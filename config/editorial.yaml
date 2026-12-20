@@ -141,6 +141,7 @@ navigation:
   screen_layout: portrait
   color_scheme: tiffany
   custom_accent: '#0ABAB5'
+  progress_bar: global
 content_filter:
   cut_ads: true
   cut_political_sensitive: true

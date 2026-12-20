@@ -780,6 +780,7 @@ class UpdateNavigationConfigRequest(BaseModel):
     screen_layout: str | None = None
     color_scheme: str | None = None
     custom_accent: str | None = None
+    progress_bar: str | None = None
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -3695,6 +3696,11 @@ def put_navigation_config(req: UpdateNavigationConfigRequest):
         if not norm:
             raise HTTPException(status_code=400, detail=f"自定义颜色格式无效（需 #RRGGBB）: {req.custom_accent}")
         nav["custom_accent"] = norm
+    if req.progress_bar is not None:
+        pb = str(req.progress_bar).strip().lower()
+        if pb not in ("off", "segment", "global"):
+            raise HTTPException(status_code=400, detail=f"未知进度条模式: {req.progress_bar}")
+        nav["progress_bar"] = pb
     save_editorial_config(cfg)
     return {
         "saved": True,

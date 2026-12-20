@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -36,6 +37,7 @@ from ..crop import (
 )
 from ..models import BlurRegion, ClipItem, CropRect, CutSegment, ProjectManifest
 from ..pipeline.content_filter import (
+    _ass_ts_to_seconds,
     build_masked_ass_file,
     compute_clean_cut_render_hash,
     describe_applied_filter,
@@ -108,6 +110,9 @@ NAV_COLOR_PRESETS: dict[str, dict[str, Any]] = {
     "emerald": {"label": "翡翠绿", "hex": "#10B981", "rgb": (16, 185, 129)},
     "violet": {"label": "紫罗兰", "hex": "#8B5CF6", "rgb": (139, 92, 246)},
 }
+PROGRESS_BAR_MODES = ("off", "segment", "global")
+PROGRESS_BAR_DEFAULT = "global"
+NAV_PNG_OVERLAY_TAIL = ";[vbase][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]"
 
 
 def _normalize_hex_color(raw: str | None) -> str | None:
@@ -154,6 +159,9 @@ def resolve_navigation_settings(cfg: dict[str, Any] | None = None) -> dict[str, 
     if scheme not in NAV_COLOR_PRESETS and scheme != "custom":
         scheme = "tiffany"
     custom_accent = _normalize_hex_color(nav.get("custom_accent")) or "#0ABAB5"
+    progress_bar = str(nav.get("progress_bar") or PROGRESS_BAR_DEFAULT).strip().lower()
+    if progress_bar not in PROGRESS_BAR_MODES:
+        progress_bar = PROGRESS_BAR_DEFAULT
     return {
         "style": base_style,
         "remix_style": remix_style,
@@ -161,6 +169,7 @@ def resolve_navigation_settings(cfg: dict[str, Any] | None = None) -> dict[str, 
         "screen_layout": screen_layout,
         "color_scheme": scheme,
         "custom_accent": custom_accent,
+        "progress_bar": progress_bar,
     }
 
 
@@ -976,6 +985,8 @@ def _render_masked_span(
     overlay_png: Path | None = None,
     crop_vf: str = "",
     static_blur_regions: list[BlurRegion] | None = None,
+    progress_tail: str = "",
+    progress_inputs: list[str] | None = None,
 ) -> tuple[bool, str, str]:
     """Apply local visual box blur and/or fixed-region blur and/or burn redacted ASS onto clean video."""
     start_s = max(0.0, float(span_start))
@@ -1035,6 +1046,7 @@ def _render_masked_span(
 
     use_overlay = overlay_png is not None and overlay_png.is_file()
     v_parts: list[str] = []
+    pb_tail = progress_tail or NAV_PNG_OVERLAY_TAIL
     if crop_vf:
         v_parts.append(crop_vf.strip(", "))
     if use_ass and masked_ass_path is not None:
@@ -1045,9 +1057,9 @@ def _render_masked_span(
         v_parts.append(vf_extra.strip(", "))
     if use_overlay:
         if v_parts:
-            v_tail = f"{v_in_label}{','.join(v_parts)}[vbase];[vbase][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]"
+            v_tail = f"{v_in_label}{','.join(v_parts)}[vbase]{pb_tail}"
         else:
-            v_tail = f"{v_in_label}[1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]"
+            v_tail = f"{v_in_label}null[vbase]{pb_tail}"
     else:
         v_parts.append("format=yuv420p")
         v_tail = f"{v_in_label}{','.join(v_parts)}[vout]"
@@ -1090,6 +1102,8 @@ def _render_masked_span(
     base.extend(["-i", str(video_input)])
     if use_overlay and overlay_png is not None:
         base.extend(["-i", str(overlay_png)])
+    if progress_inputs:
+        base.extend(progress_inputs)
     base.extend(
         [
             "-t",
@@ -1117,6 +1131,889 @@ def _render_masked_span(
     return _run_ffmpeg_encode(cmd_vt, cmd_x264, use_vt)
 
 
+def _probe_video_encode_params(media_path: Path) -> dict[str, Any] | None:
+    """Probe H.264 stream encoding & container parameters for smart-render alignment."""
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=index,codec_type,codec_name,profile,level,pix_fmt,width,height,"
+                "r_frame_rate,avg_frame_rate,time_base,bit_rate,color_space,color_transfer,"
+                "color_primaries,color_range,sample_aspect_ratio,has_b_frames,duration:"
+                "stream_tags=encoder:format=duration",
+                "-of",
+                "json",
+                str(media_path),
+            ],
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        data = json.loads(raw)
+    except Exception:
+        return None
+
+    streams = data.get("streams") or []
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    if len(v_streams) != 1:
+        return None
+    v = v_streams[0]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+
+    def _parse_rate(rate_str: Any) -> float:
+        s = str(rate_str or "").strip()
+        if "/" in s:
+            num_s, den_s = s.split("/", 1)
+            try:
+                num, den = float(num_s), float(den_s)
+                if den > 0 and num > 0:
+                    return num / den
+            except ValueError:
+                return 0.0
+        try:
+            val = float(s)
+            return val if val > 0 else 0.0
+        except ValueError:
+            return 0.0
+
+    r_rate = str(v.get("r_frame_rate") or "").strip()
+    fps = _parse_rate(r_rate) or _parse_rate(v.get("avg_frame_rate"))
+    if fps <= 0:
+        return None
+    if not r_rate or "/" not in r_rate or _parse_rate(r_rate) <= 0:
+        r_rate = f"{fps:.6f}"
+
+    tb_str = str(v.get("time_base") or "").strip()
+    tb_den = 0
+    if tb_str.startswith("1/"):
+        try:
+            tb_den = int(tb_str.split("/", 1)[1])
+        except ValueError:
+            tb_den = 0
+    if tb_den <= 0:
+        return None
+
+    try:
+        width = int(v.get("width") or 0)
+        height = int(v.get("height") or 0)
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+
+    try:
+        level_val: int | None = int(v["level"]) if v.get("level") is not None else None
+    except (TypeError, ValueError):
+        level_val = None
+    try:
+        has_b_frames = int(v.get("has_b_frames") or 0)
+    except (TypeError, ValueError):
+        has_b_frames = 0
+
+    sar = str(v.get("sample_aspect_ratio") or "").strip()
+    if not sar or sar in ("0:1", "N/A", "unknown"):
+        sar = "1:1"
+
+    dur = 0.0
+    for cand in (v.get("duration"), (data.get("format") or {}).get("duration")):
+        try:
+            val = float(cand)
+            if val > 0:
+                dur = val
+                break
+        except (TypeError, ValueError):
+            continue
+
+    tags = v.get("tags") or {}
+    return {
+        "codec_name": str(v.get("codec_name") or "").strip().lower(),
+        "pix_fmt": str(v.get("pix_fmt") or "").strip().lower(),
+        "width": width,
+        "height": height,
+        "profile": str(v.get("profile") or "").strip(),
+        "level": level_val,
+        "r_frame_rate": r_rate,
+        "fps": fps,
+        "tb_den": tb_den,
+        "has_b_frames": has_b_frames,
+        "encoder": str(tags.get("encoder") or "").strip(),
+        "sar": sar,
+        "duration": dur,
+        "has_audio": len(a_streams) > 0,
+        "color_space": str(v.get("color_space") or "").strip(),
+        "color_transfer": str(v.get("color_transfer") or "").strip(),
+        "color_primaries": str(v.get("color_primaries") or "").strip(),
+        "color_range": str(v.get("color_range") or "").strip(),
+    }
+
+
+def _probe_video_keyframes(media_path: Path, fps_hint: float) -> tuple[list[dict[str, Any]], int, float]:
+    """Probe video stream packet indices and keyframe PTS/DTS timestamps."""
+    raw = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,dts_time,flags",
+            "-of",
+            "csv=p=0",
+            str(media_path),
+        ],
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    keyframes: list[dict[str, Any]] = []
+    total_v_pkts = 0
+    max_pts = -1.0
+    for ln in raw.splitlines():
+        if not ln.strip():
+            continue
+        flds = ln.split(",")
+        pkt_idx = total_v_pkts
+        total_v_pkts += 1
+        pts_raw = flds[0].strip() if len(flds) >= 1 else ""
+        dts_raw = flds[1].strip() if len(flds) >= 2 else ""
+        flags = flds[2].strip() if len(flds) >= 3 else ""
+        if not pts_raw or pts_raw == "N/A":
+            continue
+        try:
+            pts = float(pts_raw)
+        except ValueError:
+            continue
+        if pts > max_pts:
+            max_pts = pts
+        dts: float | None = None
+        if dts_raw and dts_raw != "N/A":
+            try:
+                dts = float(dts_raw)
+            except ValueError:
+                dts = None
+        if "K" in flags:
+            if not keyframes or pts >= keyframes[-1]["pts"]:
+                keyframes.append({"pkt_idx": pkt_idx, "pts": pts, "dts": dts})
+
+    if not keyframes or total_v_pkts <= 0 or max_pts < 0:
+        raise RuntimeError("No valid video keyframes found")
+    video_end_s = max_pts + (1.0 / max(1.0, float(fps_hint)))
+    return keyframes, total_v_pkts, video_end_s
+
+
+def _expand_dirty_intervals_with_ass(
+    dirty_spans: list[tuple[float, float]],
+    masked_ass_path: Path | None,
+    *,
+    pad_s: float = 0.5,
+) -> list[tuple[float, float]]:
+    """Expand dirty intervals with padding and overlapping ASS dialogue cue windows."""
+    clean_dirty = [(float(s), float(e)) for s, e in dirty_spans if float(e) > float(s)]
+    if not clean_dirty:
+        return []
+    expanded: list[tuple[float, float]] = [
+        (max(0.0, s - pad_s), e + pad_s) for s, e in clean_dirty
+    ]
+    if masked_ass_path is not None and masked_ass_path.is_file():
+        try:
+            lines = masked_ass_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            lines = []
+        for ln in lines:
+            if not ln.startswith("Dialogue:"):
+                continue
+            parts = ln[9:].split(",", 9)
+            if len(parts) < 10:
+                continue
+            ev_s = _ass_ts_to_seconds(parts[1])
+            ev_e = _ass_ts_to_seconds(parts[2])
+            if ev_e <= ev_s:
+                continue
+            for ms, me in clean_dirty:
+                if ev_e >= ms - 0.1 and ev_s <= me + 0.1:
+                    expanded.append((max(0.0, ev_s - 0.1), ev_e + 0.1))
+    return merge_spans(expanded, max_gap_s=2.0)
+
+
+def _plan_smart_video_pieces(
+    keep_spans: list[tuple[float, float]],
+    dirty_spans: list[tuple[float, float]],
+    keyframes: list[dict[str, Any]],
+    total_v_pkts: int,
+    video_end_s: float,
+    mask_spans: list[tuple[float, float]] | None,
+    visual_mask_regions: list[dict[str, Any]] | None,
+    *,
+    min_copy_piece_s: float = 3.0,
+) -> tuple[list[dict[str, Any]], list[tuple[float, float]], list[float]]:
+    """Partition keep_spans into keyframe-aligned copy pieces and local re-encode pieces."""
+    first_kf_pts = keyframes[0]["pts"]
+    pieces_all: list[dict[str, Any]] = []
+    effective_keep_spans: list[tuple[float, float]] = []
+    seam_times: list[float] = []
+    out_t = 0.0
+
+    for keep_idx, (ks, ke) in enumerate(keep_spans):
+        ks_f = float(ks)
+        eff_ks = max(ks_f, first_kf_pts) if ks_f <= first_kf_pts + 0.05 else max(0.0, ks_f)
+        eff_ke = min(float(ke), video_end_s)
+        if eff_ke - eff_ks < 0.1:
+            continue
+
+        local_dirty = merge_spans(
+            [
+                (max(eff_ks, float(ds)), min(eff_ke, float(de)))
+                for ds, de in dirty_spans
+                if min(eff_ke, float(de)) > max(eff_ks, float(ds))
+            ],
+            max_gap_s=0.05,
+        )
+        clean_gaps = subtract_cut_intervals(eff_ks, eff_ke, local_dirty, min_keep_s=0.05)
+
+        copy_pieces: list[dict[str, Any]] = []
+        for g_s, g_e in clean_gaps:
+            ka_i: int | None = None
+            if g_s <= first_kf_pts + 0.002:
+                ka_i = 0
+            else:
+                for i, kf in enumerate(keyframes):
+                    if kf["pts"] >= g_s - 0.002:
+                        ka_i = i
+                        break
+            if ka_i is None:
+                continue
+            ka = keyframes[ka_i]
+            copy_start = ka["pts"]
+            if g_e >= video_end_s - 0.15:
+                copy_end = video_end_s
+                end_pkt_idx = total_v_pkts
+            else:
+                kb: dict[str, Any] | None = None
+                for kf in keyframes:
+                    if kf["pts"] <= g_e + 0.002:
+                        kb = kf
+                    else:
+                        break
+                if kb is None or kb["pkt_idx"] <= ka["pkt_idx"]:
+                    continue
+                copy_end = kb["pts"]
+                end_pkt_idx = kb["pkt_idx"]
+
+            v_count = end_pkt_idx - ka["pkt_idx"]
+            if v_count <= 0 or copy_end - copy_start < min_copy_piece_s:
+                continue
+
+            next_kf = keyframes[ka_i + 1] if ka_i + 1 < len(keyframes) else None
+            next_kf_t = (
+                (next_kf["dts"] if next_kf["dts"] is not None else next_kf["pts"])
+                if next_kf is not None
+                else None
+            )
+            copy_pieces.append(
+                {
+                    "kind": "copy",
+                    "start_s": copy_start,
+                    "end_s": copy_end,
+                    "start_pkt_idx": ka["pkt_idx"],
+                    "v_count": v_count,
+                    "seek_dts": ka["dts"] if ka["dts"] is not None else ka["pts"],
+                    "next_kf_t": next_kf_t,
+                    "is_first_pkt": ka["pkt_idx"] == 0,
+                    "keep_idx": keep_idx,
+                }
+            )
+
+        copy_pieces.sort(key=lambda p: p["start_s"])
+        keep_pieces: list[dict[str, Any]] = []
+        cur = eff_ks
+        for cp in copy_pieces:
+            if cp["start_s"] - cur >= 0.02:
+                r_s, r_e = cur, cp["start_s"]
+                keep_pieces.append(
+                    {
+                        "kind": "reencode",
+                        "start_s": r_s,
+                        "end_s": r_e,
+                        "need_text": _span_needs_mask(r_s, r_e, mask_spans),
+                        "need_vis": _span_needs_visual_mask(r_s, r_e, visual_mask_regions),
+                        "keep_idx": keep_idx,
+                    }
+                )
+            keep_pieces.append(cp)
+            cur = max(cur, cp["end_s"])
+        if eff_ke - cur >= 0.02:
+            r_s, r_e = cur, eff_ke
+            keep_pieces.append(
+                {
+                    "kind": "reencode",
+                    "start_s": r_s,
+                    "end_s": r_e,
+                    "need_text": _span_needs_mask(r_s, r_e, mask_spans),
+                    "need_vis": _span_needs_visual_mask(r_s, r_e, visual_mask_regions),
+                    "keep_idx": keep_idx,
+                }
+            )
+
+        if not keep_pieces:
+            continue
+        effective_keep_spans.append((eff_ks, eff_ke))
+        for piece in keep_pieces:
+            if pieces_all and (
+                pieces_all[-1]["kind"] != piece["kind"]
+                or pieces_all[-1]["keep_idx"] != piece["keep_idx"]
+            ):
+                seam_times.append(round(out_t, 3))
+            pieces_all.append(piece)
+            out_t += max(0.0, piece["end_s"] - piece["start_s"])
+
+    return pieces_all, effective_keep_spans, seam_times
+
+
+def _extract_smart_copy_piece(
+    source_video: Path,
+    piece: dict[str, Any],
+    out_mp4: Path,
+    tb_den: int,
+) -> tuple[bool, str]:
+    """Stream-copy a keyframe-aligned video-only segment from source_video."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    if not piece["is_first_pkt"]:
+        next_t = piece.get("next_kf_t")
+        gap = max(0.0, float(next_t) - float(piece["seek_dts"])) if next_t is not None else 0.1
+        seek_t = max(0.0, float(piece["seek_dts"]) + min(0.002, gap * 0.25))
+        cmd.extend(["-ss", f"{seek_t:.6f}"])
+    cmd.extend(
+        [
+            "-i",
+            str(source_video),
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            str(piece["v_count"]),
+            "-an",
+            "-c:v",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-video_track_timescale",
+            str(tb_den),
+            str(out_mp4),
+        ]
+    )
+    res = run_cancellable_subprocess(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size <= 256:
+        return False, (res.stderr or "copy piece failed")[-300:]
+
+    expected_dur = max(0.05, float(piece["end_s"]) - float(piece["start_s"]))
+    try:
+        dur_raw = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(out_mp4),
+            ],
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        ).strip()
+        actual_dur = float(dur_raw.splitlines()[0]) if dur_raw else 0.0
+    except Exception as exc:
+        return False, f"copy piece probe failed: {exc}"
+    if actual_dur <= 0 or abs(actual_dur - expected_dur) > max(0.3, 0.025 * expected_dur):
+        return False, f"copy piece duration mismatch: got {actual_dur:.3f}s, expected {expected_dur:.3f}s"
+    return True, ""
+
+
+def _render_smart_reencode_video_piece(
+    source_video: Path,
+    clean_video: Path | None,
+    piece: dict[str, Any],
+    masked_ass_path: Path | None,
+    visual_mask_regions: list[dict[str, Any]] | None,
+    src_params: dict[str, Any],
+    out_mp4: Path,
+    *,
+    use_vt: bool,
+) -> tuple[bool, str, str]:
+    """Re-encode only a masked or boundary video-only segment with matched H.264 parameters."""
+    r_s = max(0.0, float(piece["start_s"]))
+    r_e = max(r_s + 0.02, float(piece["end_s"]))
+    dur = r_e - r_s
+    use_ass = bool(
+        piece.get("need_text")
+        and clean_video is not None
+        and masked_ass_path is not None
+        and masked_ass_path.is_file()
+    )
+    video_input = clean_video if use_ass and clean_video is not None else source_video
+
+    vis_overlapping = (
+        [
+            r
+            for r in (visual_mask_regions or [])
+            if min(r_e, float(r.get("end_s", 0.0))) - max(r_s, float(r.get("start_s", 0.0))) > 0.05
+            and bool(r.get("boxes"))
+        ]
+        if piece.get("need_vis")
+        else []
+    )
+
+    v_prefix = ""
+    v_in_label = "[0:v]"
+    if vis_overlapping:
+        time_off = 0.0 if use_ass else r_s
+        v_prefix = _build_visual_blur_filter_chain(
+            v_in_label,
+            "[vvis]",
+            vis_overlapping,
+            src_params["width"],
+            src_params["height"],
+            time_offset=time_off,
+            span_start=r_s,
+            span_end=r_e,
+        )
+        v_in_label = "[vvis]"
+
+    v_parts: list[str] = []
+    if use_ass and masked_ass_path is not None:
+        escaped_ass = _escape_ass_filter_path(masked_ass_path)
+        v_parts.append(f"subtitles=filename='{escaped_ass}'")
+        v_parts.append("setpts=PTS-STARTPTS")
+    sar_val = str(src_params.get("sar") or "1:1").replace(":", "/")
+    v_parts.append(f"setsar={sar_val}")
+    v_parts.append("format=yuv420p")
+    v_tail = f"{v_in_label}{','.join(v_parts)}[vout]"
+    fc = f"{v_prefix};{v_tail}" if v_prefix else v_tail
+
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    base = ["ffmpeg", "-y", "-v", "error", "-ss", f"{r_s:.3f}"]
+    if use_ass:
+        base.append("-copyts")
+    base.extend(
+        [
+            "-i",
+            str(video_input),
+            "-t",
+            f"{dur:.3f}",
+            "-filter_complex",
+            fc,
+            "-map",
+            "[vout]",
+            "-an",
+            "-r",
+            str(src_params["r_frame_rate"]),
+            "-video_track_timescale",
+            str(src_params["tb_den"]),
+        ]
+    )
+
+    skip_vals = {"", "unknown", "reserved", "unspecified"}
+    for param_key, ff_flag in (
+        ("color_primaries", "-color_primaries"),
+        ("color_transfer", "-color_trc"),
+        ("color_space", "-colorspace"),
+        ("color_range", "-color_range"),
+    ):
+        cval = str(src_params.get(param_key) or "").strip()
+        if cval and cval.lower() not in skip_vals:
+            base.extend([ff_flag, cval])
+
+    prof_map = {
+        "high": "high",
+        "main": "main",
+        "baseline": "baseline",
+        "constrained baseline": "baseline",
+    }
+    prof_arg = prof_map.get(str(src_params.get("profile") or "").strip().lower())
+    lvl_int = src_params.get("level")
+    lvl_str = f"{lvl_int // 10}.{lvl_int % 10}" if isinstance(lvl_int, int) and lvl_int > 0 else None
+    vt_levels = {"1.3", "3.0", "3.1", "3.2", "4.0", "4.1", "4.2", "5.0", "5.1", "5.2"}
+
+    cmd_vt = list(base) + ["-c:v", "h264_videotoolbox", "-q:v", "60"]
+    if prof_arg:
+        cmd_vt.extend(["-profile:v", prof_arg])
+    if lvl_str and lvl_str in vt_levels:
+        cmd_vt.extend(["-level", lvl_str])
+    cmd_vt.append(str(out_mp4))
+
+    cmd_x264 = list(base) + ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+    if prof_arg:
+        cmd_x264.extend(["-profile:v", prof_arg])
+    if lvl_str:
+        cmd_x264.extend(["-level:v", lvl_str])
+    if src_params.get("has_b_frames") == 0:
+        cmd_x264.extend(["-bf", "0"])
+    cmd_x264.append(str(out_mp4))
+
+    prefer_vt = bool(use_vt) and ("x264" not in str(src_params.get("encoder") or "").lower())
+    return _run_ffmpeg_encode(cmd_vt, cmd_x264, prefer_vt)
+
+
+def _render_smart_audio_track(
+    audio_source: Path,
+    effective_keep_spans: list[tuple[float, float]],
+    audio_mask_spans: list[tuple[float, float]] | None,
+    out_m4a: Path,
+    *,
+    fade_ms: int,
+) -> tuple[bool, str]:
+    """Render one continuous AAC audio track across all keep_spans with mute+beep overlays."""
+    if not effective_keep_spans:
+        return False, "no keep spans for audio"
+    seg_chains: list[str] = []
+    seg_labels: list[str] = []
+    out_mutes_raw: list[tuple[float, float]] = []
+    out_offset = 0.0
+
+    for idx, (ks, ke) in enumerate(effective_keep_spans):
+        dur = max(0.05, float(ke) - float(ks))
+        fade_s = min(max(0.005, fade_ms / 1000.0), dur * 0.15)
+        fade_out_st = max(0.0, dur - fade_s)
+        lbl = f"[as{idx}]"
+        seg_chains.append(
+            f"[0:a]atrim=start={ks:.6f}:end={ke:.6f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={fade_s:.3f},afade=t=out:st={fade_out_st:.3f}:d={fade_s:.3f}{lbl}"
+        )
+        seg_labels.append(lbl)
+        for ms, me in (audio_mask_spans or []):
+            os_t = max(float(ks), float(ms))
+            oe_t = min(float(ke), float(me))
+            if oe_t - os_t > 0.02:
+                out_mutes_raw.append((out_offset + (os_t - float(ks)), out_offset + (oe_t - float(ks))))
+        out_offset += dur
+
+    total_dur = max(0.05, out_offset)
+    if len(seg_labels) > 1:
+        seg_chains.append(f"{''.join(seg_labels)}concat=n={len(seg_labels)}:v=0:a=1[acat]")
+        base_lbl = "[acat]"
+    else:
+        base_lbl = seg_labels[0]
+
+    out_mutes = merge_spans(
+        [(round(max(0.0, s), 3), round(min(total_dur, e), 3)) for s, e in out_mutes_raw if e - s > 0.02],
+        max_gap_s=0.05,
+    )
+    if out_mutes:
+        cond = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in out_mutes)
+        seg_chains.append(f"{base_lbl}volume=0:enable='{cond}'[amuted]")
+        if len(out_mutes) <= 32:
+            beep_labels: list[str] = []
+            for j, (ms, me) in enumerate(out_mutes):
+                d = max(0.05, me - ms)
+                delay_ms = max(0, int(round(ms * 1000)))
+                blbl = f"[bp{j}]"
+                seg_chains.append(
+                    f"sine=frequency=880:sample_rate=44100:duration={d:.3f},"
+                    f"aformat=channel_layouts=stereo,volume=0.12,adelay={delay_ms}:all=1{blbl}"
+                )
+                beep_labels.append(blbl)
+            mix_inputs = "[amuted]" + "".join(beep_labels)
+            seg_chains.append(
+                f"{mix_inputs}amix=inputs={1 + len(beep_labels)}:duration=first:dropout_transition=0:normalize=0[aout]"
+            )
+        else:
+            seg_chains.append(
+                f"sine=frequency=880:sample_rate=44100:duration={total_dur:.3f},"
+                f"aformat=channel_layouts=stereo,volume='if(gt({cond},0),0.12,0)':eval=frame[abeep]"
+            )
+            seg_chains.append("[amuted][abeep]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
+    else:
+        seg_chains.append(f"{base_lbl}anull[aout]")
+
+    out_m4a.parent.mkdir(parents=True, exist_ok=True)
+    res = run_cancellable_subprocess(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(audio_source),
+            "-filter_complex",
+            ";".join(seg_chains),
+            "-map",
+            "[aout]",
+            "-vn",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(out_m4a),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not out_m4a.is_file() or out_m4a.stat().st_size <= 256:
+        return False, (res.stderr or "smart audio failed")[-400:]
+    return True, ""
+
+
+def _verify_smart_hybrid_output(
+    out_path: Path,
+    expected_dur: float,
+    has_audio: bool,
+    seam_times: list[float],
+) -> tuple[bool, str]:
+    """Verify muxed output duration, A/V sync, and zero decode errors across piece seams."""
+    if not out_path.is_file() or out_path.stat().st_size <= 1024:
+        return False, "output file missing or too small"
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "json",
+                str(out_path),
+            ],
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        streams = json.loads(raw).get("streams") or []
+    except Exception as exc:
+        return False, f"ffprobe failed: {exc}"
+
+    v_dur = next((float(s["duration"]) for s in streams if s.get("codec_type") == "video" and s.get("duration")), 0.0)
+    a_dur = next((float(s["duration"]) for s in streams if s.get("codec_type") == "audio" and s.get("duration")), 0.0)
+    if v_dur <= 0:
+        return False, "missing video stream duration"
+    if abs(v_dur - expected_dur) > max(0.5, 0.005 * expected_dur):
+        return False, f"video duration mismatch: got {v_dur:.3f}s, expected {expected_dur:.3f}s"
+    if has_audio:
+        if a_dur <= 0:
+            return False, "missing audio stream duration"
+        if abs(a_dur - v_dur) > 0.45:
+            return False, f"A/V duration mismatch: v={v_dur:.3f}s, a={a_dur:.3f}s"
+
+    uniq_seams = sorted({round(t, 3) for t in seam_times if t > 0})
+    if len(uniq_seams) > 12:
+        step = len(uniq_seams) / 12.0
+        uniq_seams = [uniq_seams[int(i * step)] for i in range(12)]
+    for t in uniq_seams:
+        check_cancelled()
+        ss_t = max(0.0, t - 0.5)
+        res = run_cancellable_subprocess(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-ss",
+                f"{ss_t:.3f}",
+                "-i",
+                str(out_path),
+                "-t",
+                "1.5",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0 or (res.stderr or "").strip():
+            return False, f"seam decode check failed at {t:.2f}s: {(res.stderr or 'rc=' + str(res.returncode))[:240]}"
+    return True, ""
+
+
+def _render_smart_hybrid_video(
+    source_video: Path,
+    keep_spans: list[tuple[float, float]],
+    out_path: Path,
+    *,
+    fade_ms: int,
+    use_vt: bool,
+    tmp_dir: Path,
+    log_fn: Any = None,
+    clean_video: Path | None = None,
+    masked_ass_path: Path | None = None,
+    audio_mask_spans: list[tuple[float, float]] | None = None,
+    mask_spans: list[tuple[float, float]] | None = None,
+    visual_mask_regions: list[dict[str, Any]] | None = None,
+    smart_min_total_s: float = 60.0,
+    smart_min_copy_s: float = 20.0,
+    smart_min_copy_piece_s: float = 3.0,
+    smart_max_reencode_ratio: float = 0.50,
+) -> tuple[bool, str, str]:
+    """Keyframe-aligned stream-copy for untouched spans + local re-encode for masked spans."""
+    src_params = _probe_video_encode_params(source_video)
+    if src_params is None:
+        return False, "skipped", "无法读取源视频编码参数"
+    if src_params["codec_name"] != "h264" or src_params["pix_fmt"] != "yuv420p":
+        return False, "skipped", f"源视频编码不支持局部拼接 ({src_params['codec_name']}/{src_params['pix_fmt']})"
+
+    has_text_mask = bool(
+        clean_video is not None
+        and masked_ass_path is not None
+        and masked_ass_path.is_file()
+        and any(_span_needs_mask(ks, ke, mask_spans) for ks, ke in keep_spans)
+    )
+    if has_text_mask:
+        if clean_video is None or not clean_video.is_file():
+            return False, "skipped", "缺少无字幕原片"
+        clean_params = _probe_video_encode_params(clean_video)
+        if clean_params is None:
+            return False, "skipped", "无法读取无字幕原片编码参数"
+        if (
+            clean_params["width"] != src_params["width"]
+            or clean_params["height"] != src_params["height"]
+            or abs(clean_params["fps"] - src_params["fps"]) > 0.05
+            or (
+                clean_params["duration"] > 0
+                and src_params["duration"] > 0
+                and abs(clean_params["duration"] - src_params["duration"]) > 1.5
+            )
+        ):
+            return False, "skipped", "无字幕原片与渲染视频参数或时长不一致"
+
+    total_kept_dur = sum(max(0.0, float(e) - float(s)) for s, e in keep_spans)
+    if total_kept_dur < smart_min_total_s:
+        return False, "skipped", f"保留总时长 {total_kept_dur:.1f}s 低于阈值 {smart_min_total_s:.1f}s"
+
+    raw_dirty: list[tuple[float, float]] = []
+    if has_text_mask and mask_spans:
+        raw_dirty.extend((float(s), float(e)) for s, e in mask_spans if float(e) > float(s))
+    for r in (visual_mask_regions or []):
+        if r.get("boxes") and float(r.get("end_s", 0.0)) > float(r.get("start_s", 0.0)):
+            raw_dirty.append((float(r["start_s"]), float(r["end_s"])))
+    dirty_spans = _expand_dirty_intervals_with_ass(
+        raw_dirty,
+        masked_ass_path if has_text_mask else None,
+        pad_s=0.5,
+    )
+
+    try:
+        keyframes, total_v_pkts, video_end_s = _probe_video_keyframes(source_video, src_params["fps"])
+    except Exception as exc:
+        return False, "skipped", f"关键帧探测失败: {exc}"
+
+    pieces, eff_keep_spans, seam_times = _plan_smart_video_pieces(
+        keep_spans,
+        dirty_spans,
+        keyframes,
+        total_v_pkts,
+        video_end_s,
+        mask_spans,
+        visual_mask_regions,
+        min_copy_piece_s=smart_min_copy_piece_s,
+    )
+    if not pieces or not eff_keep_spans:
+        return False, "skipped", "无有效分段计划"
+
+    copy_pieces = [p for p in pieces if p["kind"] == "copy"]
+    reenc_pieces = [p for p in pieces if p["kind"] == "reencode"]
+    if not copy_pieces or not reenc_pieces:
+        return False, "skipped", "无需混合局部重编（缺少复制段或重编段）"
+
+    copy_dur = sum(p["end_s"] - p["start_s"] for p in copy_pieces)
+    reenc_dur = sum(p["end_s"] - p["start_s"] for p in reenc_pieces)
+    eff_total_dur = max(0.1, sum(e - s for s, e in eff_keep_spans))
+    if copy_dur < smart_min_copy_s:
+        return False, "skipped", f"可无损复制时长 {copy_dur:.1f}s 低于阈值 {smart_min_copy_s:.1f}s"
+    if (reenc_dur / eff_total_dur) > smart_max_reencode_ratio:
+        return False, "skipped", f"重编占比 {reenc_dur / eff_total_dur:.1%} 超过上限 {smart_max_reencode_ratio:.0%}"
+
+    if log_fn:
+        log_fn(
+            f"[render] 智能局部重编计划: 无损复制 {len(copy_pieces)} 段 ({copy_dur:.1f}s) "
+            f"+ 局部重编 {len(reenc_pieces)} 段 ({reenc_dur:.1f}s)，音频整轨重编"
+        )
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    work_sub = tmp_dir / f"smart_{uuid.uuid4().hex[:6]}"
+    work_sub.mkdir(parents=True, exist_ok=True)
+    reenc_encoder = "h264_videotoolbox" if use_vt else "libx264"
+
+    try:
+        piece_files: list[Path] = []
+        for idx, piece in enumerate(pieces):
+            check_cancelled()
+            p_mp4 = work_sub / f"piece_{idx:04d}_{piece['kind']}.mp4"
+            if piece["kind"] == "copy":
+                ok_p, err_p = _extract_smart_copy_piece(source_video, piece, p_mp4, src_params["tb_den"])
+                if not ok_p:
+                    return False, "fallback", err_p
+            else:
+                ok_p, enc_used, err_p = _render_smart_reencode_video_piece(
+                    source_video,
+                    clean_video,
+                    piece,
+                    masked_ass_path,
+                    visual_mask_regions,
+                    src_params,
+                    p_mp4,
+                    use_vt=use_vt,
+                )
+                if not ok_p:
+                    return False, "fallback", err_p
+                reenc_encoder = enc_used
+            piece_files.append(p_mp4)
+
+        audio_m4a: Path | None = None
+        if src_params["has_audio"]:
+            check_cancelled()
+            audio_m4a = work_sub / "smart_audio.m4a"
+            ok_a, err_a = _render_smart_audio_track(
+                source_video,
+                eff_keep_spans,
+                audio_mask_spans,
+                audio_m4a,
+                fade_ms=fade_ms,
+            )
+            if not ok_a:
+                return False, "fallback", err_a
+
+        v_list = work_sub / "v_list.txt"
+        v_list.write_text(
+            "\n".join(_format_concat_file_entry(p, work_sub) for p in piece_files) + "\n",
+            encoding="utf-8",
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        mux_cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(v_list)]
+        if audio_m4a is not None:
+            mux_cmd.extend(["-i", str(audio_m4a), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy"])
+        else:
+            mux_cmd.extend(["-map", "0:v:0", "-an", "-c:v", "copy"])
+        mux_cmd.extend(["-movflags", "+faststart", str(out_path)])
+
+        r_mux = run_cancellable_subprocess(mux_cmd, capture_output=True, text=True)
+        if r_mux.returncode != 0:
+            out_path.unlink(missing_ok=True)
+            return False, "fallback", (r_mux.stderr or "smart mux failed")[-300:]
+
+        ok_ver, err_ver = _verify_smart_hybrid_output(
+            out_path,
+            eff_total_dur,
+            bool(src_params["has_audio"]),
+            seam_times,
+        )
+        if not ok_ver:
+            out_path.unlink(missing_ok=True)
+            return False, "fallback", err_ver
+
+        return True, f"smart_copy+{reenc_encoder}", ""
+    finally:
+        shutil.rmtree(work_sub, ignore_errors=True)
+
+
 def _render_multi_span_video(
     source_video: Path,
     keep_spans: list[tuple[float, float]],
@@ -1137,6 +2034,11 @@ def _render_multi_span_video(
     static_blur_regions: list[BlurRegion] | None = None,
     vf_extra: str = "",
     overlay_png: Path | None = None,
+    smart_render: bool = False,
+    smart_min_total_s: float = 60.0,
+    smart_min_copy_s: float = 20.0,
+    smart_min_copy_piece_s: float = 3.0,
+    smart_max_reencode_ratio: float = 0.50,
 ) -> tuple[bool, str, str]:
     """Render kept time intervals into out_path (precise stream-copy or VT re-encode + concat)."""
     if not keep_spans:
@@ -1166,6 +2068,37 @@ def _render_multi_span_video(
         except Exception as exc:
             if log_fn:
                 log_fn(f"[render] 极速无损剪切降级为硬件重编码: {str(exc)[:140]}")
+
+    if (
+        smart_render
+        and (has_text_masked_part or has_vis_masked_part)
+        and not crop_vf
+        and not has_static_blur
+        and not vf_extra
+        and not use_overlay
+    ):
+        ok_smart, enc_smart, err_smart = _render_smart_hybrid_video(
+            source_video,
+            keep_spans,
+            out_path,
+            fade_ms=fade_ms,
+            use_vt=use_vt,
+            tmp_dir=tmp_dir,
+            log_fn=log_fn,
+            clean_video=clean_video,
+            masked_ass_path=masked_ass_path,
+            audio_mask_spans=audio_mask_spans,
+            mask_spans=mask_spans,
+            visual_mask_regions=visual_mask_regions,
+            smart_min_total_s=smart_min_total_s,
+            smart_min_copy_s=smart_min_copy_s,
+            smart_min_copy_piece_s=smart_min_copy_piece_s,
+            smart_max_reencode_ratio=smart_max_reencode_ratio,
+        )
+        if ok_smart:
+            return True, enc_smart, ""
+        if enc_smart == "fallback" and log_fn:
+            log_fn(f"[render] 智能局部重编回退全量重编码: {err_smart[:160]}")
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
     part_files: list[Path] = []
@@ -3418,6 +4351,65 @@ def _truncate_text_to_width(
     return (s[:lo].rstrip() + ell) if lo > 0 else ell
 
 
+def _portrait_progress_geometry(*, width: int, video_y: int, enabled: bool) -> dict[str, float] | None:
+    """Track rect for the dynamic progress bar drawn directly under the portrait nav block."""
+    if not enabled:
+        return None
+    bar_h = max(6, int(round(width * 0.0074)))
+    pad_y = max(4, int(round(bar_h * 0.75)))
+    pad_x = max(14, int(round(width * 0.011)))
+    return {
+        "x": float(pad_x),
+        "y": float(video_y - 2 - pad_y - bar_h),
+        "w": float(max(1, width - 2 * pad_x)),
+        "h": float(bar_h),
+        "block_h": float(bar_h + 2 * pad_y),
+    }
+
+
+def build_progress_overlay(
+    geom: dict[str, float] | None,
+    *,
+    mode: str,
+    color_scheme: str,
+    custom_accent: str,
+    span_dur: float,
+    span_offset: float = 0.0,
+    total_dur: float = 0.0,
+    fps: float = 30.0,
+    bar_input_index: int = 2,
+) -> tuple[list[str], str]:
+    """Extra lavfi input + filter tail that fills the progress track over time.
+
+    The tail is appended to `main_label` and ends with the [vout] label. A track-sized accent
+    slab slides in from the left *under* the nav PNG, whose opaque band hides the part left of
+    the track; overlay evaluates x per frame, so the fill tracks t without relying on drawbox.
+    """
+    if not geom or mode not in ("segment", "global"):
+        return [], NAV_PNG_OVERLAY_TAIL
+    dur = max(0.2, float(span_dur))
+    if mode == "global" and total_dur > 0.0:
+        frac = f"clip(({max(0.0, float(span_offset)):.3f}+t)/{max(0.2, float(total_dur)):.3f},0,1)"
+    else:
+        frac = f"clip(t/{dur:.3f},0,1)"
+    r, g, b = resolve_nav_palette(color_scheme, custom_accent)["accent_rgb"]
+    slab_w = int(round(geom["w"]))
+    slab_h = int(round(geom["h"]))
+    x0 = geom["x"] - slab_w  # fully off-canvas at 0%, exactly on the track at 100%
+    inputs = [
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=0x{r:02X}{g:02X}{b:02X}:s={slab_w}x{slab_h}:d={dur:.3f}:r={max(1.0, float(fps)):.3f}",
+    ]
+    tail = (
+        ";[vbase]setpts=PTS-STARTPTS[vpb];"
+        f"[vpb][{bar_input_index}:v]overlay=x='{x0:.0f}+{slab_w}*{frac}':y={geom['y']:.0f}:eval=frame[vnav];"
+        "[vnav][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]"
+    )
+    return inputs, tail
+
+
 def compose_nav_bar_overlay_image(
     *,
     width: int,
@@ -3545,10 +4537,12 @@ def compose_portrait_frame_overlay_image(
     total_duration_text: str = "",
     color_scheme: str = "tiffany",
     custom_accent: str = "#0ABAB5",
+    progress_bar: str = "off",
 ) -> tuple[Image.Image, int, int]:
     """
     Render a 9:16 portrait editorial overlay:
-    - Top black band: main title + horizontal left-to-right navigation bar flush above the video window.
+    - Top black band: main title + horizontal left-to-right navigation bar flush above the video window,
+      optionally followed by a thin progress track that ffmpeg fills over time.
     - Middle band: transparent 16:9 video window.
     - Bottom black band: structured clip/segment metadata (active segment, guest/channel/date, duration, summary).
     Returns (overlay_rgba_image, video_y, video_h).
@@ -3584,6 +4578,7 @@ def compose_portrait_frame_overlay_image(
     # ── Horizontal Left-to-Right Navigation Bar flush above the video window ──
     clean_labels = [str(x or "").strip() or f"分段 {i + 1}" for i, x in enumerate(labels or [])]
     nav_block_h = 0
+    pb_block_h = 0
     clamped_active = 0
     if show_nav and clean_labels:
         n = len(clean_labels)
@@ -3593,10 +4588,26 @@ def compose_portrait_frame_overlay_image(
         row_gap = 8
         nav_pad_y = 10
         nav_block_h = n_rows * row_h + (n_rows - 1) * row_gap + nav_pad_y * 2
-        nav_y0 = video_y - nav_block_h - 2
+        pb_geom = _portrait_progress_geometry(
+            width=width, video_y=video_y, enabled=progress_bar in ("segment", "global")
+        )
+        pb_block_h = int(pb_geom["block_h"]) if pb_geom else 0
+        nav_y0 = video_y - nav_block_h - 2 - pb_block_h
 
         draw.rectangle([(0, nav_y0), (width, video_y - 2)], fill=(15, 20, 32, 255))
         draw.line([(0, nav_y0), (width, nav_y0)], fill=(58, 72, 96, 220), width=1)
+        if pb_geom:
+            tx0 = int(round(pb_geom["x"]))
+            ty0 = int(round(pb_geom["y"]))
+            tx1 = tx0 + int(round(pb_geom["w"]))
+            ty1 = ty0 + int(round(pb_geom["h"]))
+            # Transparent slot: the ffmpeg progress slab is layered underneath and shows through here.
+            draw.rectangle([(tx0, ty0), (tx1, ty1)], fill=(0, 0, 0, 0))
+            td.rectangle(
+                [(tx0, ty0), (tx1, ty1)],
+                outline=(255, 255, 255, 48),
+                width=1,
+            )
 
         per_row = n if n_rows == 1 else (n + 1) // 2
         nav_pad_x = max(14, int(round(width * 0.016)))
@@ -3675,7 +4686,7 @@ def compose_portrait_frame_overlay_image(
 
     # ── Top Black Band (above nav bar): Badge + Big Bold Main Title ──
     title_area_top = int(round(height * 0.075))
-    title_area_bottom = (video_y - nav_block_h - 18) if nav_block_h > 0 else (video_y - 24)
+    title_area_bottom = (video_y - nav_block_h - 18 - pb_block_h) if nav_block_h > 0 else (video_y - 24)
     cur_y = title_area_top
     if badge_text:
         badge_font = _load_cjk_font(max(24, int(round(width * 0.025))), weight="bold")
@@ -3893,10 +4904,12 @@ def _overlay_nav_bar_on_video(
     use_vt: bool,
     video_y: int | None = None,
     video_h: int | None = None,
+    progress_tail: str = "",
+    progress_inputs: list[str] | None = None,
 ) -> tuple[bool, str, str]:
     """Composite persistent navigation/layout PNG onto a video segment with uniform stream params."""
     vf_scale = _build_layout_vf(width, height, fps, video_y=video_y, video_h=video_h)
-    fc = f"[0:v]{vf_scale}[vbase];[vbase][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]"
+    fc = f"[0:v]{vf_scale}[vbase]{progress_tail or NAV_PNG_OVERLAY_TAIL}"
     base = [
         "ffmpeg",
         "-y",
@@ -3906,6 +4919,7 @@ def _overlay_nav_bar_on_video(
         str(src_mp4),
         "-i",
         str(nav_png),
+        *(progress_inputs or []),
         "-filter_complex",
         fc,
         "-map",
@@ -4208,6 +5222,19 @@ def _render_remix(
         entry_nav_indices = [None] * len(playable_entries)
         store.log("[render] Remix 仅含 1 个分段，自动隐藏顶部导航栏")
 
+    pb_mode = nav_settings["progress_bar"] if (is_portrait and effective_has_top_nav) else "off"
+    pb_geom: dict[str, float] | None = None
+    planned_total_s = 0.0
+    if pb_mode == "global":
+        # Mirror the encode loop below so the bar reaches 100% exactly at the end of the output.
+        last_plan_group: str | None = None
+        for plan_idx, (_, plan_it, plan_spans) in enumerate(playable_entries):
+            plan_group = remix_item_group_key(plan_it)
+            if has_title_card and should_insert_title_card(remix.card_mode, plan_idx, plan_group, last_plan_group):
+                planned_total_s += float(remix.card_duration_s)
+            last_plan_group = plan_group
+            planned_total_s += sum(max(0.5, e - s) for s, e in plan_spans)
+
     remix_disp_title = (remix.cover_title or remix.title or manifest.metadata.original_theme_zh or "高光混剪").strip()
     src_ch = (manifest.metadata.channel_zh or manifest.metadata.channel or "").strip()
     src_guest = (manifest.metadata.guest_zh or "").strip()
@@ -4248,9 +5275,13 @@ def _render_remix(
                     total_duration_text=remix_dur_txt,
                     color_scheme=nav_color_scheme,
                     custom_accent=nav_custom_accent,
+                    progress_bar=pb_mode,
                 )
                 ov_img.save(png_p, format="PNG")
                 nav_pngs.append(png_p)
+            pb_geom = _portrait_progress_geometry(
+                width=w, video_y=int(portrait_vid_y or 0), enabled=pb_mode in ("segment", "global")
+            )
         else:
             portrait_static_png = tmp_dir / "nav_portrait_static.png"
             single_it = playable_entries[0][1] if len(playable_entries) == 1 else None
@@ -4412,6 +5443,16 @@ def _render_remix(
         for part_i, (sub_s, sub_e) in enumerate(sub_spans):
             seg_mp4 = tmp_dir / f"seg_{idx + 1:02d}_{part_i + 1:02d}.mp4"
             dur = max(0.5, sub_e - sub_s)
+            pb_inputs, pb_tail = build_progress_overlay(
+                pb_geom,
+                mode=pb_mode,
+                color_scheme=nav_color_scheme,
+                custom_accent=nav_custom_accent,
+                span_dur=dur,
+                span_offset=cursor_s,
+                total_dur=planned_total_s,
+                fps=fps,
+            )
             vf_rmx = _build_layout_vf(
                 w,
                 h,
@@ -4443,6 +5484,8 @@ def _render_remix(
                     overlay_png=nav_png,
                     crop_vf=item_crop_vf,
                     static_blur_regions=item_blurs,
+                    progress_tail=pb_tail,
+                    progress_inputs=pb_inputs,
                 )
             else:
                 fade_s = min(0.03, dur * 0.15)
@@ -4451,7 +5494,7 @@ def _render_remix(
                 vf_rmx_full = f"{item_crop_vf},{vf_rmx}" if item_crop_vf else vf_rmx
 
                 if nav_png is not None and nav_png.is_file():
-                    fc_nav = f"[0:v]{vf_rmx_full}[vbase];[vbase][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]"
+                    fc_nav = f"[0:v]{vf_rmx_full}[vbase]{pb_tail}"
                     base = [
                         "ffmpeg",
                         "-y",
@@ -4463,6 +5506,7 @@ def _render_remix(
                         str(src_video),
                         "-i",
                         str(nav_png),
+                        *pb_inputs,
                         "-t",
                         f"{dur:.3f}",
                         "-filter_complex",
@@ -4855,6 +5899,18 @@ def _render_compilation(
     effective_has_top_nav = has_top_nav and len(nav_labels) > 1
     if has_top_nav and not effective_has_top_nav:
         store.log("[render] 切片精选集仅含 1 个分段，自动隐藏顶部导航栏")
+    pb_mode = nav_settings["progress_bar"] if (is_portrait and effective_has_top_nav) else "off"
+    pb_planned_durs: list[float] = []
+    if pb_mode != "off":
+        # Kept duration per clip, mirroring _render_single_clip's cut handling.
+        for plan_clip in enabled_clips:
+            plan_spans = resolve_clip_splice_spans(plan_clip)
+            plan_base = plan_spans if plan_spans is not None else [(plan_clip.start_s, plan_clip.end_s)]
+            plan_cuts = active_cuts if use_shared_full_ctx else get_clip_delete_spans(plan_clip, manifest, cfg)
+            plan_keep = apply_cuts_to_ordered_spans(plan_base, plan_cuts, min_keep_s=0.3)
+            pb_planned_durs.append(sum(max(0.0, e - s) for s, e in plan_keep))
+    planned_total_s = sum(pb_planned_durs) + (len(enabled_clips) * card_dur if has_title_card else 0.0)
+    comp_cursor_s = 0.0
     src_ch = (manifest.metadata.channel_zh or manifest.metadata.channel or "").strip()
     src_guest = (manifest.metadata.guest_zh or "").strip()
     comp_sub = "  ·  ".join(p for p in (src_ch, src_guest, published_date.strip()) if p)
@@ -4900,10 +5956,12 @@ def _render_compilation(
                 blur_regions=resolve_effective_blur_regions(manifest, clip),
             )
             concat_files.append(card_mp4)
+            comp_cursor_s += card_dur
 
         nav_png: Path | None = None
         portrait_vid_y: int | None = None
         portrait_vid_h: int | None = None
+        pb_geom: dict[str, float] | None = None
         if is_portrait:
             nav_png = tmp_dir / f"nav_portrait_{idx:02d}.png"
             ov_img, portrait_vid_y, portrait_vid_h = compose_portrait_frame_overlay_image(
@@ -4924,8 +5982,12 @@ def _render_compilation(
                 total_duration_text=_fmt_dur(est_dur_s),
                 color_scheme=nav_color_scheme,
                 custom_accent=nav_custom_accent,
+                progress_bar=pb_mode,
             )
             ov_img.save(nav_png, format="PNG")
+            pb_geom = _portrait_progress_geometry(
+                width=w, video_y=int(portrait_vid_y or 0), enabled=pb_mode in ("segment", "global")
+            )
         elif effective_has_top_nav:
             nav_png = tmp_dir / f"nav_{idx:02d}.png"
             compose_nav_bar_overlay_image(
@@ -5014,6 +6076,16 @@ def _render_compilation(
         # 3. Composite layout / navigation bar overlay when portrait or has_top_nav (standalone clip stays clean)
         if nav_png is not None:
             seg_mp4 = tmp_dir / f"seg_{idx:02d}.mp4"
+            pb_inputs, pb_tail = build_progress_overlay(
+                pb_geom,
+                mode=pb_mode,
+                color_scheme=nav_color_scheme,
+                custom_accent=nav_custom_accent,
+                span_dur=pb_planned_durs[idx - 1] if idx - 1 < len(pb_planned_durs) else est_dur_s,
+                span_offset=comp_cursor_s,
+                total_dur=planned_total_s,
+                fps=fps,
+            )
             ok_nav, _, err_nav = _overlay_nav_bar_on_video(
                 base_mp4,
                 nav_png,
@@ -5024,12 +6096,15 @@ def _render_compilation(
                 use_vt=use_vt,
                 video_y=portrait_vid_y if is_portrait else None,
                 video_h=portrait_vid_h if is_portrait else None,
+                progress_tail=pb_tail,
+                progress_inputs=pb_inputs,
             )
             if ok_nav and seg_mp4.exists():
                 concat_files.append(seg_mp4)
             else:
                 store.log(f"[render] 精选集分段 {clip.clip_id} 叠加导航/布局失败，回退原分段: {err_nav}")
                 concat_files.append(base_mp4)
+            comp_cursor_s += pb_planned_durs[idx - 1] if idx - 1 < len(pb_planned_durs) else 0.0
         else:
             bw, bh = _probe_video_wh(str(base_mp4), w, h)
             if (bw, bh) != (w, h):
@@ -5286,13 +6361,21 @@ def _render_clean_cut(
         and not proj_crop_vf
         and not proj_blurs
     )
+    allow_smart_render = (
+        (cc.cut_mode or "auto").lower() != "reencode"
+        and not precise_copy
+        and bool(mask_spans or visual_mask_regions)
+        and not proj_crop_vf
+        and not proj_blurs
+    )
+    mode_label = "极速无损" if precise_copy else ("智能局部重编" if allow_smart_render else "帧精准硬件重编")
     store.log(
         f"[render] 开始渲染全片净版: 生效 {len(active_segs)} 段（去广 {ad_cnt} / 删敏 {max(0, pol_del_cnt)} / 遮蔽替代 {pol_mask_cnt} [含画面模糊 {len(visual_mask_regions)}]，时长变化 -{saved_s:.1f}s），"
         f"{'统一替换=' + str(len(global_sub_spans)) + '段，' if global_sub_spans else ''}"
         f"{'裁剪=' + proj_crop_vf + '，' if proj_crop_vf else ''}"
         f"{'固定遮蔽=' + str(len(proj_blurs)) + '区，' if proj_blurs else ''}"
         f"{'直接剪接=' + str(len(proj_splice or [])) + '段，' if has_splice else ''}"
-        f"模式={'极速无损' if precise_copy else '帧精准硬件重编'}"
+        f"模式={mode_label}"
     )
 
     fade_ms = int(cfg.get("boundary", {}).get("audio_fade_ms", 25))
@@ -5314,6 +6397,7 @@ def _render_clean_cut(
         video_size=(src_w, src_h),
         crop_vf=proj_crop_vf,
         static_blur_regions=proj_blurs,
+        smart_render=allow_smart_render,
     )
     if not ok or not out_mp4.exists():
         store.log(f"[render] 全片净版渲染失败: {err}")

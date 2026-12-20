@@ -591,6 +591,7 @@ export interface NavColorPreset {
 
 export type NavStyleMode = "top_nav" | "both" | "title_card";
 export type ScreenLayoutMode = "portrait" | "landscape";
+export type ProgressBarMode = "off" | "segment" | "global";
 
 export interface NavigationConfig {
   style: NavStyleMode;
@@ -599,6 +600,7 @@ export interface NavigationConfig {
   screen_layout: ScreenLayoutMode;
   color_scheme: string;
   custom_accent: string;
+  progress_bar: ProgressBarMode;
   presets?: NavColorPreset[];
 }
 

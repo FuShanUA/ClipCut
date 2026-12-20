@@ -1138,6 +1138,31 @@ def test_bilibili_tags_are_normalized_and_metadata_error_is_diagnosed():
     assert "重试" in solution
 
 
+def test_bilibili_deleted_archive_is_diagnosed_and_loop_noise_filtered():
+    from clipcut.publish.publishers import _clean_diagnostic_tail, _diagnose_publish_failure
+
+    lines = [
+        ">>> ⚠️ 带原 cid 提交编辑失败: 接口返回错误代码：10010，信息：当前稿件已锁定，可能处于以下状态之一(审核锁定,用户删除)。",
+        "RuntimeError: Event loop is closed",
+        "<sys>:0: RuntimeWarning: coroutine '__clean.<locals>.__clean_task' was never awaited",
+        "RuntimeWarning: Enable tracemalloc to get the object allocation traceback",
+    ]
+    tail = _clean_diagnostic_tail(lines)
+    assert "10010" in tail
+    assert "Event loop is closed" not in tail
+    assert "tracemalloc" not in tail
+
+    code, summary, detail, solution = _diagnose_publish_failure(
+        "bilibili",
+        lines=lines,
+        last_stage="提交发布",
+        last_pct=99.0,
+    )
+    assert code == "archive_gone"
+    assert summary == "B站原稿件已删除或锁定"
+    assert "复位状态" in solution
+
+
 def test_publish_to_platforms_runs_in_parallel_and_streams_cr_progress(tmp_path: Path, monkeypatch):
     import sys
     import time
@@ -2611,6 +2636,90 @@ def test_compose_nav_bar_overlay_image_highlights_active_segment():
         active_index=11,
     )
     assert many.size[0] == 1280
+
+
+def test_portrait_progress_bar_track_and_drawbox_filter():
+    import numpy as np
+    from clipcut.render.renderer import (
+        _portrait_progress_geometry,
+        build_progress_overlay,
+        compose_portrait_frame_overlay_image,
+        resolve_navigation_settings,
+    )
+
+    labels = ["开场", "核心观点", "案例"]
+    common = dict(
+        width=1080,
+        height=1920,
+        title="进度条测试",
+        labels=labels,
+        active_index=1,
+        show_nav=True,
+        color_scheme="tiffany",
+    )
+    ov_off, vy_off, vh_off = compose_portrait_frame_overlay_image(progress_bar="off", **common)
+    ov_on, vy_on, vh_on = compose_portrait_frame_overlay_image(progress_bar="global", **common)
+
+    # Video window must not move; only the nav block shifts up to make room for the track.
+    assert (vy_on, vh_on) == (vy_off, vh_off)
+    geom = _portrait_progress_geometry(width=1080, video_y=vy_on, enabled=True)
+    assert geom is not None and geom["h"] >= 5
+    assert geom["y"] + geom["h"] < vy_on  # track sits fully inside the black band above the video
+
+    arr_off = np.asarray(ov_off)
+    arr_on = np.asarray(ov_on)
+    track_y = int(round(geom["y"] + geom["h"] / 2))
+    track_x = int(round(geom["x"] + geom["w"] / 2))
+    # Track is a transparent slot in the overlay (the fill is composited underneath by ffmpeg),
+    # framed by an opaque 1px outline; without the progress bar the same row is solid band.
+    assert int(arr_on[track_y, track_x, 3]) == 0
+    assert 0 < int(arr_on[int(round(geom["y"])), track_x, 3]) < 255  # faint outline over the slot
+    assert int(arr_on[int(round(geom["y"])) - 2, track_x, 3]) == 255  # band just above stays opaque
+    assert int(arr_off[track_y, track_x, 3]) == 255
+
+    # Nav block top edge moves up by exactly the reserved progress block height.
+    hairline = (58, 72, 96)
+    off_top = next(y for y in range(vy_off - 250, vy_off) if tuple(int(v) for v in arr_off[y, 5, :3]) == hairline)
+    on_top = next(y for y in range(vy_on - 250, vy_on) if tuple(int(v) for v in arr_on[y, 5, :3]) == hairline)
+    assert off_top - on_top == int(round(geom["block_h"]))
+
+    # Sliding-slab overlay: segment resets per span, global uses output offset/total.
+    seg_inputs, seg_tail = build_progress_overlay(
+        geom, mode="segment", color_scheme="tiffany", custom_accent="#0ABAB5", span_dur=10.0
+    )
+    slab_w = int(round(geom["w"]))
+    assert seg_inputs[:3] == ["-f", "lavfi", "-i"]
+    assert f"s={slab_w}x{int(round(geom['h']))}:d=10.000" in seg_inputs[3]
+    assert seg_tail.startswith(";[vbase]setpts=PTS-STARTPTS[vpb];[vpb][2:v]overlay=x='")
+    assert "clip(t/10.000,0,1)" in seg_tail
+    assert f":y={geom['y']:.0f}:eval=frame[vnav];[vnav][1:v]overlay=0:0:eof_action=repeat" in seg_tail
+    assert seg_tail.endswith("format=yuv420p[vout]")
+    # At 0% the slab is fully left of the canvas; at 100% it lands exactly on the track.
+    assert f"x='{geom['x'] - slab_w:.0f}+{slab_w}*clip(" in seg_tail
+    # The slab is layered under the nav PNG so the opaque band clips it to the track's left edge.
+    assert seg_tail.index("[2:v]overlay") < seg_tail.index("[1:v]overlay")
+    _, glob_tail = build_progress_overlay(
+        geom, mode="global", color_scheme="tiffany", custom_accent="#0ABAB5",
+        span_dur=10.0, span_offset=30.0, total_dur=100.0,
+    )
+    assert "clip((30.000+t)/100.000,0,1)" in glob_tail
+    # Global without a known total falls back to per-span progress.
+    _, fallback_tail = build_progress_overlay(
+        geom, mode="global", color_scheme="tiffany", custom_accent="#0ABAB5", span_dur=10.0
+    )
+    assert "clip(t/10.000,0,1)" in fallback_tail
+    assert build_progress_overlay(
+        geom, mode="off", color_scheme="tiffany", custom_accent="#0ABAB5", span_dur=10.0
+    ) == ([], ";[vbase][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]")
+    assert build_progress_overlay(
+        None, mode="global", color_scheme="tiffany", custom_accent="#0ABAB5", span_dur=10.0
+    ) == ([], ";[vbase][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]")
+
+    # Config resolution: default on, invalid values fall back, off is respected.
+    assert resolve_navigation_settings({})["progress_bar"] == "global"
+    assert resolve_navigation_settings({"navigation": {"progress_bar": "segment"}})["progress_bar"] == "segment"
+    assert resolve_navigation_settings({"navigation": {"progress_bar": "off"}})["progress_bar"] == "off"
+    assert resolve_navigation_settings({"navigation": {"progress_bar": "bogus"}})["progress_bar"] == "global"
 
 
 def test_remix_four_source_modes_and_cancellable_ffmpeg(tmp_path):

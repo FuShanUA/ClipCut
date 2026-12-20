@@ -1007,6 +1007,12 @@ def _clean_diagnostic_tail(lines: list[str], max_lines: int = 3, max_chars: int 
             continue
         if s.startswith("Command '[") and "timed out" in s:
             continue
+        # Python 3.14 + bilibili_api emits these after the real exception has
+        # already been logged; keeping them hides the actual failure cause.
+        if s.startswith("RuntimeWarning:") or "was never awaited" in s:
+            continue
+        if "Enable tracemalloc" in s or "Event loop is closed" in s:
+            continue
         cleaned.append(s)
     if not cleaned:
         return ""
@@ -1101,6 +1107,16 @@ def _diagnose_publish_failure(
         )
 
     if plat == "bilibili":
+        if "10010" in combined or "稿件已锁定" in combined or "用户删除" in combined:
+            return (
+                "archive_gone",
+                "B站原稿件已删除或锁定",
+                f"原稿件已不存在或处于审核锁定，无法原地替换（阶段：{stage_desc}）："
+                f"{tail or (str(exc).strip() if exc else '') or f'退出码 {rc}'}"[:360],
+                "1) 点击「复位状态」清除旧稿件记录；"
+                "2) 重新发布时不要勾选「强制重传」，按新稿件上传；"
+                "3) 若原稿件仍在审核中，请等待审核结束后再替换。",
+            )
         if "21005" in combined or "Tag不能为空" in combined:
             return (
                 "metadata_invalid",
@@ -1586,8 +1602,11 @@ def publish_to_platforms(
                     combined = "\n".join(out_lines).strip()
                     tail = out_lines[-8:] if out_lines else []
                     if rc == 0:
-                        bv_m = re.search(r"(BV[0-9A-Za-z]{10})", combined) if plat == "bilibili" else None
-                        eff_bvid = bv_m.group(1) if bv_m else prev_bvid
+                        # A replace that falls back to a fresh upload prints the
+                        # deleted old bvid first and the new one last, so take
+                        # the last match rather than the first.
+                        bv_all = re.findall(r"(BV[0-9A-Za-z]{10})", combined) if plat == "bilibili" else []
+                        eff_bvid = bv_all[-1] if bv_all else prev_bvid
                         url_id = (
                             f"https://www.bilibili.com/video/{eff_bvid}"
                             if (plat == "bilibili" and eff_bvid)

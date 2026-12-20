@@ -1451,11 +1451,15 @@ def _resolve_nav_hash_fields(target: str = "remix", cfg: dict[str, Any] | None =
         screen_layout = "portrait"
     scheme = str(nav.get("color_scheme") or "tiffany").strip().lower()
     custom_accent = str(nav.get("custom_accent") or "#0ABAB5").strip().upper()
+    progress_bar = str(nav.get("progress_bar") or "global").strip().lower()
+    if progress_bar not in ("off", "segment", "global"):
+        progress_bar = "global"
     return {
         "nav_style": style,
         "screen_layout": screen_layout,
         "nav_color_scheme": scheme,
         "nav_custom_accent": custom_accent if scheme == "custom" else "",
+        "nav_progress_bar": progress_bar,
     }
 
 

@@ -655,7 +655,7 @@ export const api = {
     payload: Partial<
       Pick<
         NavigationConfig,
-        "style" | "remix_style" | "compilation_style" | "screen_layout" | "color_scheme" | "custom_accent"
+        "style" | "remix_style" | "compilation_style" | "screen_layout" | "color_scheme" | "custom_accent" | "progress_bar"
       >
     >
   ) =>

@@ -1198,6 +1198,7 @@ export default function App() {
     screen_layout: "portrait",
     color_scheme: "tiffany",
     custom_accent: "#0ABAB5",
+    progress_bar: "global",
   });
   const [policyDraft, setPolicyDraft] = useState<ContentFilterConfig | null>(null);
   const [policyTab, setPolicyTab] = useState<"strict" | "balanced" | "loose">("strict");
@@ -9901,6 +9902,33 @@ export default function App() {
                 </div>
               </label>
             </div>
+            {(navCfg.screen_layout || "portrait") === "portrait" && (
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span style={{ fontSize: 12, color: "var(--text-2)" }}>导航条下动态进度条（竖版）</span>
+                <select
+                  aria-label="导航条下动态进度条"
+                  value={navCfg.progress_bar || "global"}
+                  onChange={async (e) => {
+                    const nextMode = e.target.value as "off" | "segment" | "global";
+                    setNavCfg((prev) => ({ ...prev, progress_bar: nextMode }));
+                    try {
+                      const saved = await api.saveNavigationConfig({ progress_bar: nextMode });
+                      setNavCfg(saved);
+                      if (manifest) {
+                        const refreshed = await api.getProject(manifest.project_id);
+                        setManifest(refreshed.manifest);
+                      }
+                    } catch (err) {
+                      setErrorMsg(String(err));
+                    }
+                  }}
+                >
+                  <option value="global">全局进度（默认 · 随整条视频推进）</option>
+                  <option value="segment">分段进度（当前分段播完归零）</option>
+                  <option value="off">关闭</option>
+                </select>
+              </label>
+            )}
             {(() => {
               const activeHex =
                 navCfg.color_scheme === "custom"
@@ -10058,6 +10086,7 @@ export default function App() {
       <dialog
         ref={publishDialogRef}
         aria-labelledby="publish-title"
+        style={{ width: "min(96vw, 960px)", maxWidth: 960 }}
         {...({ closedby: "any" } as Record<string, string>)}
       >
         <div className="dialog-head">
@@ -10068,7 +10097,8 @@ export default function App() {
             </button>
           </form>
         </div>
-        <div className="dialog-body scroller" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="dialog-body scroller pub-form-grid">
+          <div className="pub-col">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
             <span style={{ fontSize: 12, color: "var(--text-2)" }}>选择发布平台与登录态</span>
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -10122,8 +10152,8 @@ export default function App() {
                   style={{
                     display: "flex",
                     flexDirection: "column",
-                    gap: 6,
-                    padding: "8px 10px",
+                    gap: 4,
+                    padding: "6px 8px",
                     borderRadius: 8,
                     border: "1px solid var(--border)",
                     background: "var(--bg-2)",
@@ -10175,6 +10205,84 @@ export default function App() {
             })}
           </div>
 
+          <div style={{ padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-2)" }}>
+            {renderCollectionField({
+              value: pubCollection,
+              onChange: (nextCol) => {
+                setPubCollection(nextCol);
+                persistCurrentPubForm({ collection: nextCol });
+              },
+              isNewMode: pubCollectionNewMode,
+              onNewModeChange: setPubCollectionNewMode,
+              label: "合集名称",
+              helperText: "视频号自动选择/创建（限10字自动截断）；B站按名匹配已有合集；小红书自动加入/创建。",
+            })}
+          </div>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={pubPublic}
+              onChange={(e) => {
+                setPubPublic(e.target.checked);
+                persistCurrentPubForm({ is_public: e.target.checked });
+              }}
+            />
+            <span>公开发布（不勾选则存草稿 / 仅自己可见）</span>
+          </label>
+
+          {(() => {
+            const uploadedChosen = (["wechat", "bilibili", "xiaohongshu"] as const).filter((plat) => {
+              if (!pubPlatforms[plat]) return false;
+              const rec = activePublishRecords.find((r) => r.platform === plat);
+              if (!rec) return false;
+              if (rec.status === "published" || rec.status === "draft") return true;
+              return plat === "bilibili" && /BV[0-9A-Za-z]{10}/.test(`${rec.url_or_id || ""} ${rec.message || ""}`);
+            });
+            if (uploadedChosen.length === 0) return null;
+            const biliRec = activePublishRecords.find((r) => r.platform === "bilibili");
+            const biliBv = biliRec
+              ? (`${biliRec.url_or_id || ""} ${biliRec.message || ""}`.match(/BV[0-9A-Za-z]{10}/)?.[0] ?? "")
+              : "";
+            return (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(245, 158, 11, 0.45)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontWeight: 600 }}>
+                  <input
+                    type="checkbox"
+                    checked={pubForceReupload}
+                    onChange={(e) => setPubForceReupload(e.target.checked)}
+                  />
+                  <span>强制重新上传并替换已有条目（覆盖更新，避免保留双份）</span>
+                </label>
+                <div style={{ fontSize: 11, color: "var(--text-2)", lineHeight: 1.45, paddingLeft: 20 }}>
+                  {uploadedChosen.includes("bilibili") && (
+                    <div>
+                      • B站：{biliBv ? `在原稿件 ${biliBv} 上原地替换影片并更新标题/简介/标签/封面` : "原地替换或重新投稿"}
+                    </div>
+                  )}
+                  {uploadedChosen.includes("wechat") && (
+                    <div>
+                      • 视频号：先在草稿箱查找并删除旧草稿，再上传新视频与新元数据（若旧视频已公开则直接上传新版本）
+                    </div>
+                  )}
+                  {uploadedChosen.includes("xiaohongshu") && <div>• 小红书：重新上传新视频与元数据</div>}
+                </div>
+              </div>
+            );
+          })()}
+          </div>
+
+          <div className="pub-col">
           {(() => {
             const pubTitleLen = pubTitle.trim().length;
             const pubWxLen = pubWechatTitle.trim().length;
@@ -10349,79 +10457,7 @@ export default function App() {
             />
           </label>
 
-          {renderCollectionField({
-            value: pubCollection,
-            onChange: (nextCol) => {
-              setPubCollection(nextCol);
-              persistCurrentPubForm({ collection: nextCol });
-            },
-            isNewMode: pubCollectionNewMode,
-            onNewModeChange: setPubCollectionNewMode,
-            label: "合集名称",
-            helperText: "视频号自动选择/创建（限10字自动截断）；B站按名匹配已有合集；小红书自动加入/创建。",
-          })}
-
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={pubPublic}
-              onChange={(e) => {
-                setPubPublic(e.target.checked);
-                persistCurrentPubForm({ is_public: e.target.checked });
-              }}
-            />
-            <span>公开发布（不勾选则安全模式：存草稿 / 仅自己可见）</span>
-          </label>
-
-          {(() => {
-            const uploadedChosen = (["wechat", "bilibili", "xiaohongshu"] as const).filter((plat) => {
-              if (!pubPlatforms[plat]) return false;
-              const rec = activePublishRecords.find((r) => r.platform === plat);
-              if (!rec) return false;
-              if (rec.status === "published" || rec.status === "draft") return true;
-              return plat === "bilibili" && /BV[0-9A-Za-z]{10}/.test(`${rec.url_or_id || ""} ${rec.message || ""}`);
-            });
-            if (uploadedChosen.length === 0) return null;
-            const biliRec = activePublishRecords.find((r) => r.platform === "bilibili");
-            const biliBv = biliRec
-              ? (`${biliRec.url_or_id || ""} ${biliRec.message || ""}`.match(/BV[0-9A-Za-z]{10}/)?.[0] ?? "")
-              : "";
-            return (
-              <div
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  border: "1px solid rgba(245, 158, 11, 0.45)",
-                  background: "rgba(245, 158, 11, 0.08)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                }}
-              >
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontWeight: 600 }}>
-                  <input
-                    type="checkbox"
-                    checked={pubForceReupload}
-                    onChange={(e) => setPubForceReupload(e.target.checked)}
-                  />
-                  <span>强制重新上传并替换已有条目（覆盖更新，避免保留双份）</span>
-                </label>
-                <div style={{ fontSize: 11, color: "var(--text-2)", lineHeight: 1.45, paddingLeft: 20 }}>
-                  {uploadedChosen.includes("bilibili") && (
-                    <div>
-                      • B站：{biliBv ? `在原稿件 ${biliBv} 上原地替换影片并更新标题/简介/标签/封面` : "原地替换或重新投稿"}
-                    </div>
-                  )}
-                  {uploadedChosen.includes("wechat") && (
-                    <div>
-                      • 视频号：先在草稿箱查找并删除旧草稿，再上传新视频与新元数据（若旧视频已公开则直接上传新版本）
-                    </div>
-                  )}
-                  {uploadedChosen.includes("xiaohongshu") && <div>• 小红书：重新上传新视频与元数据</div>}
-                </div>
-              </div>
-            );
-          })()}
+          </div>
         </div>
         <div className="dialog-foot">
           <button
