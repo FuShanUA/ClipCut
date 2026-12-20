@@ -13,7 +13,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -96,6 +96,8 @@ from .frame_selector import (
     detect_faces_batch,
     load_guest_profile,
     score_candidate_frame,
+    selected_frame_cache_path,
+    solo_guest_rank,
     select_best_frame_for_interval,
 )
 
@@ -3224,24 +3226,35 @@ def _pick_portrait_frame(
     selected: SelectedFrame,
     hero_pool: list[SelectedFrame] | None = None,
 ) -> SelectedFrame:
+    """Portrait covers show one person from the clip itself.
+
+    A single-person frame chosen for the clip is kept, host or guest, so a
+    host-led clip does not borrow a guest face from elsewhere. Only a two-shot
+    or face-less frame is replaced, by the first-appearing guest's best solo
+    frame from hero_pool, then any guest.
     """
-    For 3:4 portrait covers, keep clean solo Guest frames as-is, or upgrade two-shot frames
-    to the highest-scoring solo Guest frame from hero_pool when available.
-    """
-    if (not selected.is_two_shot) and any(f.is_guest is True for f in selected.faces):
+    selected_rank = solo_guest_rank(selected)
+    if not selected.is_two_shot and selected.faces and selected_rank in (None, 0):
+        return selected
+    # A two-shot of hosts only: crop to one of them rather than borrow a guest.
+    if selected.is_two_shot and selected.faces and all(f.is_guest is False for f in selected.faces):
         return selected
     if hero_pool:
-        solo_guests = [
-            sf
-            for sf in hero_pool
-            if (not sf.is_two_shot)
-            and any(f.is_guest is True for f in sf.faces)
-            and sf.score >= 3.5
-            and sf.image_path.exists()
-        ]
-        if solo_guests:
-            solo_guests.sort(key=lambda x: x.score, reverse=True)
-            return solo_guests[0]
+        def pool_rank(sf: SelectedFrame) -> tuple[int, float]:
+            rank = solo_guest_rank(sf)
+            return (99 if rank is None else rank), -sf.score
+
+        best = min(
+            (
+                sf
+                for sf in hero_pool
+                if sf.score >= 3.5 and sf.image_path.exists() and solo_guest_rank(sf) is not None
+            ),
+            key=pool_rank,
+            default=None,
+        )
+        if best is not None and (selected_rank is None or pool_rank(best)[0] < selected_rank):
+            return best
     return selected
 
 
@@ -3321,6 +3334,90 @@ def _save_cover_jpeg(img: Image.Image, out_path: Path, comment: bytes | None = N
     if comment is not None:
         save_kwargs["comment"] = comment
     img.convert("RGB").save(out_path, **save_kwargs)
+
+
+def _autosub_landscape_orientation(width: int, height: int) -> str | None:
+    """Map a landscape canvas onto one of AutoSub's fixed cover sizes."""
+    if height <= 0 or width <= height:
+        return None
+    aspect = width / height
+    if aspect >= 1.5:
+        return "wide"
+    if aspect >= 1.0:
+        return "share"
+    return None
+
+
+def _write_cover_jpeg(
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    title: str,
+    published_date: str,
+    video_path: Path | None,
+    crop_rect: CropRect | None,
+    blur_regions: list[BlurRegion] | None,
+    comment_orientation: str | None,
+    allow_autosub: bool,
+    render_clipcut: Callable[[], Image.Image],
+    source_frame: Path | None = None,
+) -> None:
+    """Write a cover: AutoSub's algorithm for landscape, ClipCut's renderer otherwise.
+
+    AutoSub samples the whole video and cannot see a ClipCut crop or blur mask,
+    so a cover that carries either keeps ClipCut's own frame and composition.
+    A clip passes the frame ClipCut picked for its dominant speaker, so AutoSub
+    only does framing and the title card instead of hunting for the most faces.
+    """
+    orientation = _autosub_landscape_orientation(width, height)
+    cu = _load_autosub_cover_utils()
+    if (
+        allow_autosub
+        and orientation is not None
+        and cu is not None
+        and video_path is not None
+        and video_path.is_file()
+        and crop_rect is None
+        and not blur_regions
+    ):
+        try:
+            autosub_kwargs: dict[str, Any] = {}
+            if source_frame is not None and source_frame.is_file():
+                autosub_kwargs["source_path"] = str(source_frame)
+            cu.generate_cover(
+                str(video_path),
+                str(out_path),
+                title,
+                orientation=orientation,
+                overwrite=True,
+                publish_date=published_date or None,
+                **autosub_kwargs,
+            )
+            return
+        except Exception as exc:
+            print(f">>> AutoSub 封面算法失败，改用 ClipCut 渲染: {exc}")
+    img = render_clipcut()
+    comment = (
+        build_autosub_cover_comment(title, comment_orientation, video_path or out_path.with_suffix(".mp4"), published_date)
+        if comment_orientation
+        else None
+    )
+    _save_cover_jpeg(img, out_path, comment=comment)
+
+
+def _aggregate_cover_video(manifest: ProjectManifest, kind: str) -> Path | None:
+    """Video AutoSub samples for an aggregate cover: the rendered output, else the clean source."""
+    section = {
+        "remix": manifest.remix,
+        "compilation": manifest.compilation,
+        "clean_cut": manifest.clean_cut,
+    }.get(kind)
+    rendered = Path(section.output_file) if section is not None and section.output_file else None
+    if rendered is not None and rendered.is_file():
+        return rendered
+    clean = Path(manifest.source.analysis_video)
+    return clean if clean.is_file() else None
 
 
 def _resolve_cover_canvas_size(
@@ -3424,35 +3521,48 @@ def sync_existing_platform_covers(
     crop_rect: CropRect | None = None,
     blur_regions: list[BlurRegion] | None = None,
     top_title: str = "",
+    video_path: Path | None = None,
+    source_frame: Path | None = None,
 ) -> list[Path]:
     """Refresh any existing AutoSub platform cover siblings in place from clean raw portrait frames."""
     written: list[Path] = []
-    video_path = cover_path.with_suffix(".mp4")
     for suffix, pw, ph, orient in _PLATFORM_COVER_SPECS.values():
         p = cover_path.with_name(f"{cover_path.stem}{suffix}")
         if not p.is_file():
             continue
         frame_choice = _pick_portrait_frame(selected, hero_pool) if pw < ph else selected
-        img = _render_cover_image_at_size(
-            selected=frame_choice,
+        _write_cover_jpeg(
+            p,
             width=pw,
             height=ph,
-            badge_text=badge_text,
-            dur_text=dur_text,
             title=title,
-            meta_parts=meta_parts,
-            style=style,
-            index_text=index_text,
-            group_label=group_label,
-            left_meta_lines=left_meta_lines,
-            theme=theme,
-            color_scheme=color_scheme,
-            custom_accent=custom_accent,
+            published_date=published_date,
+            video_path=video_path,
             crop_rect=crop_rect,
             blur_regions=blur_regions,
-            top_title=top_title,
+            comment_orientation=orient,
+            allow_autosub=style == "natural",
+            source_frame=source_frame,
+            render_clipcut=lambda: _render_cover_image_at_size(
+                selected=frame_choice,
+                width=pw,
+                height=ph,
+                badge_text=badge_text,
+                dur_text=dur_text,
+                title=title,
+                meta_parts=meta_parts,
+                style=style,
+                index_text=index_text,
+                group_label=group_label,
+                left_meta_lines=left_meta_lines,
+                theme=theme,
+                color_scheme=color_scheme,
+                custom_accent=custom_accent,
+                crop_rect=crop_rect,
+                blur_regions=blur_regions,
+                top_title=top_title,
+            ),
         )
-        _save_cover_jpeg(img, p, comment=build_autosub_cover_comment(title, orient, video_path, published_date))
         written.append(p)
     return written
 
@@ -3472,7 +3582,7 @@ def _resolve_clip_selected_frame(
     guest_profile = load_guest_profile(store.work_dir)
     prefer_solo = not prefer_two_shot
     if reuse_cached_frame:
-        cached_sel = store.work_dir / "cover_candidates" / f"{clip.clip_id}_selected.jpg"
+        cached_sel = selected_frame_cache_path(store.work_dir / "cover_candidates", clip.clip_id)
         if cached_sel.exists():
             fmap = detect_faces_batch([cached_sel])
             raw_faces = fmap.get(str(cached_sel), [])
@@ -3480,24 +3590,19 @@ def _resolve_clip_selected_frame(
                 cached_sel,
                 raw_faces,
                 prefer_two_shot=prefer_two_shot,
-                guest_profile=guest_profile,
+                guest_profile=None,
                 prefer_guest_solo=True,
             )
-            has_guest_face = any(f.is_guest is True for f in vfaces)
-            if vfaces and sc >= 1.2 and (guest_profile is None or has_guest_face):
+            if vfaces and sc >= 1.2:
                 if not (prefer_solo and two and any((not sf.is_two_shot) and any(f.is_guest is True for f in sf.faces) for sf in hero_pool)):
                     return SelectedFrame(
                         image_path=cached_sel,
                         timestamp_s=clip.start_s,
-                        faces=vfaces,
+                        faces=annotate_faces_with_guest(vfaces, guest_profile),
                         is_two_shot=two,
                         score=sc,
                         from_fallback=False,
                     )
-        if hero_pool and clip.cover_file and Path(clip.cover_file).exists():
-            solo_guests = [sf for sf in hero_pool if (not sf.is_two_shot) and any(f.is_guest is True for f in sf.faces)]
-            guest_pool = (solo_guests if prefer_solo and solo_guests else [sf for sf in hero_pool if any(f.is_guest is True for f in sf.faces)]) or hero_pool
-            return guest_pool[fallback_index % len(guest_pool)]
     return select_best_frame_for_interval(
         source_video=src_video,
         start_s=clip.start_s,
@@ -3579,6 +3684,7 @@ def _compose_clip_cover_image(
     hero_pool: list[SelectedFrame] | None = None,
     crop_rect: CropRect | None = None,
     blur_regions: list[BlurRegion] | None = None,
+    clean_video: Path | None = None,
 ) -> bool:
     if not selected.image_path.exists():
         return False
@@ -3597,26 +3703,38 @@ def _compose_clip_cover_image(
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest, clip)
     eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest, clip)
     w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
-    out_img = _render_cover_image_at_size(
-        selected=selected,
+    _write_cover_jpeg(
+        cover_path,
         width=w,
         height=h,
-        badge_text=badge_text,
-        dur_text=dur_text,
         title=effective_title,
-        meta_parts=meta_parts,
-        style=style,
-        index_text=index_text,
-        group_label=cats_zh,
-        left_meta_lines=left_meta,
-        color_scheme=nav_s["color_scheme"],
-        custom_accent=nav_s["custom_accent"],
+        published_date=published_date,
+        video_path=clean_video,
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
-        preserve_framing=eff_crop is not None,
-        top_title=top_title,
+        comment_orientation=None,
+        allow_autosub=style == "natural",
+        source_frame=selected.image_path,
+        render_clipcut=lambda: _render_cover_image_at_size(
+            selected=selected,
+            width=w,
+            height=h,
+            badge_text=badge_text,
+            dur_text=dur_text,
+            title=effective_title,
+            meta_parts=meta_parts,
+            style=style,
+            index_text=index_text,
+            group_label=cats_zh,
+            left_meta_lines=left_meta,
+            color_scheme=nav_s["color_scheme"],
+            custom_accent=nav_s["custom_accent"],
+            crop_rect=eff_crop,
+            blur_regions=eff_blurs,
+            preserve_framing=eff_crop is not None,
+            top_title=top_title,
+        ),
     )
-    _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
         selected=selected,
         cover_path=cover_path,
@@ -3635,6 +3753,8 @@ def _compose_clip_cover_image(
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
         top_title=top_title,
+        video_path=clean_video,
+        source_frame=selected.image_path,
     )
     return True
 
@@ -3680,6 +3800,7 @@ def _generate_clip_cover(
         hero_pool=hero_pool,
         crop_rect=crop_rect,
         blur_regions=blur_regions,
+        clean_video=clean_video,
     )
 
 
@@ -3694,6 +3815,7 @@ def _generate_remix_cover(
     total_duration_s: float | None = None,
     crop_rect: CropRect | None = None,
     blur_regions: list[BlurRegion] | None = None,
+    video_path: Path | None = None,
 ) -> bool:
     """Render cover JPEG for Remix highlight video (supports natural & editorial_pip styles)."""
     c_cfg = cfg.get("cover", {})
@@ -3721,25 +3843,36 @@ def _generate_remix_cover(
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest)
     eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest)
     w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
-    out_img = _render_cover_image_at_size(
-        selected=picked,
+    _write_cover_jpeg(
+        cover_path,
         width=w,
         height=h,
-        badge_text=badge_text,
-        dur_text=dur_text,
         title=remix_title,
-        meta_parts=meta_parts,
-        style=style,
-        index_text="REMIX",
-        group_label="高光集锦",
-        left_meta_lines=left_meta,
-        color_scheme=nav_s["color_scheme"],
-        custom_accent=nav_s["custom_accent"],
+        published_date=published_date,
+        video_path=video_path or _aggregate_cover_video(manifest, "remix"),
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
-        preserve_framing=eff_crop is not None,
+        comment_orientation=None,
+        allow_autosub=style == "natural",
+        render_clipcut=lambda: _render_cover_image_at_size(
+            selected=picked,
+            width=w,
+            height=h,
+            badge_text=badge_text,
+            dur_text=dur_text,
+            title=remix_title,
+            meta_parts=meta_parts,
+            style=style,
+            index_text="REMIX",
+            group_label="高光集锦",
+            left_meta_lines=left_meta,
+            color_scheme=nav_s["color_scheme"],
+            custom_accent=nav_s["custom_accent"],
+            crop_rect=eff_crop,
+            blur_regions=eff_blurs,
+            preserve_framing=eff_crop is not None,
+        ),
     )
-    _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
         selected=picked,
         cover_path=cover_path,
@@ -3757,6 +3890,7 @@ def _generate_remix_cover(
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
+        video_path=video_path or _aggregate_cover_video(manifest, "remix"),
     )
     return True
 
@@ -3772,6 +3906,7 @@ def _generate_compilation_cover(
     total_duration_s: float | None = None,
     crop_rect: CropRect | None = None,
     blur_regions: list[BlurRegion] | None = None,
+    video_path: Path | None = None,
 ) -> bool:
     """Render cover JPEG for Compilation video."""
     c_cfg = cfg.get("cover", {})
@@ -3798,25 +3933,36 @@ def _generate_compilation_cover(
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest)
     eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest)
     w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
-    out_img = _render_cover_image_at_size(
-        selected=picked,
+    _write_cover_jpeg(
+        cover_path,
         width=w,
         height=h,
-        badge_text=badge_text,
-        dur_text=dur_text,
         title=comp_title,
-        meta_parts=meta_parts,
-        style=style,
-        index_text="合辑",
-        group_label="精选合辑",
-        left_meta_lines=left_meta,
-        color_scheme=nav_s["color_scheme"],
-        custom_accent=nav_s["custom_accent"],
+        published_date=published_date,
+        video_path=video_path or _aggregate_cover_video(manifest, "compilation"),
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
-        preserve_framing=eff_crop is not None,
+        comment_orientation=None,
+        allow_autosub=style == "natural",
+        render_clipcut=lambda: _render_cover_image_at_size(
+            selected=picked,
+            width=w,
+            height=h,
+            badge_text=badge_text,
+            dur_text=dur_text,
+            title=comp_title,
+            meta_parts=meta_parts,
+            style=style,
+            index_text="合辑",
+            group_label="精选合辑",
+            left_meta_lines=left_meta,
+            color_scheme=nav_s["color_scheme"],
+            custom_accent=nav_s["custom_accent"],
+            crop_rect=eff_crop,
+            blur_regions=eff_blurs,
+            preserve_framing=eff_crop is not None,
+        ),
     )
-    _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
         selected=picked,
         cover_path=cover_path,
@@ -3834,6 +3980,7 @@ def _generate_compilation_cover(
         custom_accent=nav_s["custom_accent"],
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
+        video_path=video_path or _aggregate_cover_video(manifest, "compilation"),
     )
     return True
 
@@ -3849,6 +3996,7 @@ def _generate_clean_cut_cover(
     total_duration_s: float | None = None,
     crop_rect: CropRect | None = None,
     blur_regions: list[BlurRegion] | None = None,
+    video_path: Path | None = None,
 ) -> bool:
     """Render cover JPEG for Clean Cut full video."""
     c_cfg = cfg.get("cover", {})
@@ -3877,24 +4025,35 @@ def _generate_clean_cut_cover(
     eff_crop = crop_rect if crop_rect is not None else resolve_effective_crop(manifest)
     eff_blurs = blur_regions if blur_regions is not None else resolve_effective_blur_regions(manifest)
     w, h = _resolve_cover_canvas_size(manifest.source.width or 1920, manifest.source.height or 1080, eff_crop)
-    out_img = _render_cover_image_at_size(
-        selected=picked,
+    _write_cover_jpeg(
+        cover_path,
         width=w,
         height=h,
-        badge_text=badge_text,
-        dur_text=dur_text,
         title=cc_title,
-        meta_parts=meta_parts,
-        style=style,
-        index_text="净版",
-        group_label="净版全片",
-        left_meta_lines=left_meta,
-        theme="crimson",
+        published_date=published_date,
+        video_path=video_path or _aggregate_cover_video(manifest, "clean_cut"),
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
-        preserve_framing=eff_crop is not None,
+        comment_orientation=None,
+        allow_autosub=style == "natural",
+        render_clipcut=lambda: _render_cover_image_at_size(
+            selected=picked,
+            width=w,
+            height=h,
+            badge_text=badge_text,
+            dur_text=dur_text,
+            title=cc_title,
+            meta_parts=meta_parts,
+            style=style,
+            index_text="净版",
+            group_label="净版全片",
+            left_meta_lines=left_meta,
+            theme="crimson",
+            crop_rect=eff_crop,
+            blur_regions=eff_blurs,
+            preserve_framing=eff_crop is not None,
+        ),
     )
-    _save_cover_jpeg(out_img, cover_path)
     sync_existing_platform_covers(
         selected=picked,
         cover_path=cover_path,
@@ -3911,6 +4070,7 @@ def _generate_clean_cut_cover(
         theme="crimson",
         crop_rect=eff_crop,
         blur_regions=eff_blurs,
+        video_path=video_path or _aggregate_cover_video(manifest, "clean_cut"),
     )
     return True
 
@@ -4070,6 +4230,14 @@ def sync_platform_covers_for_target(
     eff_crop = resolve_effective_crop(manifest, target_clip_obj)
     eff_blurs = resolve_effective_blur_regions(manifest, target_clip_obj)
     nav_s = resolve_navigation_settings(cfg)
+    # Clips sample the clean source; aggregate videos have no clean cut, so
+    # AutoSub reads their rendered output.
+    cover_video = frame_src
+    if target in ("remix", "compilation", "clean_cut") and target_mp4.is_file():
+        cover_video = target_mp4
+    # Clips use the frame chosen for their dominant speaker; aggregate videos
+    # have no single speaker, so AutoSub picks from the whole video.
+    clip_frame = selected.image_path if target_clip_obj is not None else None
     for key in spec_keys:
         if key in seen_specs or key not in _PLATFORM_COVER_SPECS:
             continue
@@ -4077,51 +4245,75 @@ def sync_platform_covers_for_target(
         suffix, pw, ph, orient = _PLATFORM_COVER_SPECS[key]
         out_path = cover_jpg.with_name(f"{cover_jpg.stem}{suffix}")
         frame_choice = _pick_portrait_frame(selected, hero_pool) if pw < ph else selected
-        img = _render_cover_image_at_size(
-            selected=frame_choice,
+        _write_cover_jpeg(
+            out_path,
             width=pw,
             height=ph,
-            badge_text=badge_text,
-            dur_text=dur_text,
             title=effective_title,
-            meta_parts=meta_parts,
-            style=style,
-            index_text=index_text,
-            group_label=group_label,
-            left_meta_lines=left_meta_lines,
-            theme=cover_theme,
-            color_scheme=nav_s["color_scheme"],
-            custom_accent=nav_s["custom_accent"],
+            published_date=published_date,
+            video_path=cover_video,
             crop_rect=eff_crop,
             blur_regions=eff_blurs,
-            top_title=top_title,
+            comment_orientation=orient,
+            allow_autosub=style == "natural",
+            source_frame=clip_frame,
+            render_clipcut=lambda: _render_cover_image_at_size(
+                selected=frame_choice,
+                width=pw,
+                height=ph,
+                badge_text=badge_text,
+                dur_text=dur_text,
+                title=effective_title,
+                meta_parts=meta_parts,
+                style=style,
+                index_text=index_text,
+                group_label=group_label,
+                left_meta_lines=left_meta_lines,
+                theme=cover_theme,
+                color_scheme=nav_s["color_scheme"],
+                custom_accent=nav_s["custom_accent"],
+                crop_rect=eff_crop,
+                blur_regions=eff_blurs,
+                top_title=top_title,
+            ),
         )
-        _save_cover_jpeg(img, out_path, comment=build_autosub_cover_comment(effective_title, orient, target_mp4, published_date))
         written.append(out_path)
 
     if "xiaohongshu" in platforms and (not cover_jpg.exists() or effective_title != stored_title):
         mw, mh = _resolve_cover_canvas_size(w, h, eff_crop)
-        img = _render_cover_image_at_size(
-            selected=selected,
+        _write_cover_jpeg(
+            cover_jpg,
             width=mw,
             height=mh,
-            badge_text=badge_text,
-            dur_text=dur_text,
             title=effective_title,
-            meta_parts=meta_parts,
-            style=style,
-            index_text=index_text,
-            group_label=group_label,
-            left_meta_lines=left_meta_lines,
-            theme=cover_theme,
-            color_scheme=nav_s["color_scheme"],
-            custom_accent=nav_s["custom_accent"],
+            published_date=published_date,
+            video_path=cover_video,
             crop_rect=eff_crop,
             blur_regions=eff_blurs,
-            preserve_framing=eff_crop is not None,
-            top_title=top_title,
+            comment_orientation=None,
+            allow_autosub=style == "natural",
+            source_frame=clip_frame,
+            render_clipcut=lambda: _render_cover_image_at_size(
+                selected=selected,
+                width=mw,
+                height=mh,
+                badge_text=badge_text,
+                dur_text=dur_text,
+                title=effective_title,
+                meta_parts=meta_parts,
+                style=style,
+                index_text=index_text,
+                group_label=group_label,
+                left_meta_lines=left_meta_lines,
+                theme=cover_theme,
+                color_scheme=nav_s["color_scheme"],
+                custom_accent=nav_s["custom_accent"],
+                crop_rect=eff_crop,
+                blur_regions=eff_blurs,
+                preserve_framing=eff_crop is not None,
+                top_title=top_title,
+            ),
         )
-        _save_cover_jpeg(img, cover_jpg)
         written.append(cover_jpg)
 
     return written

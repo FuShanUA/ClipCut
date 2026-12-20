@@ -18,8 +18,8 @@ from ..config import ASSETS_DIR
 
 SWIFT_FACE_SRC = Path(__file__).resolve().parent.parent / "assets" / "face_detect.swift"
 FACE_BIN_PATH = ASSETS_DIR / "clipcut_face_detect"
-HERO_POOL_SCHEMA_VERSION = "v3-guest-id"
-GUEST_PROFILE_VERSION = "v2"
+HERO_POOL_SCHEMA_VERSION = "v4-guest-order"
+GUEST_PROFILE_VERSION = "v3"
 
 
 @dataclass
@@ -32,6 +32,8 @@ class FaceBox:
     yaw: float = 0.0
     embedding: list[float] | None = None
     is_guest: bool | None = None
+    # Position in GuestProfile.guest_embeddings (first-appearing guest is 0).
+    guest_index: int | None = None
 
     @property
     def bottom(self) -> float:
@@ -61,7 +63,11 @@ class GuestProfile:
     version: str = GUEST_PROFILE_VERSION
     source: str = ""
     guest_name: str = ""
+    # The guest the episode metadata / OCR / VLM identified; kept for callers
+    # that only need "is this a guest".
     guest_embedding: list[float] = field(default_factory=list)
+    # Every non-host speaker, ordered by first on-screen appearance.
+    guest_embeddings: list[list[float]] = field(default_factory=list)
     host_embeddings: list[list[float]] = field(default_factory=list)
     verified_by: str = "screen_time_fallback"
     reason: str = ""
@@ -132,11 +138,19 @@ def load_guest_profile(work_dir: Path) -> GuestProfile | None:
             for raw_h in data.get("host_embeddings") or []:
                 if isinstance(raw_h, list) and raw_h:
                     h_embs.append([float(v) for v in raw_h])
+        g_embs: list[list[float]] = []
+        for gb in data.get("guest_embs_b64") or []:
+            dec = _decode_emb_b64(gb)
+            if dec:
+                g_embs.append(dec)
+        if not g_embs:
+            g_embs = [[float(v) for v in g_emb]]
         return GuestProfile(
             version=GUEST_PROFILE_VERSION,
             source=str(data.get("source") or ""),
             guest_name=str(data.get("guest_name") or ""),
             guest_embedding=[float(v) for v in g_emb],
+            guest_embeddings=g_embs,
             host_embeddings=h_embs,
             verified_by=str(data.get("verified_by") or "screen_time_fallback"),
             reason=str(data.get("reason") or ""),
@@ -153,6 +167,7 @@ def _save_guest_profile(work_dir: Path, profile: GuestProfile) -> None:
         "source": profile.source,
         "guest_name": profile.guest_name,
         "guest_emb_b64": _encode_emb_b64(profile.guest_embedding),
+        "guest_embs_b64": [b for b in (_encode_emb_b64(g) for g in profile.guest_embeddings) if b],
         "host_embs_b64": [b for b in (_encode_emb_b64(h) for h in profile.host_embeddings) if b],
         "verified_by": profile.verified_by,
         "reason": profile.reason,
@@ -172,17 +187,24 @@ def annotate_faces_with_guest(
     out: list[FaceBox] = []
     for f in faces:
         is_g = f.is_guest
-        if guest_profile is not None and guest_profile.guest_embedding and f.embedding:
-            sim_g = _cosine_sim(f.embedding, guest_profile.guest_embedding)
+        g_idx: int | None = None
+        guests = [g for g in ((guest_profile.guest_embeddings if guest_profile else None) or []) if g]
+        if not guests and guest_profile is not None and guest_profile.guest_embedding:
+            guests = [guest_profile.guest_embedding]
+        if guests and f.embedding:
+            sims = [(_cosine_sim(f.embedding, g), i) for i, g in enumerate(guests)]
             sim_h = max((_cosine_sim(f.embedding, h) for h in guest_profile.host_embeddings), default=-1.0)
+            sim_g, g_idx = max(sims, key=lambda item: (item[0], -item[1]))
             if sim_g >= sim_h + 0.04 and (guest_profile.host_embeddings or sim_g >= 0.72):
                 is_g = True
             elif sim_h >= sim_g + 0.04:
                 is_g = False
+                g_idx = None
             elif not guest_profile.host_embeddings and sim_g >= 0.72:
                 is_g = True
             else:
                 is_g = None
+                g_idx = None
         out.append(
             FaceBox(
                 x=f.x,
@@ -193,9 +215,20 @@ def annotate_faces_with_guest(
                 yaw=f.yaw,
                 embedding=f.embedding,
                 is_guest=is_g,
+                guest_index=g_idx,
             )
         )
     return out
+
+
+def solo_guest_rank(sf: SelectedFrame) -> int | None:
+    """Guest order for a single-person frame; None when it shows no guest."""
+    if sf.is_two_shot or not sf.faces:
+        return None
+    ranks = [f.guest_index for f in sf.faces if f.is_guest and f.guest_index is not None]
+    if ranks:
+        return min(ranks)
+    return 99 if any(f.is_guest for f in sf.faces) else None
 
 
 def _build_cluster_contact_sheet(
@@ -573,6 +606,7 @@ def identify_guest_profile(
                         "solo_count": 1 if solo_frame else 0,
                         "best_rep": (rep_score, fp, f),
                         "solo_frames": [(ts, fp, f)] if solo_frame else [],
+                        "first_seen": ts,
                     }
                 )
             else:
@@ -598,6 +632,7 @@ def identify_guest_profile(
             source=str(source_video),
             guest_name=guest_name,
             guest_embedding=clusters[0]["centroid"],
+            guest_embeddings=[clusters[0]["centroid"]],
             host_embeddings=[],
             verified_by="single_speaker",
             reason="全片仅检测到一位主要人物",
@@ -643,6 +678,8 @@ def identify_guest_profile(
             )
             reason = f"画面下栏字幕牌排除主持人后锁定受访嘉宾：{host_reasons}"
 
+    vlm_guest_labels: list[str] = []
+    vlm_host_labels: list[str] = []
     if not ocr_locked and cfg and (guest_name or original_title or channel):
         sheet_path = work_dir / "hero_frames" / "guest_clusters.jpg"
         sheet_bytes = _build_cluster_contact_sheet(clusters, out_path=sheet_path)
@@ -673,13 +710,13 @@ def identify_guest_profile(
                     + (f"节目简介：{description[:360]}\n" if description else "")
                     + "各说话人统计与下栏文字线索：\n"
                     + "\n".join(stats_lines)
-                    + "\n\n请严格依据以下客观证据判断哪一位对应【本期受访嘉宾】（被采访者，而非主持人/提问者）：\n"
+                    + "\n\n请严格依据以下客观证据判断哪些说话人是本期受访嘉宾（被采访者，而非主持人/提问者），多位嘉宾按首次出镜顺序排列：\n"
                     "1. 优先读取下方完整画面中的人物名牌/字幕条（如公司名、职位、媒体名、Editor/Host 等）；\n"
                     "2. 严禁仅凭年龄、白发、西装等外貌刻板印象猜测“谁像高管或主持人”；\n"
                     "3. 参考节目画面中手持纸笔/提问姿态以及单人出镜与总出镜占比。\n"
                     f"可选编号：{', '.join(labels)}。\n"
                     "仅返回严格 JSON（不要加 markdown 代码块）：\n"
-                    '{"guest_label": "A", "host_labels": ["B"], "reason": "基于画面名牌/线索说明识别依据"}'
+                    '{"guest_labels": ["A"], "host_labels": ["B"], "reason": "基于画面名牌/线索说明识别依据"}'
                 )
                 res = llm.generate_json(
                     prompt=prompt,
@@ -692,21 +729,45 @@ def identify_guest_profile(
                     media_mime="image/jpeg",
                 )
                 parsed = res.parsed if isinstance(res.parsed, dict) else {}
+                vlm_guest_labels = [
+                    lbl[-1:]
+                    for lbl in (str(x).strip().upper() for x in (parsed.get("guest_labels") or []))
+                    if lbl and lbl[-1:] in label_to_idx
+                ]
                 raw_lbl = str(parsed.get("guest_label") or "").strip().upper()
-                m_lbl = raw_lbl[-1:] if raw_lbl else ""
-                if m_lbl in label_to_idx:
-                    guest_idx = label_to_idx[m_lbl]
+                legacy_lbl = raw_lbl[-1:] if raw_lbl else ""
+                if legacy_lbl in label_to_idx and legacy_lbl not in vlm_guest_labels:
+                    vlm_guest_labels.insert(0, legacy_lbl)
+                if vlm_guest_labels:
+                    guest_idx = label_to_idx[vlm_guest_labels[0]]
                     verified_by = "vlm"
                     reason = str(parsed.get("reason") or reason).strip()
+                    vlm_host_labels = [
+                        lbl[-1:]
+                        for lbl in (str(x).strip().upper() for x in (parsed.get("host_labels") or []))
+                        if lbl and lbl[-1:] in label_to_idx
+                    ]
             except Exception:
                 pass
+
+    # Only speakers the VLM classified as guests join the guest list; everyone
+    # it did not name stays a host, so a second guest is never mistaken for one
+    # and the host never reaches a portrait cover.
+    host_indices = {i for i in range(len(clusters)) if i != guest_idx}
+    if vlm_host_labels:
+        host_indices = {label_to_idx[lbl] for lbl in vlm_host_labels}
+        vlm_named = {label_to_idx[lbl] for lbl in vlm_guest_labels} | host_indices
+        host_indices |= {i for i in range(len(clusters)) if i not in vlm_named}
+    guest_indices = [i for i in range(len(clusters)) if i not in host_indices]
+    guest_indices.sort(key=lambda i: (float(clusters[i].get("first_seen", 0.0)), i))
 
     prof = GuestProfile(
         version=GUEST_PROFILE_VERSION,
         source=str(source_video),
         guest_name=guest_name,
         guest_embedding=clusters[guest_idx]["centroid"],
-        host_embeddings=[c["centroid"] for i, c in enumerate(clusters) if i != guest_idx],
+        guest_embeddings=[clusters[i]["centroid"] for i in guest_indices],
+        host_embeddings=[clusters[i]["centroid"] for i in sorted(host_indices)],
         verified_by=verified_by,
         reason=reason,
     )
@@ -914,6 +975,7 @@ def _serialize_frame(sf: SelectedFrame) -> dict[str, Any]:
                 "quality": f.quality,
                 "yaw": f.yaw,
                 "is_guest": f.is_guest,
+                "guest_index": f.guest_index,
                 **({"emb_b64": eb} if (eb := _encode_emb_b64(f.embedding)) else {}),
             }
             for f in sf.faces
@@ -935,6 +997,11 @@ def _deserialize_frame(data: dict[str, Any]) -> SelectedFrame | None:
             yaw=float(f.get("yaw", 0.0)),
             embedding=_decode_emb_b64(f.get("emb_b64")),
             is_guest=f.get("is_guest"),
+            guest_index=(
+                int(f["guest_index"])
+                if isinstance(f.get("guest_index"), (int, float))
+                else None
+            ),
         )
         for f in (data.get("faces") or [])
     ]
@@ -1041,12 +1108,20 @@ def build_hero_portrait_pool(
     guest_solos = [x for x in pool_base if (not x.is_two_shot) and any(f.is_guest is True for f in x.faces)]
     guest_two_shots = [x for x in pool_base if x.is_two_shot]
 
+    # Keep the best solo frame of every guest so a portrait cover can always
+    # fall back to the first-appearing guest, not just the highest-scoring one.
+    best_per_guest: dict[int, SelectedFrame] = {}
+    for item in sorted(guest_solos, key=lambda x: x.score, reverse=True):
+        rank = solo_guest_rank(item)
+        if rank is not None and rank < 99 and rank not in best_per_guest:
+            best_per_guest[rank] = item
+
     curated: list[SelectedFrame] = []
     seen_paths: set[Path] = set()
     ordered_candidates = (
-        (guest_solos[:4] + guest_two_shots[:2] + pool_base)
+        ([best_per_guest[r] for r in sorted(best_per_guest)] + guest_solos[:4] + guest_two_shots[:2] + pool_base)
         if prefer_solo
-        else (guest_two_shots[:4] + guest_solos[:2] + pool_base)
+        else ([best_per_guest[r] for r in sorted(best_per_guest)] + guest_two_shots[:4] + guest_solos[:2] + pool_base)
     )
     for item in ordered_candidates:
         if item.image_path in seen_paths:
@@ -1113,6 +1188,11 @@ def _fallback_from_hero_pool(hero_pool: list[SelectedFrame], fallback_index: int
     )
 
 
+def selected_frame_cache_path(sample_dir: Path, cache_key: str) -> Path:
+    """Cache file for a clip's chosen frame, versioned by the selection algorithm."""
+    return sample_dir / f"{cache_key}_selected_{HERO_POOL_SCHEMA_VERSION}.jpg"
+
+
 def select_best_frame_for_interval(
     source_video: Path,
     start_s: float,
@@ -1146,10 +1226,14 @@ def select_best_frame_for_interval(
 
     faces_map = detect_faces_batch([p for _, p in cands])
     best_sf: SelectedFrame | None = None
+    best_host: SelectedFrame | None = None
+    guest_frames = 0
+    host_frames = 0
     for ts, fp in cands:
+        raw = faces_map.get(str(fp), [])
         sc, valid_faces, is_two = score_candidate_frame(
             fp,
-            faces_map.get(str(fp), []),
+            raw,
             prefer_two_shot=prefer_two_shot,
             guest_profile=guest_profile,
             prefer_guest_solo=prefer_guest_solo,
@@ -1164,12 +1248,39 @@ def select_best_frame_for_interval(
         )
         if best_sf is None or sf.score > best_sf.score:
             best_sf = sf
+        if guest_profile is None or not valid_faces:
+            continue
+        # Screen-time tally: the clip's cover follows whoever is on screen
+        # most, so a host-led clip is not stamped with a guest two-shot.
+        if any(f.is_guest is True for f in valid_faces):
+            guest_frames += 1
+            continue
+        host_frames += 1
+        host_sc, host_faces, host_two = score_candidate_frame(
+            fp,
+            raw,
+            prefer_two_shot=prefer_two_shot,
+            guest_profile=None,
+            prefer_guest_solo=prefer_guest_solo,
+        )
+        if host_faces and host_sc >= 1.2:
+            host_sf = SelectedFrame(
+                image_path=fp,
+                timestamp_s=ts,
+                faces=annotate_faces_with_guest(host_faces, guest_profile),
+                is_two_shot=host_two,
+                score=host_sc - (0.5 if host_two else 0.0),
+                from_fallback=False,
+            )
+            if best_host is None or host_sf.score > best_host.score:
+                best_host = host_sf
 
     # Check if we got a valid crisp guest-verified portrait/two-shot inside this interval
     has_guest = best_sf is not None and any(f.is_guest is True for f in best_sf.faces)
     guest_ok = (guest_profile is None) or has_guest
-    if best_sf is not None and best_sf.faces and best_sf.score >= 1.2 and guest_ok:
-        chosen_raw = sample_dir / f"{cache_key}_selected.jpg"
+    host_led = best_host is not None and host_frames > guest_frames
+    if not host_led and best_sf is not None and best_sf.faces and best_sf.score >= 1.2 and guest_ok:
+        chosen_raw = selected_frame_cache_path(sample_dir, cache_key)
         best_sf.image_path.replace(chosen_raw)
         for _, fp in cands:
             fp.unlink(missing_ok=True)
@@ -1182,7 +1293,23 @@ def select_best_frame_for_interval(
             from_fallback=False,
         )
 
-    # Screen-share or host-only cutaway: clean up samples & rotate cleanly through guest-bearing hero_pool
+    # Host-led clip, or a guest frame too weak to use: keep the clip's own
+    # speaker instead of borrowing a guest frame from elsewhere in the video.
+    if best_host is not None:
+        chosen_raw = selected_frame_cache_path(sample_dir, cache_key)
+        best_host.image_path.replace(chosen_raw)
+        for _, fp in cands:
+            fp.unlink(missing_ok=True)
+        return SelectedFrame(
+            image_path=chosen_raw,
+            timestamp_s=best_host.timestamp_s,
+            faces=best_host.faces,
+            is_two_shot=best_host.is_two_shot,
+            score=best_host.score,
+            from_fallback=False,
+        )
+
+    # No usable face at all (screen share, graphics): rotate through hero_pool.
     for _, fp in cands:
         fp.unlink(missing_ok=True)
     fb = _fallback_from_hero_pool(hero_pool, fallback_index)
@@ -1190,9 +1317,10 @@ def select_best_frame_for_interval(
 
 
 def _pick_primary_face(cands: list[FaceBox]) -> FaceBox:
+    first_guests = [f for f in cands if f.is_guest is True and f.guest_index == 0]
     guests = [f for f in cands if f.is_guest is True]
     non_hosts = [f for f in cands if f.is_guest is not False]
-    pool = guests or non_hosts or cands
+    pool = first_guests or guests or non_hosts or cands
     return max(pool, key=lambda f: f.w * f.h * (0.5 + f.quality))
 
 
