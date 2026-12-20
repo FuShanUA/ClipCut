@@ -147,6 +147,17 @@ export interface PlatformStatus {
   login_message?: string;
 }
 
+export interface LLMCredentialStatus {
+  configured: boolean;
+  masked: string;
+  source: string;
+}
+
+export interface LLMCredentials {
+  credentials: Record<string, LLMCredentialStatus>;
+  config_path: string;
+}
+
 export interface CropConfig {
   enabled: boolean;
   x: number;

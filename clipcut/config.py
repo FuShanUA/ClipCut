@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 import yaml
@@ -11,12 +12,15 @@ DEFAULT_LOCAL_CONFIG_PATH = PROJECT_ROOT / "config" / "local.yaml"
 ASSETS_DIR = PROJECT_ROOT / "assets"
 
 
-def load_local_config(config_path: Path | None = None) -> dict[str, Any]:
+def local_config_path(config_path: Path | None = None) -> Path:
     if config_path is not None:
-        path = config_path
-    else:
-        env_p = os.environ.get("CLIPCUT_LOCAL_CONFIG", "").strip()
-        path = Path(env_p).expanduser() if env_p else DEFAULT_LOCAL_CONFIG_PATH
+        return config_path
+    env_p = os.environ.get("CLIPCUT_LOCAL_CONFIG", "").strip()
+    return Path(env_p).expanduser() if env_p else DEFAULT_LOCAL_CONFIG_PATH
+
+
+def load_local_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = local_config_path(config_path)
     if not path.is_file():
         return {}
     try:
@@ -25,6 +29,19 @@ def load_local_config(config_path: Path | None = None) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def save_local_config(data: dict[str, Any], config_path: Path | None = None) -> Path:
+    """Atomically rewrite local.yaml, keeping the previous file as local.yaml.bak."""
+    path = local_config_path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+    os.replace(tmp, path)
+    return path
 
 
 def load_editorial_config(config_path: Path | None = None) -> dict[str, Any]:

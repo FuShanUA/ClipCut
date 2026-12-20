@@ -22,7 +22,16 @@ from ..adapters.ingest import ingest_source, resolve_work_dir, scan_input_path
 from ..blur_mask import resolve_effective_blur_regions, sanitize_blur_region
 from ..blur_tracker import detect_blur_targets_at_time, track_blur_region
 from ..cancel import JobCancelToken, JobCancelledError, use_cancel_token
-from ..config import PROJECT_ROOT, load_editorial_config, load_editorial_raw, save_editorial_config, save_editorial_raw
+from ..config import (
+    PROJECT_ROOT,
+    load_editorial_config,
+    load_editorial_raw,
+    load_local_config,
+    local_config_path,
+    save_editorial_config,
+    save_editorial_raw,
+    save_local_config,
+)
 from ..crop import is_full_frame, resolve_effective_crop, sanitize_crop_rect
 from ..llm import MODEL_CATALOG, parse_provider_model
 from ..models import (
@@ -479,6 +488,11 @@ class UpdateModelsRequest(BaseModel):
     remix_model: str | None = None
     multimodal_provider: str | None = None
     multimodal_model: str | None = None
+
+
+class UpdateLLMCredentialsRequest(BaseModel):
+    dashscope_api_key: str | None = None
+    gemini_api_key: str | None = None
 
 
 class PatchClipRequest(BaseModel):
@@ -3512,6 +3526,56 @@ def update_models(req: UpdateModelsRequest):
         m["multimodal_provider"] = req.multimodal_provider
     save_editorial_config(cfg)
     return {"saved": True, "selected": get_models()["selected"]}
+
+
+def _mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "****"
+    return f"{value[:4]}****{value[-4:]}"
+
+
+def _llm_credentials_view() -> dict[str, Any]:
+    from ..llm import resolve_llm_api_key
+
+    credentials: dict[str, Any] = {}
+    for kind in ("dashscope", "gemini"):
+        key, source = resolve_llm_api_key(kind)
+        credentials[kind] = {
+            "configured": bool(key),
+            "masked": _mask_secret(key),
+            "source": source,
+        }
+    return {"credentials": credentials, "config_path": str(local_config_path())}
+
+
+@app.get("/api/models/credentials")
+def get_llm_credentials():
+    return _llm_credentials_view()
+
+
+@app.put("/api/models/credentials")
+def put_llm_credentials(req: UpdateLLMCredentialsRequest):
+    cfg = load_local_config()
+    llm_cfg = cfg.setdefault("llm", {})
+    if not isinstance(llm_cfg, dict):
+        llm_cfg = {}
+        cfg["llm"] = llm_cfg
+    changed = False
+    for field in ("dashscope_api_key", "gemini_api_key"):
+        value = getattr(req, field)
+        if value is None:
+            continue
+        value = value.strip()
+        if value:
+            llm_cfg[field] = value
+        else:
+            llm_cfg.pop(field, None)
+        changed = True
+    if changed:
+        save_local_config(cfg)
+    return _llm_credentials_view()
 
 
 @app.get("/api/config/editorial")

@@ -14,6 +14,7 @@ from google import genai
 from google.genai import types
 
 from .cancel import JobCancelledError, check_cancelled, get_current_cancel_token
+from .config import load_local_config
 
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 GOOGLE_HTTP_TIMEOUT_MS = 120_000
@@ -114,6 +115,30 @@ def _find_env_key(local_env: dict[str, str], *names: str) -> str | None:
     return None
 
 
+_LLM_KEY_NAMES = {
+    "dashscope": (("DASHSCOPE_API_KEY", "BAILIAN_API_KEY"), "dashscope_api_key"),
+    "gemini": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini_api_key"),
+}
+
+
+def resolve_llm_api_key(kind: str) -> tuple[str, str]:
+    """Return (key, source) with precedence: process env > config/local.yaml > .env files."""
+    names, cfg_field = _LLM_KEY_NAMES[kind]
+    for n in names:
+        val = os.environ.get(n, "").strip()
+        if val:
+            return val, f"环境变量 {n}"
+    val = str((load_local_config().get("llm") or {}).get(cfg_field) or "").strip()
+    if val:
+        return val, "config/local.yaml"
+    local_env = _load_local_env_vars()
+    for n in names:
+        val = str(local_env.get(n) or "").strip()
+        if val:
+            return val, ".env 文件"
+    return "", ""
+
+
 def _extract_json(raw: str) -> Any:
     text = raw.strip()
     text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
@@ -204,8 +229,8 @@ class ClipCutLLM:
     def __init__(self, models_cfg: dict[str, Any]):
         self.models_cfg = models_cfg
         self.local_env = _load_local_env_vars()
-        self.dashscope_key = _find_env_key(self.local_env, "DASHSCOPE_API_KEY", "BAILIAN_API_KEY")
-        self.gemini_key = _find_env_key(self.local_env, "GEMINI_API_KEY", "GOOGLE_API_KEY")
+        self.dashscope_key = resolve_llm_api_key("dashscope")[0] or None
+        self.gemini_key = resolve_llm_api_key("gemini")[0] or None
         self.vertex_project = (
             models_cfg.get("vertex_project")
             or _detect_adc_project()

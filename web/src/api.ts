@@ -7,6 +7,7 @@ import type {
   ContentFilterConfig,
   CropConfig,
   DetectBlurTargetsResponse,
+  LLMCredentials,
   NavigationConfig,
   PlatformStatus,
   ProjectManifest,
@@ -623,6 +624,14 @@ export const api = {
         multimodal_model: string;
       };
     }>("/api/models", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  getLLMCredentials: () => req<LLMCredentials>("/api/models/credentials"),
+
+  saveLLMCredentials: (payload: { dashscope_api_key?: string; gemini_api_key?: string }) =>
+    req<LLMCredentials>("/api/models/credentials", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),

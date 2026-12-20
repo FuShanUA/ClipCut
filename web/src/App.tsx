@@ -34,6 +34,7 @@ import type {
   CutSegment,
   DesensitizeScope,
   DetectedTargetBox,
+  LLMCredentials,
   NavigationConfig,
   PlatformStatus,
   PoliticalAction,
@@ -1325,10 +1326,30 @@ export default function App() {
     loadDefaultPubPlatforms()
   );
   const [settingsTab, setSettingsTab] = useState<"desensitize" | "publish" | "nav" | "models">("desensitize");
+  const [llmCreds, setLlmCreds] = useState<LLMCredentials | null>(null);
+  const [llmKeyDraft, setLlmKeyDraft] = useState<Record<string, string>>({});
+  const [llmKeyVisible, setLlmKeyVisible] = useState<Record<string, boolean>>({});
+  const [llmKeySaving, setLlmKeySaving] = useState<string | null>(null);
 
   function updateDefaultPubPlatforms(next: Record<string, boolean>) {
     setDefaultPubPlatformsState(next);
     persistDefaultPubPlatforms(next);
+  }
+
+  async function handleSaveLLMKey(kind: "dashscope" | "gemini", value: string) {
+    setLlmKeySaving(kind);
+    setErrorMsg(null);
+    try {
+      const res = await api.saveLLMCredentials(
+        kind === "dashscope" ? { dashscope_api_key: value } : { gemini_api_key: value }
+      );
+      setLlmCreds(res);
+      setLlmKeyDraft((prev) => ({ ...prev, [kind]: "" }));
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setLlmKeySaving(null);
+    }
   }
 
   useEffect(() => {
@@ -1355,6 +1376,10 @@ export default function App() {
         setPlatStatus(res.platforms);
         setDefaultPubPlatformsState((prev) => prev ?? resolvePubPlatforms(null, res.platforms));
       })
+      .catch(() => {});
+    api
+      .getLLMCredentials()
+      .then((res) => setLlmCreds(res))
       .catch(() => {});
     api
       .getContentFilterConfig()
@@ -10094,30 +10119,6 @@ export default function App() {
             })}
           </div>
 
-          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-            <div style={{ fontSize: 12, color: "var(--text-2)", marginBottom: 4 }}>手动输入本地视频或目录路径</div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                type="text"
-                style={{ flex: 1 }}
-                value={inputPath}
-                onChange={(e) => setInputPath(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleScanAndOpen()}
-                placeholder="/path/to/video.mp4"
-              />
-              <input
-                type="text"
-                style={{ width: 170 }}
-                value={sourceUrl}
-                onChange={(e) => setSourceUrl(e.target.value)}
-                placeholder="可选原链接"
-              />
-              <button type="button" className="primary" onClick={() => handleScanAndOpen()}>
-                载入
-              </button>
-            </div>
-          </div>
-
           <div
             style={{
               display: settingsTab === "models" ? "grid" : "none",
@@ -10145,6 +10146,96 @@ export default function App() {
                 ))}
               </select>
             </label>
+          </div>
+
+          <div
+            style={{
+              display: settingsTab === "models" ? "flex" : "none",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>API Key</span>
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-2)" }}>
+                {llmCreds?.config_path || ""}
+              </span>
+            </div>
+            {(["dashscope", "gemini"] as const).map((kind) => {
+              const cred = llmCreds?.credentials[kind];
+              const draft = llmKeyDraft[kind] || "";
+              const saving = llmKeySaving === kind;
+              return (
+                <div
+                  key={kind}
+                  style={{ display: "grid", gridTemplateColumns: "120px minmax(0, 1fr) auto", gap: 8, alignItems: "center" }}
+                >
+                  <span style={{ fontSize: 12 }}>{kind === "dashscope" ? "百炼（DashScope）" : "Gemini API"}</span>
+                  <input
+                    type={llmKeyVisible[kind] ? "text" : "password"}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={cred?.configured ? `已配置 ${cred.masked}` : "未配置"}
+                    value={draft}
+                    onChange={(e) => setLlmKeyDraft((prev) => ({ ...prev, [kind]: e.target.value }))}
+                  />
+                  <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                    <span className={`tag ${cred?.configured ? "cached" : "dirty"}`} title={cred?.source || ""}>
+                      {cred?.configured ? cred.source : "未配置"}
+                    </span>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => setLlmKeyVisible((prev) => ({ ...prev, [kind]: !prev[kind] }))}
+                    >
+                      {llmKeyVisible[kind] ? "隐藏" : "显示"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`sm${draft.trim() ? " primary" : ""}`}
+                      disabled={!draft.trim() || saving}
+                      onClick={() => void handleSaveLLMKey(kind, draft.trim())}
+                    >
+                      {saving ? "保存中..." : "保存"}
+                    </button>
+                    {cred?.configured && cred.source === "config/local.yaml" && (
+                      <button
+                        type="button"
+                        className="sm"
+                        disabled={saving}
+                        onClick={() => void handleSaveLLMKey(kind, "")}
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+            <div style={{ fontSize: 12, color: "var(--text-2)", marginBottom: 4 }}>手动输入本地视频或目录路径</div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                type="text"
+                style={{ flex: 1 }}
+                value={inputPath}
+                onChange={(e) => setInputPath(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleScanAndOpen()}
+                placeholder="/path/to/video.mp4"
+              />
+              <input
+                type="text"
+                style={{ width: 170 }}
+                value={sourceUrl}
+                onChange={(e) => setSourceUrl(e.target.value)}
+                placeholder="可选原链接"
+              />
+              <button type="button" className="primary" onClick={() => handleScanAndOpen()}>
+                载入
+              </button>
+            </div>
           </div>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 6 }}>
