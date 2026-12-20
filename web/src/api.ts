@@ -643,6 +643,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  testLLMProvider: (payload: { provider: string; model?: string }) =>
+    req<{ ok: boolean; provider: string; model: string; elapsed_ms: number; reply: string }>(
+      "/api/models/providers/test",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
   getEditorialYaml: () => req<{ raw_yaml: string }>("/api/config/editorial"),
 
   saveEditorialYaml: (rawYaml: string) =>

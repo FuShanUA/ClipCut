@@ -23,11 +23,13 @@ PROVIDER_LABELS = {
     "dashscope": "百炼（DashScope）",
     "gemini": "Gemini API",
     "vertex": "Vertex AI",
+    "custom": "自定义（OpenAI 兼容）",
 }
 DEFAULT_BASE_URLS = {
     "dashscope": DASHSCOPE_BASE_URL,
     "gemini": "",
     "vertex": "",
+    "custom": "",
 }
 
 DEFAULT_TEXT_FALLBACK_MODELS = [
@@ -120,11 +122,13 @@ def _detect_adc_project() -> str | None:
 _LLM_KEY_NAMES = {
     "dashscope": (("DASHSCOPE_API_KEY", "BAILIAN_API_KEY"), "dashscope_api_key"),
     "gemini": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini_api_key"),
+    "custom": (("CUSTOM_API_KEY",), "custom_api_key"),
 }
 _LLM_SETTING_ENV_NAMES = {
     "vertex_project": ("GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT_ID"),
     "vertex_location": ("GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION"),
     "vertex_sa_key_path": ("VERTEX_SA_KEY_PATH", "GOOGLE_APPLICATION_CREDENTIALS"),
+    "custom_base_url": ("CUSTOM_API_BASE",),
 }
 
 
@@ -193,7 +197,7 @@ def parse_provider_model(spec: str, default_provider: str) -> tuple[str, str]:
     if ":" in spec:
         prov, mod = spec.split(":", 1)
         prov = prov.strip().lower()
-        if prov in ("dashscope", "bailian", "vertex", "gemini"):
+        if prov in ("dashscope", "bailian", "vertex", "gemini", "custom"):
             return ("dashscope" if prov == "bailian" else prov), mod.strip()
     raw = spec.strip()
     low = raw.lower()
@@ -258,9 +262,11 @@ class ClipCutLLM:
         self.local_env = _load_local_env_vars()
         self.dashscope_key = resolve_llm_api_key("dashscope")[0] or None
         self.gemini_key = resolve_llm_api_key("gemini")[0] or None
+        self.custom_key = resolve_llm_api_key("custom")[0] or None
         self.dashscope_base_url = resolve_llm_base_url("dashscope")[0]
         self.gemini_base_url = resolve_llm_base_url("gemini")[0]
         self.vertex_base_url = resolve_llm_base_url("vertex")[0]
+        self.custom_base_url = resolve_llm_base_url("custom")[0]
         self.vertex_project = (
             models_cfg.get("vertex_project")
             or resolve_llm_setting("vertex_project")[0]
@@ -345,13 +351,41 @@ class ClipCutLLM:
         media_bytes: bytes | None,
         media_mime: str | None,
     ) -> LLMCallResult:
-        if not self.dashscope_key:
-            raise RuntimeError("未检测到 DASHSCOPE_API_KEY（百炼 API Key）")
+        return self._call_openai_compatible(
+            base_url=self.dashscope_base_url,
+            api_key=self.dashscope_key,
+            model=model,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            media_bytes=media_bytes,
+            media_mime=media_mime,
+        )
+
+    def _call_openai_compatible(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None,
+        provider: str = "dashscope",
+        model: str,
+        prompt: str,
+        system_instruction: str | None,
+        temperature: float,
+        max_output_tokens: int,
+        media_bytes: bytes | None,
+        media_mime: str | None,
+    ) -> LLMCallResult:
+        if not api_key:
+            raise RuntimeError("未配置该提供商的 API Key")
+        if not base_url:
+            raise RuntimeError("未配置该提供商的接口地址")
 
         t0 = time.monotonic()
-        url = f"{self.dashscope_base_url.rstrip('/')}/chat/completions"
+        url = f"{base_url.rstrip('/')}/chat/completions"
         headers = {
-            "Authorization": f"Bearer {self.dashscope_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
 
@@ -479,7 +513,7 @@ class ClipCutLLM:
             text=raw_text,
             parsed=parsed,
             model=model,
-            provider="dashscope",
+            provider=provider,
             prompt_tokens=int(usage.get("prompt_tokens") or 0),
             output_tokens=int(usage.get("completion_tokens") or 0),
             elapsed_ms=elapsed_ms,
@@ -589,7 +623,20 @@ class ClipCutLLM:
             if skip_vertex and prov == "vertex":
                 continue
             try:
-                if prov == "dashscope":
+                if prov in ("dashscope", "custom"):
+                    if prov == "custom":
+                        return self._call_openai_compatible(
+                            base_url=self.custom_base_url,
+                            api_key=self.custom_key,
+                            provider="custom",
+                            model=mod,
+                            prompt=prompt,
+                            system_instruction=system_instruction,
+                            temperature=temperature,
+                            max_output_tokens=max_output_tokens,
+                            media_bytes=media_bytes,
+                            media_mime=media_mime,
+                        )
                     return self._call_dashscope(
                         model=mod,
                         prompt=prompt,
@@ -644,3 +691,37 @@ class ClipCutLLM:
             else errors[:4] + [f"...（省略 {len(errors) - 7} 条中间错误）..."] + errors[-3:]
         )
         raise RuntimeError("LLM 调用失败（所有配置模型均不可用）:\n" + "\n".join(shown))
+
+    def test_connection(self, *, provider: str, model: str) -> dict[str, Any]:
+        """Send a tiny request through one provider to verify key, base URL and model id."""
+        prov = (provider or "dashscope").strip().lower()
+        mod = (model or "").strip()
+        if not mod:
+            raise RuntimeError("请先填写模型 ID")
+        kwargs: dict[str, Any] = dict(
+            model=mod,
+            prompt='Return exactly this JSON: {"ok": true}',
+            system_instruction=None,
+            temperature=0,
+            max_output_tokens=16,
+            media_bytes=None,
+            media_mime=None,
+        )
+        if prov in ("dashscope", "custom"):
+            res = self._call_openai_compatible(
+                base_url=self.custom_base_url if prov == "custom" else self.dashscope_base_url,
+                api_key=self.custom_key if prov == "custom" else self.dashscope_key,
+                provider=prov,
+                **kwargs,
+            )
+        elif prov in ("gemini", "vertex"):
+            res = self._call_google(provider=prov, **kwargs)
+        else:
+            raise RuntimeError(f"不支持的提供商: {provider}")
+        return {
+            "ok": True,
+            "provider": res.provider,
+            "model": res.model,
+            "elapsed_ms": res.elapsed_ms,
+            "reply": (res.text or "")[:120],
+        }

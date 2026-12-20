@@ -589,8 +589,9 @@ const LLM_PROVIDER_LABELS: Record<string, string> = {
   dashscope: "百炼（DashScope）",
   gemini: "Gemini API",
   vertex: "Vertex AI",
+  custom: "自定义（OpenAI 兼容）",
 };
-const LLM_PROVIDER_ORDER = ["dashscope", "gemini", "vertex"];
+const LLM_PROVIDER_ORDER = ["dashscope", "gemini", "vertex", "custom"];
 const LLM_PROVIDER_FIELD_LABELS: Record<string, string> = {
   api_key: "API Key",
   base_url: "接口地址",
@@ -1350,6 +1351,9 @@ export default function App() {
   const [llmSecretVisible, setLlmSecretVisible] = useState<Record<string, boolean>>({});
   const [llmProviderSaving, setLlmProviderSaving] = useState<string | null>(null);
   const [llmProviderExpanded, setLlmProviderExpanded] = useState<Record<string, boolean>>({});
+  const [customModelEdit, setCustomModelEdit] = useState<Record<string, { provider: string; value: string }>>({});
+  const [llmTesting, setLlmTesting] = useState<string | null>(null);
+  const [llmTestResult, setLlmTestResult] = useState<Record<string, string>>({});
 
   function updateDefaultPubPlatforms(next: Record<string, boolean>) {
     setDefaultPubPlatformsState(next);
@@ -1384,6 +1388,25 @@ export default function App() {
       setErrorMsg(String(err));
     } finally {
       setLlmProviderSaving(null);
+    }
+  }
+
+  async function handleTestLLMProvider(provider: string) {
+    const model = [textModelSpec, mmModelSpec]
+      .map((spec) => splitModelSpec(spec))
+      .find((s) => s.provider === provider)?.model;
+    setLlmTesting(provider);
+    setLlmTestResult((prev) => ({ ...prev, [provider]: "" }));
+    try {
+      const res = await api.testLLMProvider({ provider, model: model || undefined });
+      setLlmTestResult((prev) => ({
+        ...prev,
+        [provider]: `连接正常 · ${res.model} · ${res.elapsed_ms} ms`,
+      }));
+    } catch (err) {
+      setLlmTestResult((prev) => ({ ...prev, [provider]: String(err) }));
+    } finally {
+      setLlmTesting(null);
     }
   }
 
@@ -10168,8 +10191,23 @@ export default function App() {
               ] as const
             ).map(([kind, label, spec]) => {
               const { provider, model } = splitModelSpec(spec);
-              const providers = Array.from(new Set(modelCatalog[kind].map((m) => m.provider)));
-              const models = modelCatalog[kind].filter((m) => m.provider === provider);
+              const edit = customModelEdit[kind];
+              const shownProvider = edit?.provider ?? provider;
+              const providers = LLM_PROVIDER_ORDER.filter(
+                (p) => p === "custom" || modelCatalog[kind].some((m) => m.provider === p)
+              );
+              const models = modelCatalog[kind].filter((m) => m.provider === shownProvider);
+              const usingCustomInput = Boolean(edit) || !models.some((m) => m.model === model);
+              const commitCustomModel = (value: string) => {
+                const target = edit?.provider ?? shownProvider;
+                const v = value.trim();
+                setCustomModelEdit((prev) => {
+                  const next = { ...prev };
+                  delete next[kind];
+                  return next;
+                });
+                if (v && v !== model) void handleModelChange(kind, `${target}:${v}`);
+              };
               return (
                 <div
                   key={kind}
@@ -10177,13 +10215,22 @@ export default function App() {
                 >
                   <span style={{ fontSize: 12, color: "var(--text-2)" }}>{label}</span>
                   <select
-                      aria-label={`${label}提供商`}
-                      value={provider}
-                      onChange={(e) => {
-                        const nextProvider = e.target.value;
-                        const first = modelCatalog[kind].find((m) => m.provider === nextProvider);
-                        if (first) void handleModelChange(kind, `${nextProvider}:${first.model}`);
-                      }}
+                    aria-label={`${label}提供商`}
+                    value={shownProvider}
+                    onChange={(e) => {
+                      const nextProvider = e.target.value;
+                      const first = modelCatalog[kind].find((m) => m.provider === nextProvider);
+                      if (first) {
+                        setCustomModelEdit((prev) => {
+                          const next = { ...prev };
+                          delete next[kind];
+                          return next;
+                        });
+                        void handleModelChange(kind, `${nextProvider}:${first.model}`);
+                      } else {
+                        setCustomModelEdit((prev) => ({ ...prev, [kind]: { provider: nextProvider, value: "" } }));
+                      }
+                    }}
                   >
                     {providers.map((p) => (
                       <option key={p} value={p}>
@@ -10191,13 +10238,55 @@ export default function App() {
                       </option>
                     ))}
                   </select>
-                  <select aria-label={label} value={spec} onChange={(e) => void handleModelChange(kind, e.target.value)}>
+                  {usingCustomInput ? (
+                    <input
+                      aria-label={label}
+                      autoFocus
+                      spellCheck={false}
+                      list={`llm-models-${kind}-${shownProvider}`}
+                      placeholder="输入模型 ID，例如 gpt-4o-mini"
+                      value={edit?.value ?? model}
+                      onChange={(e) =>
+                        setCustomModelEdit((prev) => ({
+                          ...prev,
+                          [kind]: { provider: shownProvider, value: e.target.value },
+                        }))
+                      }
+                      onBlur={(e) => commitCustomModel(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          commitCustomModel((e.target as HTMLInputElement).value);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <select
+                      aria-label={label}
+                      value={spec}
+                      onChange={(e) => {
+                        if (e.target.value === "__custom__") {
+                          setCustomModelEdit((prev) => ({ ...prev, [kind]: { provider: shownProvider, value: "" } }));
+                        } else {
+                          void handleModelChange(kind, e.target.value);
+                        }
+                      }}
+                    >
+                      {models.map((m) => (
+                        <option key={m.model} value={`${provider}:${m.model}`}>
+                          {m.label.replace(/^[^·]*·\s*/, "")}
+                        </option>
+                      ))}
+                      <option value="__custom__">其他模型（手动输入 ID）…</option>
+                    </select>
+                  )}
+                  <datalist id={`llm-models-${kind}-${shownProvider}`}>
                     {models.map((m) => (
-                      <option key={m.model} value={`${provider}:${m.model}`}>
+                      <option key={m.model} value={m.model}>
                         {m.label.replace(/^[^·]*·\s*/, "")}
                       </option>
                     ))}
-                  </select>
+                  </datalist>
                 </div>
               );
             })}
@@ -10218,7 +10307,10 @@ export default function App() {
             </div>
             {(() => {
               const activeProviders = new Set(
-                [textModelSpec, mmModelSpec].map((spec) => splitModelSpec(spec).provider)
+                [
+                  ...[textModelSpec, mmModelSpec].map((spec) => splitModelSpec(spec).provider),
+                  ...Object.values(customModelEdit).map((e) => e.provider),
+                ]
               );
               const ordered = [
                 ...LLM_PROVIDER_ORDER.filter((p) => activeProviders.has(p)),
@@ -10243,14 +10335,24 @@ export default function App() {
                       </div>
                       <div style={{ display: "flex", gap: 4 }}>
                         {expanded && (
-                          <button
-                            type="button"
-                            className={`sm${dirty ? " primary" : ""}`}
-                            disabled={!dirty || saving}
-                            onClick={() => void handleSaveLLMProvider(prov)}
-                          >
-                            {saving ? "保存中..." : "保存"}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="sm"
+                              disabled={llmTesting === prov}
+                              onClick={() => void handleTestLLMProvider(prov)}
+                            >
+                              {llmTesting === prov ? "测试中..." : "测试连接"}
+                            </button>
+                            <button
+                              type="button"
+                              className={`sm${dirty ? " primary" : ""}`}
+                              disabled={!dirty || saving}
+                              onClick={() => void handleSaveLLMProvider(prov)}
+                            >
+                              {saving ? "保存中..." : "保存"}
+                            </button>
+                          </>
                         )}
                         {!inUse && (
                           <button
@@ -10263,6 +10365,16 @@ export default function App() {
                         )}
                       </div>
                     </div>
+                    {expanded && llmTestResult[prov] && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: llmTestResult[prov].startsWith("连接正常") ? "var(--green)" : "var(--red)",
+                        }}
+                      >
+                        {llmTestResult[prov]}
+                      </div>
+                    )}
                     {expanded && Object.entries(info?.fields || {}).map(([field, meta]) => {
                       const isSecret = field === "api_key";
                       const secretKey = `${prov}:${field}`;

@@ -507,6 +507,11 @@ class UpdateLLMProviderRequest(BaseModel):
     sa_key_path: str | None = None
 
 
+class TestLLMProviderRequest(BaseModel):
+    provider: str
+    model: str | None = None
+
+
 class PatchClipRequest(BaseModel):
     enabled: bool | None = None
     title: str | None = None
@@ -3552,6 +3557,7 @@ _LLM_PROVIDER_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
     "dashscope": (("api_key", "API Key"), ("base_url", "接口地址")),
     "gemini": (("api_key", "API Key"), ("base_url", "接口地址")),
     "vertex": (("project", "项目 ID"), ("location", "区域"), ("sa_key_path", "服务账号密钥路径")),
+    "custom": (("api_key", "API Key"), ("base_url", "接口地址")),
 }
 _LLM_SECRET_FIELDS = {"api_key"}
 
@@ -3606,6 +3612,39 @@ def put_llm_provider(req: UpdateLLMProviderRequest):
     if changed:
         save_local_config(cfg)
     return _llm_providers_view()
+
+
+@app.post("/api/models/providers/test")
+def test_llm_provider(req: TestLLMProviderRequest):
+    from ..llm import ClipCutLLM
+
+    prov = str(req.provider or "").strip().lower()
+    if prov not in _LLM_PROVIDER_FIELDS:
+        raise HTTPException(status_code=400, detail=f"不支持的提供商: {req.provider}")
+    model = (req.model or "").strip()
+    if not model:
+        selected = get_models()["selected"]
+        for spec in (
+            f"{selected.get('text_provider', 'dashscope')}:{selected.get('text_model', '')}",
+            f"{selected.get('multimodal_provider', 'dashscope')}:{selected.get('multimodal_model', '')}",
+        ):
+            p, m = parse_provider_model(str(spec or ""), "dashscope")
+            if p == prov and m:
+                model = m
+                break
+    if not model:
+        for item in MODEL_CATALOG.get("text", []) + MODEL_CATALOG.get("multimodal", []):
+            if item.get("provider") == prov and item.get("model"):
+                model = str(item["model"])
+                break
+    if not model:
+        raise HTTPException(status_code=400, detail="请先填写要测试的模型 ID")
+    try:
+        return ClipCutLLM(load_editorial_config().get("models") or {}).test_connection(provider=prov, model=model)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/config/editorial")
