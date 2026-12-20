@@ -19,6 +19,16 @@ from .config import load_local_config
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 GOOGLE_HTTP_TIMEOUT_MS = 120_000
 _DASHSCOPE_MODEL_PREFIXES = ("qwen", "qwq", "qvq", "glm-", "kimi", "deepseek", "minimax/")
+PROVIDER_LABELS = {
+    "dashscope": "百炼（DashScope）",
+    "gemini": "Gemini API",
+    "vertex": "Vertex AI",
+}
+DEFAULT_BASE_URLS = {
+    "dashscope": DASHSCOPE_BASE_URL,
+    "gemini": "",
+    "vertex": "",
+}
 
 DEFAULT_TEXT_FALLBACK_MODELS = [
     "dashscope:qwen3.8-max",
@@ -107,17 +117,14 @@ def _detect_adc_project() -> str | None:
         return None
 
 
-def _find_env_key(local_env: dict[str, str], *names: str) -> str | None:
-    for n in names:
-        val = os.environ.get(n) or local_env.get(n)
-        if val:
-            return val
-    return None
-
-
 _LLM_KEY_NAMES = {
     "dashscope": (("DASHSCOPE_API_KEY", "BAILIAN_API_KEY"), "dashscope_api_key"),
     "gemini": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini_api_key"),
+}
+_LLM_SETTING_ENV_NAMES = {
+    "vertex_project": ("GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT_ID"),
+    "vertex_location": ("GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION"),
+    "vertex_sa_key_path": ("VERTEX_SA_KEY_PATH", "GOOGLE_APPLICATION_CREDENTIALS"),
 }
 
 
@@ -137,6 +144,26 @@ def resolve_llm_api_key(kind: str) -> tuple[str, str]:
         if val:
             return val, ".env 文件"
     return "", ""
+
+
+def resolve_llm_setting(field: str) -> tuple[str, str]:
+    """Resolve a non-secret provider setting with precedence: env > config/local.yaml > .env files."""
+    val = str((load_local_config().get("llm") or {}).get(field) or "").strip()
+    if val:
+        return val, "config/local.yaml"
+    local_env = _load_local_env_vars()
+    for n in _LLM_SETTING_ENV_NAMES.get(field, ()):
+        val = os.environ.get(n, "").strip() or str(local_env.get(n) or "").strip()
+        if val:
+            return val, f"环境变量 {n}" if os.environ.get(n, "").strip() else ".env 文件"
+    return "", ""
+
+
+def resolve_llm_base_url(provider: str) -> tuple[str, str]:
+    val, source = resolve_llm_setting(f"{provider}_base_url")
+    if val:
+        return val, source
+    return DEFAULT_BASE_URLS.get(provider, ""), "默认" if DEFAULT_BASE_URLS.get(provider) else ""
 
 
 def _extract_json(raw: str) -> Any:
@@ -231,15 +258,18 @@ class ClipCutLLM:
         self.local_env = _load_local_env_vars()
         self.dashscope_key = resolve_llm_api_key("dashscope")[0] or None
         self.gemini_key = resolve_llm_api_key("gemini")[0] or None
+        self.dashscope_base_url = resolve_llm_base_url("dashscope")[0]
+        self.gemini_base_url = resolve_llm_base_url("gemini")[0]
+        self.vertex_base_url = resolve_llm_base_url("vertex")[0]
         self.vertex_project = (
             models_cfg.get("vertex_project")
+            or resolve_llm_setting("vertex_project")[0]
             or _detect_adc_project()
-            or _find_env_key(self.local_env, "GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT_ID")
             or ""
         )
         self.vertex_location = (
             models_cfg.get("vertex_location")
-            or _find_env_key(self.local_env, "GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION")
+            or resolve_llm_setting("vertex_location")[0]
             or "global"
         )
         self._vertex_client: genai.Client | None = None
@@ -248,7 +278,7 @@ class ClipCutLLM:
     def _get_vertex_client(self) -> genai.Client | None:
         if self._vertex_client is not None:
             return self._vertex_client
-        sa_path_str = _find_env_key(self.local_env, "VERTEX_SA_KEY_PATH", "GOOGLE_APPLICATION_CREDENTIALS")
+        sa_path_str = resolve_llm_setting("vertex_sa_key_path")[0]
         if sa_path_str:
             sa_path = Path(sa_path_str).expanduser()
             if sa_path.exists():
@@ -266,7 +296,9 @@ class ClipCutLLM:
                         project=sa_proj,
                         location=self.vertex_location,
                         credentials=creds,
-                        http_options=types.HttpOptions(timeout=GOOGLE_HTTP_TIMEOUT_MS),
+                        http_options=types.HttpOptions(
+                            timeout=GOOGLE_HTTP_TIMEOUT_MS, base_url=self.vertex_base_url or None
+                        ),
                     )
                     return self._vertex_client
                 except Exception:
@@ -280,7 +312,7 @@ class ClipCutLLM:
                 vertexai=True,
                 project=self.vertex_project,
                 location=self.vertex_location,
-                http_options=types.HttpOptions(timeout=GOOGLE_HTTP_TIMEOUT_MS),
+                http_options=types.HttpOptions(timeout=GOOGLE_HTTP_TIMEOUT_MS, base_url=self.vertex_base_url or None),
             )
             return self._vertex_client
         except Exception:
@@ -294,7 +326,9 @@ class ClipCutLLM:
         try:
             self._gemini_client = genai.Client(
                 api_key=self.gemini_key,
-                http_options=types.HttpOptions(api_version="v1beta", timeout=GOOGLE_HTTP_TIMEOUT_MS),
+                http_options=types.HttpOptions(
+                    api_version="v1beta", timeout=GOOGLE_HTTP_TIMEOUT_MS, base_url=self.gemini_base_url or None
+                ),
             )
             return self._gemini_client
         except Exception:
@@ -315,7 +349,7 @@ class ClipCutLLM:
             raise RuntimeError("未检测到 DASHSCOPE_API_KEY（百炼 API Key）")
 
         t0 = time.monotonic()
-        url = f"{DASHSCOPE_BASE_URL}/chat/completions"
+        url = f"{self.dashscope_base_url.rstrip('/')}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.dashscope_key}",
             "Content-Type": "application/json",

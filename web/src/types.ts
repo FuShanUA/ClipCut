@@ -147,14 +147,19 @@ export interface PlatformStatus {
   login_message?: string;
 }
 
-export interface LLMCredentialStatus {
-  configured: boolean;
-  masked: string;
+export interface LLMProviderField {
+  value: string;
+  masked?: string;
   source: string;
 }
 
-export interface LLMCredentials {
-  credentials: Record<string, LLMCredentialStatus>;
+export interface LLMProviderConfig {
+  label: string;
+  fields: Record<string, LLMProviderField>;
+}
+
+export interface LLMProviders {
+  providers: Record<string, LLMProviderConfig>;
   config_path: string;
 }
 

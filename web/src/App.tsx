@@ -34,7 +34,7 @@ import type {
   CutSegment,
   DesensitizeScope,
   DetectedTargetBox,
-  LLMCredentials,
+  LLMProviders,
   NavigationConfig,
   PlatformStatus,
   PoliticalAction,
@@ -585,6 +585,25 @@ const PLAT_LABELS: Record<string, string> = {
   bilibili: "B站",
   xiaohongshu: "小红书",
 };
+const LLM_PROVIDER_LABELS: Record<string, string> = {
+  dashscope: "百炼（DashScope）",
+  gemini: "Gemini API",
+  vertex: "Vertex AI",
+};
+const LLM_PROVIDER_ORDER = ["dashscope", "gemini", "vertex"];
+const LLM_PROVIDER_FIELD_LABELS: Record<string, string> = {
+  api_key: "API Key",
+  base_url: "接口地址",
+  project: "项目 ID",
+  location: "区域",
+  sa_key_path: "服务账号密钥路径",
+};
+
+function splitModelSpec(spec: string): { provider: string; model: string } {
+  const idx = spec.indexOf(":");
+  if (idx <= 0) return { provider: "dashscope", model: spec };
+  return { provider: spec.slice(0, idx), model: spec.slice(idx + 1) };
+}
 
 const PUB_PLATFORMS = ["wechat", "bilibili", "xiaohongshu"] as const;
 const DEFAULT_PUB_PLATFORMS_KEY = "clipcut:default_pub_platforms:v1";
@@ -1326,29 +1345,45 @@ export default function App() {
     loadDefaultPubPlatforms()
   );
   const [settingsTab, setSettingsTab] = useState<"desensitize" | "publish" | "nav" | "models">("desensitize");
-  const [llmCreds, setLlmCreds] = useState<LLMCredentials | null>(null);
-  const [llmKeyDraft, setLlmKeyDraft] = useState<Record<string, string>>({});
-  const [llmKeyVisible, setLlmKeyVisible] = useState<Record<string, boolean>>({});
-  const [llmKeySaving, setLlmKeySaving] = useState<string | null>(null);
+  const [llmProviders, setLlmProviders] = useState<LLMProviders | null>(null);
+  const [llmProviderDraft, setLlmProviderDraft] = useState<Record<string, Record<string, string>>>({});
+  const [llmSecretVisible, setLlmSecretVisible] = useState<Record<string, boolean>>({});
+  const [llmProviderSaving, setLlmProviderSaving] = useState<string | null>(null);
+  const [llmProviderExpanded, setLlmProviderExpanded] = useState<Record<string, boolean>>({});
 
   function updateDefaultPubPlatforms(next: Record<string, boolean>) {
     setDefaultPubPlatformsState(next);
     persistDefaultPubPlatforms(next);
   }
 
-  async function handleSaveLLMKey(kind: "dashscope" | "gemini", value: string) {
-    setLlmKeySaving(kind);
+  async function handleSaveLLMProvider(provider: string) {
+    const draft = llmProviderDraft[provider] || {};
+    const payload: Parameters<typeof api.saveLLMProvider>[0] = { provider };
+    Object.entries(draft).forEach(([field, value]) => {
+      if (value.trim()) (payload as Record<string, string>)[field] = value.trim();
+    });
+    setLlmProviderSaving(provider);
     setErrorMsg(null);
     try {
-      const res = await api.saveLLMCredentials(
-        kind === "dashscope" ? { dashscope_api_key: value } : { gemini_api_key: value }
-      );
-      setLlmCreds(res);
-      setLlmKeyDraft((prev) => ({ ...prev, [kind]: "" }));
+      const res = await api.saveLLMProvider(payload);
+      setLlmProviders(res);
+      setLlmProviderDraft((prev) => ({ ...prev, [provider]: {} }));
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
-      setLlmKeySaving(null);
+      setLlmProviderSaving(null);
+    }
+  }
+
+  async function handleClearLLMProviderField(provider: string, field: string) {
+    setLlmProviderSaving(provider);
+    setErrorMsg(null);
+    try {
+      setLlmProviders(await api.saveLLMProvider({ provider, [field]: "" }));
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setLlmProviderSaving(null);
     }
   }
 
@@ -1378,8 +1413,8 @@ export default function App() {
       })
       .catch(() => {});
     api
-      .getLLMCredentials()
-      .then((res) => setLlmCreds(res))
+      .getLLMProviders()
+      .then((res) => setLlmProviders(res))
       .catch(() => {});
     api
       .getContentFilterConfig()
@@ -10121,31 +10156,51 @@ export default function App() {
 
           <div
             style={{
-              display: settingsTab === "models" ? "grid" : "none",
-              gridTemplateColumns: "1fr 1fr",
-              gap: 10,
+              display: settingsTab === "models" ? "flex" : "none",
+              flexDirection: "column",
+              gap: 8,
             }}
           >
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 12, color: "var(--text-2)" }}>文本分析模型</span>
-              <select value={textModelSpec} onChange={(e) => handleModelChange("text", e.target.value)}>
-                {modelCatalog.text.map((m) => (
-                  <option key={`${m.provider}:${m.model}`} value={`${m.provider}:${m.model}`}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 12, color: "var(--text-2)" }}>多模态复核模型</span>
-              <select value={mmModelSpec} onChange={(e) => handleModelChange("multimodal", e.target.value)}>
-                {modelCatalog.multimodal.map((m) => (
-                  <option key={`${m.provider}:${m.model}`} value={`${m.provider}:${m.model}`}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {(
+              [
+                ["text", "文本分析模型", textModelSpec],
+                ["multimodal", "多模态复核模型", mmModelSpec],
+              ] as const
+            ).map(([kind, label, spec]) => {
+              const { provider, model } = splitModelSpec(spec);
+              const providers = Array.from(new Set(modelCatalog[kind].map((m) => m.provider)));
+              const models = modelCatalog[kind].filter((m) => m.provider === provider);
+              return (
+                <div
+                  key={kind}
+                  style={{ display: "grid", gridTemplateColumns: "110px 200px minmax(0, 1fr)", gap: 8, alignItems: "center" }}
+                >
+                  <span style={{ fontSize: 12, color: "var(--text-2)" }}>{label}</span>
+                  <select
+                      aria-label={`${label}提供商`}
+                      value={provider}
+                      onChange={(e) => {
+                        const nextProvider = e.target.value;
+                        const first = modelCatalog[kind].find((m) => m.provider === nextProvider);
+                        if (first) void handleModelChange(kind, `${nextProvider}:${first.model}`);
+                      }}
+                  >
+                    {providers.map((p) => (
+                      <option key={p} value={p}>
+                        {LLM_PROVIDER_LABELS[p] || p}
+                      </option>
+                    ))}
+                  </select>
+                  <select aria-label={label} value={spec} onChange={(e) => void handleModelChange(kind, e.target.value)}>
+                    {models.map((m) => (
+                      <option key={m.model} value={`${provider}:${m.model}`}>
+                        {m.label.replace(/^[^·]*·\s*/, "")}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })}
           </div>
 
           <div
@@ -10156,62 +10211,133 @@ export default function App() {
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>API Key</span>
+              <span style={{ fontSize: 12, fontWeight: 600 }}>提供商配置</span>
               <span className="mono" style={{ fontSize: 11, color: "var(--text-2)" }}>
-                {llmCreds?.config_path || ""}
+                {llmProviders?.config_path || ""}
               </span>
             </div>
-            {(["dashscope", "gemini"] as const).map((kind) => {
-              const cred = llmCreds?.credentials[kind];
-              const draft = llmKeyDraft[kind] || "";
-              const saving = llmKeySaving === kind;
-              return (
-                <div
-                  key={kind}
-                  style={{ display: "grid", gridTemplateColumns: "120px minmax(0, 1fr) auto", gap: 8, alignItems: "center" }}
-                >
-                  <span style={{ fontSize: 12 }}>{kind === "dashscope" ? "百炼（DashScope）" : "Gemini API"}</span>
-                  <input
-                    type={llmKeyVisible[kind] ? "text" : "password"}
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder={cred?.configured ? `已配置 ${cred.masked}` : "未配置"}
-                    value={draft}
-                    onChange={(e) => setLlmKeyDraft((prev) => ({ ...prev, [kind]: e.target.value }))}
-                  />
-                  <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-                    <span className={`tag ${cred?.configured ? "cached" : "dirty"}`} title={cred?.source || ""}>
-                      {cred?.configured ? cred.source : "未配置"}
-                    </span>
-                    <button
-                      type="button"
-                      className="sm"
-                      onClick={() => setLlmKeyVisible((prev) => ({ ...prev, [kind]: !prev[kind] }))}
-                    >
-                      {llmKeyVisible[kind] ? "隐藏" : "显示"}
-                    </button>
-                    <button
-                      type="button"
-                      className={`sm${draft.trim() ? " primary" : ""}`}
-                      disabled={!draft.trim() || saving}
-                      onClick={() => void handleSaveLLMKey(kind, draft.trim())}
-                    >
-                      {saving ? "保存中..." : "保存"}
-                    </button>
-                    {cred?.configured && cred.source === "config/local.yaml" && (
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={saving}
-                        onClick={() => void handleSaveLLMKey(kind, "")}
-                      >
-                        清除
-                      </button>
-                    )}
-                  </div>
-                </div>
+            {(() => {
+              const activeProviders = new Set(
+                [textModelSpec, mmModelSpec].map((spec) => splitModelSpec(spec).provider)
               );
-            })}
+              const ordered = [
+                ...LLM_PROVIDER_ORDER.filter((p) => activeProviders.has(p)),
+                ...LLM_PROVIDER_ORDER.filter((p) => !activeProviders.has(p)),
+              ];
+              return ordered.map((prov) => {
+                const info = llmProviders?.providers[prov];
+                const draft = llmProviderDraft[prov] || {};
+                const saving = llmProviderSaving === prov;
+                const dirty = Object.values(draft).some((v) => v.trim());
+                const inUse = activeProviders.has(prov);
+                const expanded = inUse || Boolean(llmProviderExpanded[prov]);
+                return (
+                  <div
+                    key={prov}
+                    style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 8, borderTop: "1px solid var(--border)" }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>{LLM_PROVIDER_LABELS[prov] || prov}</span>
+                        {inUse ? <span className="tag cached">使用中</span> : <span className="tag">未使用</span>}
+                      </div>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        {expanded && (
+                          <button
+                            type="button"
+                            className={`sm${dirty ? " primary" : ""}`}
+                            disabled={!dirty || saving}
+                            onClick={() => void handleSaveLLMProvider(prov)}
+                          >
+                            {saving ? "保存中..." : "保存"}
+                          </button>
+                        )}
+                        {!inUse && (
+                          <button
+                            type="button"
+                            className="sm"
+                            onClick={() => setLlmProviderExpanded((prev) => ({ ...prev, [prov]: !prev[prov] }))}
+                          >
+                            {expanded ? "收起" : "展开"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {expanded && Object.entries(info?.fields || {}).map(([field, meta]) => {
+                      const isSecret = field === "api_key";
+                      const secretKey = `${prov}:${field}`;
+                      const draftValue = draft[field] ?? "";
+                      const statusText = isSecret
+                        ? meta.masked
+                          ? `${meta.masked} · ${meta.source}`
+                          : "未配置"
+                        : meta.source === "默认"
+                          ? `默认 ${meta.value}`
+                          : meta.value
+                            ? `${meta.value} · ${meta.source}`
+                            : "未配置";
+                      return (
+                        <div
+                          key={field}
+                          style={{ display: "grid", gridTemplateColumns: "110px minmax(0, 1fr) auto", gap: 8, alignItems: "center" }}
+                        >
+                          <span style={{ fontSize: 12, color: "var(--text-2)" }}>{LLM_PROVIDER_FIELD_LABELS[field] || field}</span>
+                          <div style={{ display: "flex", gap: 4, minWidth: 0 }}>
+                            <input
+                              style={{ flex: 1, minWidth: 0 }}
+                              type={isSecret && !llmSecretVisible[secretKey] ? "password" : "text"}
+                              autoComplete="off"
+                              spellCheck={false}
+                              placeholder={isSecret ? "输入新 Key" : "留空使用默认值"}
+                              value={draftValue}
+                              onChange={(e) =>
+                                setLlmProviderDraft((prev) => ({
+                                  ...prev,
+                                  [prov]: { ...(prev[prov] || {}), [field]: e.target.value },
+                                }))
+                              }
+                            />
+                            {isSecret && (
+                              <button
+                                type="button"
+                                className="sm"
+                                onClick={() => setLlmSecretVisible((prev) => ({ ...prev, [secretKey]: !prev[secretKey] }))}
+                              >
+                                {llmSecretVisible[secretKey] ? "隐藏" : "显示"}
+                              </button>
+                            )}
+                            {meta.source === "config/local.yaml" && !draftValue.trim() && (
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={saving}
+                                onClick={() => void handleClearLLMProviderField(prov, field)}
+                              >
+                                清除
+                              </button>
+                            )}
+                          </div>
+                          <span
+                            className="mono"
+                            title={statusText}
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-2)",
+                              maxWidth: 210,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {statusText}
+                          </span>
+                        </div>
+                      );
+                    })}
+                </div>
+                );
+              });
+            })()}
           </div>
 
           <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>

@@ -7,7 +7,7 @@ import type {
   ContentFilterConfig,
   CropConfig,
   DetectBlurTargetsResponse,
-  LLMCredentials,
+  LLMProviders,
   NavigationConfig,
   PlatformStatus,
   ProjectManifest,
@@ -628,10 +628,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getLLMCredentials: () => req<LLMCredentials>("/api/models/credentials"),
+  getLLMProviders: () => req<LLMProviders>("/api/models/providers"),
 
-  saveLLMCredentials: (payload: { dashscope_api_key?: string; gemini_api_key?: string }) =>
-    req<LLMCredentials>("/api/models/credentials", {
+  saveLLMProvider: (payload: {
+    provider: string;
+    api_key?: string;
+    base_url?: string;
+    project?: string;
+    location?: string;
+    sa_key_path?: string;
+  }) =>
+    req<LLMProviders>("/api/models/providers", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),

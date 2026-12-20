@@ -33,7 +33,15 @@ from ..config import (
     save_local_config,
 )
 from ..crop import is_full_frame, resolve_effective_crop, sanitize_crop_rect
-from ..llm import MODEL_CATALOG, parse_provider_model
+from ..llm import (
+    MODEL_CATALOG,
+    PROVIDER_LABELS,
+    _detect_adc_project,
+    parse_provider_model,
+    resolve_llm_api_key,
+    resolve_llm_base_url,
+    resolve_llm_setting,
+)
 from ..models import (
     BlurRegion,
     ClipBlurOverride,
@@ -490,9 +498,13 @@ class UpdateModelsRequest(BaseModel):
     multimodal_model: str | None = None
 
 
-class UpdateLLMCredentialsRequest(BaseModel):
-    dashscope_api_key: str | None = None
-    gemini_api_key: str | None = None
+class UpdateLLMProviderRequest(BaseModel):
+    provider: str
+    api_key: str | None = None
+    base_url: str | None = None
+    project: str | None = None
+    location: str | None = None
+    sa_key_path: str | None = None
 
 
 class PatchClipRequest(BaseModel):
@@ -3536,46 +3548,64 @@ def _mask_secret(value: str) -> str:
     return f"{value[:4]}****{value[-4:]}"
 
 
-def _llm_credentials_view() -> dict[str, Any]:
-    from ..llm import resolve_llm_api_key
-
-    credentials: dict[str, Any] = {}
-    for kind in ("dashscope", "gemini"):
-        key, source = resolve_llm_api_key(kind)
-        credentials[kind] = {
-            "configured": bool(key),
-            "masked": _mask_secret(key),
-            "source": source,
-        }
-    return {"credentials": credentials, "config_path": str(local_config_path())}
+_LLM_PROVIDER_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
+    "dashscope": (("api_key", "API Key"), ("base_url", "接口地址")),
+    "gemini": (("api_key", "API Key"), ("base_url", "接口地址")),
+    "vertex": (("project", "项目 ID"), ("location", "区域"), ("sa_key_path", "服务账号密钥路径")),
+}
+_LLM_SECRET_FIELDS = {"api_key"}
 
 
-@app.get("/api/models/credentials")
-def get_llm_credentials():
-    return _llm_credentials_view()
+def _llm_providers_view() -> dict[str, Any]:
+    providers: dict[str, Any] = {}
+    for prov, fields in _LLM_PROVIDER_FIELDS.items():
+        view: dict[str, Any] = {}
+        for field, _label in fields:
+            if field == "api_key":
+                value, source = resolve_llm_api_key(prov)
+                view[field] = {"value": "", "masked": _mask_secret(value), "source": source}
+            elif field == "base_url":
+                value, source = resolve_llm_base_url(prov)
+                view[field] = {"value": value, "masked": "", "source": source}
+            else:
+                value, source = resolve_llm_setting(f"{prov}_{field}")
+                if not value and prov == "vertex" and field == "project":
+                    value = _detect_adc_project() or ""
+                    source = "本机 gcloud ADC" if value else ""
+                view[field] = {"value": value, "masked": "", "source": source}
+        providers[prov] = {"label": PROVIDER_LABELS.get(prov, prov), "fields": view}
+    return {"providers": providers, "config_path": str(local_config_path())}
 
 
-@app.put("/api/models/credentials")
-def put_llm_credentials(req: UpdateLLMCredentialsRequest):
+@app.get("/api/models/providers")
+def get_llm_providers():
+    return _llm_providers_view()
+
+
+@app.put("/api/models/providers")
+def put_llm_provider(req: UpdateLLMProviderRequest):
+    prov = str(req.provider or "").strip().lower()
+    if prov not in _LLM_PROVIDER_FIELDS:
+        raise HTTPException(status_code=400, detail=f"不支持的提供商: {req.provider}")
     cfg = load_local_config()
     llm_cfg = cfg.setdefault("llm", {})
     if not isinstance(llm_cfg, dict):
         llm_cfg = {}
         cfg["llm"] = llm_cfg
     changed = False
-    for field in ("dashscope_api_key", "gemini_api_key"):
+    for field, _label in _LLM_PROVIDER_FIELDS[prov]:
         value = getattr(req, field)
         if value is None:
             continue
         value = value.strip()
         if value:
-            llm_cfg[field] = value
+            llm_cfg[f"{prov}_{field}"] = value
         else:
-            llm_cfg.pop(field, None)
+            llm_cfg.pop(f"{prov}_{field}", None)
         changed = True
     if changed:
         save_local_config(cfg)
-    return _llm_credentials_view()
+    return _llm_providers_view()
 
 
 @app.get("/api/config/editorial")
