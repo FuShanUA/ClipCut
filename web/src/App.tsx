@@ -585,6 +585,50 @@ const PLAT_LABELS: Record<string, string> = {
   xiaohongshu: "小红书",
 };
 
+const PUB_PLATFORMS = ["wechat", "bilibili", "xiaohongshu"] as const;
+const DEFAULT_PUB_PLATFORMS_KEY = "clipcut:default_pub_platforms:v1";
+
+function loadDefaultPubPlatforms(): Record<string, boolean> | null {
+  try {
+    const raw = window.localStorage.getItem(DEFAULT_PUB_PLATFORMS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const out: Record<string, boolean> = {};
+    PUB_PLATFORMS.forEach((p) => {
+      out[p] = Boolean(parsed[p]);
+    });
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function persistDefaultPubPlatforms(platforms: Record<string, boolean>) {
+  const out: Record<string, boolean> = {};
+  PUB_PLATFORMS.forEach((p) => {
+    out[p] = Boolean(platforms[p]);
+  });
+  try {
+    window.localStorage.setItem(DEFAULT_PUB_PLATFORMS_KEY, JSON.stringify(out));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function resolvePubPlatforms(
+  setting: Record<string, boolean> | null,
+  status: Record<string, PlatformStatus>
+): Record<string, boolean> {
+  if (setting) return setting;
+  const out: Record<string, boolean> = {};
+  PUB_PLATFORMS.forEach((p) => {
+    out[p] = Boolean(status[p]?.logged_in);
+  });
+  if (!Object.values(out).some(Boolean)) out.wechat = true;
+  return out;
+}
+
 function fmtTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   const h = Math.floor(s / 3600);
@@ -1277,6 +1321,15 @@ export default function App() {
   const [batchSkipPublished, setBatchSkipPublished] = useState(true);
   const [batchClipPick, setBatchClipPick] = useState<Record<string, boolean>>({});
   const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [defaultPubPlatforms, setDefaultPubPlatformsState] = useState<Record<string, boolean> | null>(() =>
+    loadDefaultPubPlatforms()
+  );
+  const [settingsTab, setSettingsTab] = useState<"desensitize" | "publish" | "nav" | "models">("desensitize");
+
+  function updateDefaultPubPlatforms(next: Record<string, boolean>) {
+    setDefaultPubPlatformsState(next);
+    persistDefaultPubPlatforms(next);
+  }
 
   useEffect(() => {
     api
@@ -1298,7 +1351,10 @@ export default function App() {
       .catch(() => {});
     api
       .getPublishStatus()
-      .then((res) => setPlatStatus(res.platforms))
+      .then((res) => {
+        setPlatStatus(res.platforms);
+        setDefaultPubPlatformsState((prev) => prev ?? resolvePubPlatforms(null, res.platforms));
+      })
       .catch(() => {});
     api
       .getContentFilterConfig()
@@ -4239,19 +4295,22 @@ export default function App() {
     }
   }
 
-  function openPublishModal(preselectPlatform?: string) {
+  async function openPublishModal(preselectPlatform?: string) {
     if (!manifest || !selectedId) return;
     const targetKey = getPublishTargetKey(selectedId);
     if (!targetKey) return;
     setErrorMsg(null);
     if (!pubLoginWatchPlat) setPubLoginNotice(null);
-    handleRefreshPublishStatus();
     if (preselectPlatform) {
+      void handleRefreshPublishStatus();
       setPubPlatforms({
         wechat: preselectPlatform === "wechat",
         bilibili: preselectPlatform === "bilibili",
         xiaohongshu: preselectPlatform === "xiaohongshu",
       });
+    } else {
+      const fresh = await handleRefreshPublishStatus();
+      setPubPlatforms(resolvePubPlatforms(defaultPubPlatforms, fresh || platStatus));
     }
 
     const defaults = computeDefaultPublishForm(manifest, selectedId);
@@ -4350,11 +4409,12 @@ export default function App() {
     }
   }
 
-  function openBatchPublishModal() {
+  async function openBatchPublishModal() {
     if (!manifest) return;
     setErrorMsg(null);
     if (!pubLoginWatchPlat) setPubLoginNotice(null);
-    handleRefreshPublishStatus();
+    const fresh = await handleRefreshPublishStatus();
+    setBatchPlatforms(resolvePubPlatforms(defaultPubPlatforms, fresh || platStatus));
     const initPick: Record<string, boolean> = {};
     selectedBatchPublishTargets.forEach((t) => {
       initPick[t.id] = t.ready;
@@ -9484,12 +9544,31 @@ export default function App() {
         {...({ closedby: "any" } as Record<string, string>)}
       >
         <div className="dialog-head">
-          <h2 id="settings-title">设置（脱敏策略、模型与手动载入）</h2>
+          <h2 id="settings-title">设置</h2>
           <form method="dialog">
             <button type="submit" className="sm">
               关闭
             </button>
           </form>
+        </div>
+        <div className="tabs" style={{ padding: "8px 16px 0", borderBottom: "1px solid var(--border)" }}>
+          {(
+            [
+              ["desensitize", "脱敏与政审"],
+              ["publish", "发布"],
+              ["nav", "画面与导航"],
+              ["models", "模型"],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`tab-btn ${settingsTab === id ? "active" : ""}`}
+              onClick={() => setSettingsTab(id)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
         <div className="dialog-body scroller" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div
@@ -9498,7 +9577,7 @@ export default function App() {
               borderRadius: 8,
               border: "1px solid var(--border)",
               background: "var(--bg-2)",
-              display: "flex",
+              display: settingsTab === "desensitize" ? "flex" : "none",
               flexDirection: "column",
               gap: 10,
             }}
@@ -9709,7 +9788,7 @@ export default function App() {
               borderRadius: 8,
               border: "1px solid var(--border)",
               background: "var(--bg-2)",
-              display: "flex",
+              display: settingsTab === "nav" ? "flex" : "none",
               flexDirection: "column",
               gap: 10,
             }}
@@ -9982,7 +10061,40 @@ export default function App() {
             })()}
           </div>
 
-          <div>
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: "1px solid var(--border)",
+              background: "var(--bg-2)",
+              display: settingsTab === "publish" ? "flex" : "none",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <span style={{ fontWeight: 600 }}>默认发布平台</span>
+            {PUB_PLATFORMS.map((plat) => {
+              const logged = Boolean(platStatus[plat]?.logged_in);
+              return (
+                <label
+                  key={plat}
+                  style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(defaultPubPlatforms?.[plat])}
+                    onChange={(e) =>
+                      updateDefaultPubPlatforms({ ...(defaultPubPlatforms || {}), [plat]: e.target.checked })
+                    }
+                  />
+                  <span>{PLAT_LABELS[plat]}</span>
+                  <span className={`tag ${logged ? "cached" : "dirty"}`}>{logged ? "已登录" : "未登录"}</span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
             <div style={{ fontSize: 12, color: "var(--text-2)", marginBottom: 4 }}>手动输入本地视频或目录路径</div>
             <div style={{ display: "flex", gap: 6 }}>
               <input
@@ -10006,7 +10118,13 @@ export default function App() {
             </div>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <div
+            style={{
+              display: settingsTab === "models" ? "grid" : "none",
+              gridTemplateColumns: "1fr 1fr",
+              gap: 10,
+            }}
+          >
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <span style={{ fontSize: 12, color: "var(--text-2)" }}>文本分析模型</span>
               <select value={textModelSpec} onChange={(e) => handleModelChange("text", e.target.value)}>
