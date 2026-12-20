@@ -19,18 +19,76 @@ from .config import load_local_config
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 GOOGLE_HTTP_TIMEOUT_MS = 120_000
 _DASHSCOPE_MODEL_PREFIXES = ("qwen", "qwq", "qvq", "glm-", "kimi", "deepseek", "minimax/")
+
+# OpenAI-compatible vendors preset the same way as AutoSUB: default base URL, env var names and
+# curated models used until the vendor's /models endpoint can be queried.
+OPENAI_COMPATIBLE_PROVIDERS: dict[str, dict[str, Any]] = {
+    "dashscope": {
+        "label": "百炼（DashScope）",
+        "base_url": DASHSCOPE_BASE_URL,
+        "env_keys": ("DASHSCOPE_API_KEY", "BAILIAN_API_KEY"),
+        "default_models": ["qwen3.8-max", "qwen4-max", "glm-5.3", "kimi-k3.1-pro", "deepseek-v4-pro", "qwen3.8-flash"],
+    },
+    "openai": {
+        "label": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "env_keys": ("OPENAI_API_KEY",),
+        "default_models": ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "o3-mini"],
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com",
+        "env_keys": ("DEEPSEEK_API_KEY",),
+        "default_models": ["deepseek-chat", "deepseek-reasoner"],
+    },
+    "moonshot": {
+        "label": "Moonshot（Kimi）",
+        "base_url": "https://api.moonshot.cn/v1",
+        "env_keys": ("MOONSHOT_API_KEY",),
+        "default_models": ["kimi-k2-0905-preview", "moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
+    },
+    "zhipu": {
+        "label": "智谱（GLM）",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "env_keys": ("ZHIPUAI_API_KEY",),
+        "default_models": ["glm-4.5", "glm-4-plus", "glm-4-flash", "glm-4-air"],
+    },
+    "siliconflow": {
+        "label": "硅基流动（SiliconFlow）",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "env_keys": ("SILICONFLOW_API_KEY",),
+        "default_models": [
+            "deepseek-ai/DeepSeek-V3",
+            "deepseek-ai/DeepSeek-R1",
+            "Qwen/Qwen2.5-72B-Instruct",
+            "Qwen/Qwen2.5-14B-Instruct",
+            "meta-llama/Meta-Llama-3.1-405B-Instruct",
+        ],
+    },
+    "minimax": {
+        "label": "MiniMax",
+        "base_url": "https://api.minimaxi.com/v1",
+        "env_keys": ("MINIMAX_API_KEY",),
+        "default_models": ["MiniMax-M1", "MiniMax-Text-01", "abab6.5g-chat"],
+    },
+    "custom": {
+        "label": "自定义（OpenAI 兼容）",
+        "base_url": "",
+        "env_keys": ("CUSTOM_API_KEY",),
+        "default_models": [],
+    },
+}
 PROVIDER_LABELS = {
-    "dashscope": "百炼（DashScope）",
+    **{k: v["label"] for k, v in OPENAI_COMPATIBLE_PROVIDERS.items()},
     "gemini": "Gemini API",
     "vertex": "Vertex AI",
-    "custom": "自定义（OpenAI 兼容）",
 }
 DEFAULT_BASE_URLS = {
-    "dashscope": DASHSCOPE_BASE_URL,
+    **{k: v["base_url"] for k, v in OPENAI_COMPATIBLE_PROVIDERS.items()},
     "gemini": "",
     "vertex": "",
-    "custom": "",
 }
+PROVIDER_IDS = tuple(OPENAI_COMPATIBLE_PROVIDERS) + ("gemini", "vertex")
 
 DEFAULT_TEXT_FALLBACK_MODELS = [
     "dashscope:qwen3.8-max",
@@ -120,15 +178,15 @@ def _detect_adc_project() -> str | None:
 
 
 _LLM_KEY_NAMES = {
-    "dashscope": (("DASHSCOPE_API_KEY", "BAILIAN_API_KEY"), "dashscope_api_key"),
+    **{k: (v["env_keys"], f"{k}_api_key") for k, v in OPENAI_COMPATIBLE_PROVIDERS.items()},
     "gemini": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini_api_key"),
-    "custom": (("CUSTOM_API_KEY",), "custom_api_key"),
 }
 _LLM_SETTING_ENV_NAMES = {
     "vertex_project": ("GOOGLE_CLOUD_PROJECT", "VERTEX_PROJECT_ID"),
     "vertex_location": ("GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION"),
     "vertex_sa_key_path": ("VERTEX_SA_KEY_PATH", "GOOGLE_APPLICATION_CREDENTIALS"),
     "custom_base_url": ("CUSTOM_API_BASE",),
+    "openai_base_url": ("OPENAI_API_BASE", "OPENAI_BASE_URL"),
 }
 
 
@@ -197,7 +255,7 @@ def parse_provider_model(spec: str, default_provider: str) -> tuple[str, str]:
     if ":" in spec:
         prov, mod = spec.split(":", 1)
         prov = prov.strip().lower()
-        if prov in ("dashscope", "bailian", "vertex", "gemini", "custom"):
+        if prov == "bailian" or prov in PROVIDER_IDS:
             return ("dashscope" if prov == "bailian" else prov), mod.strip()
     raw = spec.strip()
     low = raw.lower()
@@ -260,13 +318,19 @@ class ClipCutLLM:
     def __init__(self, models_cfg: dict[str, Any]):
         self.models_cfg = models_cfg
         self.local_env = _load_local_env_vars()
-        self.dashscope_key = resolve_llm_api_key("dashscope")[0] or None
-        self.gemini_key = resolve_llm_api_key("gemini")[0] or None
-        self.custom_key = resolve_llm_api_key("custom")[0] or None
-        self.dashscope_base_url = resolve_llm_base_url("dashscope")[0]
-        self.gemini_base_url = resolve_llm_base_url("gemini")[0]
-        self.vertex_base_url = resolve_llm_base_url("vertex")[0]
-        self.custom_base_url = resolve_llm_base_url("custom")[0]
+        self.provider_keys: dict[str, str | None] = {
+            prov: resolve_llm_api_key(prov)[0] or None for prov in _LLM_KEY_NAMES
+        }
+        self.provider_base_urls: dict[str, str] = {
+            prov: resolve_llm_base_url(prov)[0] for prov in PROVIDER_IDS
+        }
+        self.dashscope_key = self.provider_keys.get("dashscope")
+        self.gemini_key = self.provider_keys.get("gemini")
+        self.custom_key = self.provider_keys.get("custom")
+        self.dashscope_base_url = self.provider_base_urls.get("dashscope", "")
+        self.gemini_base_url = self.provider_base_urls.get("gemini", "")
+        self.vertex_base_url = self.provider_base_urls.get("vertex", "")
+        self.custom_base_url = self.provider_base_urls.get("custom", "")
         self.vertex_project = (
             models_cfg.get("vertex_project")
             or resolve_llm_setting("vertex_project")[0]
@@ -623,21 +687,21 @@ class ClipCutLLM:
             if skip_vertex and prov == "vertex":
                 continue
             try:
-                if prov in ("dashscope", "custom"):
-                    if prov == "custom":
-                        return self._call_openai_compatible(
-                            base_url=self.custom_base_url,
-                            api_key=self.custom_key,
-                            provider="custom",
-                            model=mod,
-                            prompt=prompt,
-                            system_instruction=system_instruction,
-                            temperature=temperature,
-                            max_output_tokens=max_output_tokens,
-                            media_bytes=media_bytes,
-                            media_mime=media_mime,
-                        )
+                if prov == "dashscope":
                     return self._call_dashscope(
+                        model=mod,
+                        prompt=prompt,
+                        system_instruction=system_instruction,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        media_bytes=media_bytes,
+                        media_mime=media_mime,
+                    )
+                if prov in OPENAI_COMPATIBLE_PROVIDERS:
+                    return self._call_openai_compatible(
+                        base_url=self.provider_base_urls.get(prov, ""),
+                        api_key=self.provider_keys.get(prov),
+                        provider=prov,
                         model=mod,
                         prompt=prompt,
                         system_instruction=system_instruction,
@@ -707,10 +771,10 @@ class ClipCutLLM:
             media_bytes=None,
             media_mime=None,
         )
-        if prov in ("dashscope", "custom"):
+        if prov in OPENAI_COMPATIBLE_PROVIDERS:
             res = self._call_openai_compatible(
-                base_url=self.custom_base_url if prov == "custom" else self.dashscope_base_url,
-                api_key=self.custom_key if prov == "custom" else self.dashscope_key,
+                base_url=self.provider_base_urls.get(prov, ""),
+                api_key=self.provider_keys.get(prov),
                 provider=prov,
                 **kwargs,
             )
@@ -725,3 +789,40 @@ class ClipCutLLM:
             "elapsed_ms": res.elapsed_ms,
             "reply": (res.text or "")[:120],
         }
+
+    def list_models(self, provider: str) -> tuple[list[str], str]:
+        """Return (model ids, source); source is '接口' when fetched live, otherwise '预置'."""
+        prov = (provider or "").strip().lower()
+        if prov in OPENAI_COMPATIBLE_PROVIDERS:
+            base = self.provider_base_urls.get(prov, "")
+            key = self.provider_keys.get(prov)
+            if base and key:
+                try:
+                    resp = httpx.get(
+                        f"{base.rstrip('/')}/models",
+                        headers={"Authorization": f"Bearer {key}"},
+                        timeout=10,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json().get("data") or []
+                    ids = [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")]
+                    if ids:
+                        return ids, "接口"
+                except Exception:
+                    pass
+            return list(OPENAI_COMPATIBLE_PROVIDERS[prov]["default_models"]), "预置"
+        if prov in ("gemini", "vertex"):
+            client = self._get_vertex_client() if prov == "vertex" else self._get_gemini_client()
+            if client is not None:
+                try:
+                    ids = [str(m.name).split("/")[-1] for m in client.models.list()]
+                    if ids:
+                        return ids, "接口"
+                except Exception:
+                    pass
+            seen: list[str] = []
+            for item in MODEL_CATALOG["text"] + MODEL_CATALOG["multimodal"]:
+                if item.get("provider") == prov and item.get("model") and item["model"] not in seen:
+                    seen.append(str(item["model"]))
+            return seen, "预置"
+        return [], ""

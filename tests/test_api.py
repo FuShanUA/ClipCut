@@ -23,7 +23,11 @@ def test_health_and_editorial_yaml():
     assert "no-store" in root_r.headers.get("cache-control", "").lower()
 
 
-def test_models_catalog_and_selection():
+def test_models_catalog_and_selection(monkeypatch):
+    monkeypatch.setattr(
+        "clipcut.api.server.load_editorial_config",
+        lambda: {"models": {"text_provider": "dashscope", "text_model": "qwen3.8-max", "multimodal_provider": "dashscope", "multimodal_model": "qwen3-vl-plus"}},
+    )
     r = client.get("/api/models")
     assert r.status_code == 200
     data = r.json()

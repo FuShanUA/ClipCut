@@ -652,6 +652,9 @@ export const api = {
       }
     ),
 
+  listLLMProviderModels: (provider: string) =>
+    req<{ provider: string; models: string[]; source: string }>(`/api/models/providers/${provider}/models`),
+
   getEditorialYaml: () => req<{ raw_yaml: string }>("/api/config/editorial"),
 
   saveEditorialYaml: (rawYaml: string) =>

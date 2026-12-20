@@ -35,6 +35,7 @@ from ..config import (
 from ..crop import is_full_frame, resolve_effective_crop, sanitize_crop_rect
 from ..llm import (
     MODEL_CATALOG,
+    OPENAI_COMPATIBLE_PROVIDERS,
     PROVIDER_LABELS,
     _detect_adc_project,
     parse_provider_model,
@@ -3554,10 +3555,12 @@ def _mask_secret(value: str) -> str:
 
 
 _LLM_PROVIDER_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
-    "dashscope": (("api_key", "API Key"), ("base_url", "接口地址")),
+    **{
+        prov: (("api_key", "API Key"), ("base_url", "接口地址"))
+        for prov in OPENAI_COMPATIBLE_PROVIDERS
+    },
     "gemini": (("api_key", "API Key"), ("base_url", "接口地址")),
     "vertex": (("project", "项目 ID"), ("location", "区域"), ("sa_key_path", "服务账号密钥路径")),
-    "custom": (("api_key", "API Key"), ("base_url", "接口地址")),
 }
 _LLM_SECRET_FIELDS = {"api_key"}
 
@@ -3637,6 +3640,9 @@ def test_llm_provider(req: TestLLMProviderRequest):
             if item.get("provider") == prov and item.get("model"):
                 model = str(item["model"])
                 break
+    if not model and prov in OPENAI_COMPATIBLE_PROVIDERS:
+        defaults = OPENAI_COMPATIBLE_PROVIDERS[prov]["default_models"]
+        model = defaults[0] if defaults else ""
     if not model:
         raise HTTPException(status_code=400, detail="请先填写要测试的模型 ID")
     try:
@@ -3645,6 +3651,17 @@ def test_llm_provider(req: TestLLMProviderRequest):
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/models/providers/{provider}/models")
+def list_llm_provider_models(provider: str):
+    from ..llm import ClipCutLLM
+
+    prov = str(provider or "").strip().lower()
+    if prov not in _LLM_PROVIDER_FIELDS:
+        raise HTTPException(status_code=400, detail=f"不支持的提供商: {provider}")
+    models, source = ClipCutLLM(load_editorial_config().get("models") or {}).list_models(prov)
+    return {"provider": prov, "models": models, "source": source}
 
 
 @app.get("/api/config/editorial")

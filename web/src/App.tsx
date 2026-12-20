@@ -587,11 +587,28 @@ const PLAT_LABELS: Record<string, string> = {
 };
 const LLM_PROVIDER_LABELS: Record<string, string> = {
   dashscope: "百炼（DashScope）",
+  openai: "OpenAI",
+  deepseek: "DeepSeek",
+  moonshot: "Moonshot（Kimi）",
+  zhipu: "智谱（GLM）",
+  siliconflow: "硅基流动（SiliconFlow）",
+  minimax: "MiniMax",
+  custom: "自定义（OpenAI 兼容）",
   gemini: "Gemini API",
   vertex: "Vertex AI",
-  custom: "自定义（OpenAI 兼容）",
 };
-const LLM_PROVIDER_ORDER = ["dashscope", "gemini", "vertex", "custom"];
+const LLM_PROVIDER_ORDER = [
+  "dashscope",
+  "openai",
+  "deepseek",
+  "moonshot",
+  "zhipu",
+  "siliconflow",
+  "minimax",
+  "custom",
+  "gemini",
+  "vertex",
+];
 const LLM_PROVIDER_FIELD_LABELS: Record<string, string> = {
   api_key: "API Key",
   base_url: "接口地址",
@@ -1354,6 +1371,7 @@ export default function App() {
   const [customModelEdit, setCustomModelEdit] = useState<Record<string, { provider: string; value: string }>>({});
   const [llmTesting, setLlmTesting] = useState<string | null>(null);
   const [llmTestResult, setLlmTestResult] = useState<Record<string, string>>({});
+  const [providerModels, setProviderModels] = useState<Record<string, { models: string[]; source: string }>>({});
 
   function updateDefaultPubPlatforms(next: Record<string, boolean>) {
     setDefaultPubPlatformsState(next);
@@ -1409,6 +1427,28 @@ export default function App() {
       setLlmTesting(null);
     }
   }
+
+  async function loadProviderModels(provider: string, force = false) {
+    if (!force && providerModels[provider]) return;
+    try {
+      const res = await api.listLLMProviderModels(provider);
+      setProviderModels((prev) => ({ ...prev, [provider]: { models: res.models || [], source: res.source } }));
+    } catch {
+      // keep preset list when the provider cannot be queried
+    }
+  }
+
+  useEffect(() => {
+    if (settingsTab !== "models") return;
+    const wanted = new Set<string>();
+    [textModelSpec, mmModelSpec].forEach((spec) => {
+      const p = splitModelSpec(spec).provider;
+      if (p) wanted.add(p);
+    });
+    Object.values(customModelEdit).forEach((e) => wanted.add(e.provider));
+    wanted.forEach((p) => void loadProviderModels(p));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsTab, textModelSpec, mmModelSpec, llmProviders, customModelEdit]);
 
   useEffect(() => {
     api
@@ -10197,6 +10237,8 @@ export default function App() {
                 (p) => p === "custom" || modelCatalog[kind].some((m) => m.provider === p)
               );
               const models = modelCatalog[kind].filter((m) => m.provider === shownProvider);
+              const fetched = providerModels[shownProvider];
+              const fetchedOnly = (fetched?.models || []).filter((id) => !models.some((m) => m.model === id));
               const usingCustomInput = Boolean(edit) || !models.some((m) => m.model === model);
               const commitCustomModel = (value: string) => {
                 const target = edit?.provider ?? shownProvider;
@@ -10211,7 +10253,12 @@ export default function App() {
               return (
                 <div
                   key={kind}
-                  style={{ display: "grid", gridTemplateColumns: "110px 200px minmax(0, 1fr)", gap: 8, alignItems: "center" }}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "110px 200px minmax(0, 1fr) auto auto",
+                    gap: 8,
+                    alignItems: "center",
+                  }}
                 >
                   <span style={{ fontSize: 12, color: "var(--text-2)" }}>{label}</span>
                   <select
@@ -10277,6 +10324,11 @@ export default function App() {
                           {m.label.replace(/^[^·]*·\s*/, "")}
                         </option>
                       ))}
+                      {fetchedOnly.map((id) => (
+                        <option key={id} value={`${provider}:${id}`}>
+                          {id}
+                        </option>
+                      ))}
                       <option value="__custom__">其他模型（手动输入 ID）…</option>
                     </select>
                   )}
@@ -10286,7 +10338,23 @@ export default function App() {
                         {m.label.replace(/^[^·]*·\s*/, "")}
                       </option>
                     ))}
+                    {fetchedOnly.map((id) => (
+                      <option key={id} value={id} />
+                    ))}
                   </datalist>
+                  <button
+                    type="button"
+                    className="sm"
+                    title="从提供商接口重新拉取模型列表"
+                    onClick={() => void loadProviderModels(shownProvider, true)}
+                  >
+                    刷新
+                  </button>
+                  {fetched && (
+                    <span className="tag" title={fetched.source === "接口" ? "来自提供商接口" : "预置列表（配置 Key 后可从接口拉取）"}>
+                      {fetched.source}
+                    </span>
+                  )}
                 </div>
               );
             })}
@@ -10316,13 +10384,42 @@ export default function App() {
                 ...LLM_PROVIDER_ORDER.filter((p) => activeProviders.has(p)),
                 ...LLM_PROVIDER_ORDER.filter((p) => !activeProviders.has(p)),
               ];
-              return ordered.map((prov) => {
+              const isExpanded = (prov: string) => activeProviders.has(prov) || Boolean(llmProviderExpanded[prov]);
+              const isConfigured = (prov: string) => {
+                const fields = llmProviders?.providers[prov]?.fields || {};
+                return prov === "vertex" ? Boolean(fields.project?.value) : Boolean(fields.api_key?.masked);
+              };
+              return (
+                <>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {ordered.map((prov) => (
+                      <button
+                        key={prov}
+                        type="button"
+                        className={`sm${isExpanded(prov) ? " primary" : ""}`}
+                        onClick={() =>
+                          setLlmProviderExpanded((prev) => ({ ...prev, [prov]: !isExpanded(prov) }))
+                        }
+                        title={
+                          activeProviders.has(prov)
+                            ? "当前模型正在使用"
+                            : isConfigured(prov)
+                              ? "已配置，点击查看"
+                              : "未配置，点击填写"
+                        }
+                      >
+                        {LLM_PROVIDER_LABELS[prov] || prov}
+                        {activeProviders.has(prov) ? " · 使用中" : isConfigured(prov) ? " · 已配置" : ""}
+                      </button>
+                    ))}
+                  </div>
+                  {ordered.filter(isExpanded).map((prov) => {
                 const info = llmProviders?.providers[prov];
                 const draft = llmProviderDraft[prov] || {};
                 const saving = llmProviderSaving === prov;
                 const dirty = Object.values(draft).some((v) => v.trim());
                 const inUse = activeProviders.has(prov);
-                const expanded = inUse || Boolean(llmProviderExpanded[prov]);
+                const expanded = true;
                 return (
                   <div
                     key={prov}
@@ -10353,15 +10450,6 @@ export default function App() {
                               {saving ? "保存中..." : "保存"}
                             </button>
                           </>
-                        )}
-                        {!inUse && (
-                          <button
-                            type="button"
-                            className="sm"
-                            onClick={() => setLlmProviderExpanded((prev) => ({ ...prev, [prov]: !prev[prov] }))}
-                          >
-                            {expanded ? "收起" : "展开"}
-                          </button>
                         )}
                       </div>
                     </div>
@@ -10448,7 +10536,9 @@ export default function App() {
                     })}
                 </div>
                 );
-              });
+                  })}
+                </>
+              );
             })()}
           </div>
 
