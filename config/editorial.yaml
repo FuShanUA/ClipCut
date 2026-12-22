@@ -16,6 +16,9 @@ boundary:
   max_post_roll_ms: 450
   short_pause_guard_ms: 40
   audio_fade_ms: 25
+  # 多段拼接接缝的过渡方式：fade=交叉淡化（默认） dip=压黑渐入渐出 hard=硬切
+  seam_mode: fade
+  seam_fade_ms: 200
 models:
   text_provider: dashscope
   text_model: qwen3.8-max
@@ -27,8 +30,8 @@ models:
   - glm-5.2
   - qwen3.8-flash
   remix_model: ''
-  multimodal_provider: dashscope
-  multimodal_model: qwen3-vl-plus
+  multimodal_provider: gemini
+  multimodal_model: gemini-2.5-flash
   multimodal_fallback_models:
   - qwen3.8-omni-flash
   - qwen3.5-omni-plus

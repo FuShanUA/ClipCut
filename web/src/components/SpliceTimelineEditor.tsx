@@ -16,6 +16,10 @@ export interface SpliceTimelineEditorProps {
   saving: boolean;
   previewSpliceOrder: boolean;
   onPreviewSpliceOrderChange: (v: boolean) => void;
+  instructBusy: boolean;
+  instructMessage: string;
+  onInstruct: (instruction: string) => void;
+  fitNonce: number;
   onSegmentsChange: (next: SpliceSegment[]) => void;
   onSeek: (t: number, autoPlay?: boolean) => void;
   onPlayFromStart: () => void;
@@ -160,6 +164,10 @@ export default function SpliceTimelineEditor({
   saving,
   previewSpliceOrder,
   onPreviewSpliceOrderChange,
+  instructBusy,
+  instructMessage,
+  onInstruct,
+  fitNonce,
   onSegmentsChange,
   onSeek,
   onPlayFromStart,
@@ -185,8 +193,12 @@ export default function SpliceTimelineEditor({
   const [newClipTitle, setNewClipTitle] = useState("");
   const [dragSegId, setDragSegId] = useState<string | null>(null);
   const [dragOverSegId, setDragOverSegId] = useState<string | null>(null);
+  const [instructText, setInstructText] = useState("");
+  const [followPlayhead, setFollowPlayhead] = useState(false);
+  const pendingScrollRef = useRef<number | null>(null);
 
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -197,6 +209,7 @@ export default function SpliceTimelineEditor({
     setShowFinetune(false);
     setShowNewClipInput(false);
     setNewClipTitle("");
+    setInstructText("");
     setSelectedSegId((prev) =>
       prev && segments.some((s) => s.seg_id === prev) ? prev : segments[0]?.seg_id ?? null
     );
@@ -261,6 +274,48 @@ export default function SpliceTimelineEditor({
     setUndoStack((prev) => [...prev.slice(-29), segments.map((s) => ({ ...s }))]);
     onSegmentsChange(next);
   }
+
+  function scrollToTime(t: number) {
+    const vp = viewportRef.current;
+    if (!vp || rangeDur <= 0) return;
+    const innerW = vp.clientWidth * zoom;
+    const pct = (t - rangeStart) / rangeDur;
+    vp.scrollLeft = Math.max(0, pct * innerW - vp.clientWidth / 2);
+  }
+
+  function fitRange(s: number, e: number) {
+    const span = Math.max(2, e - s);
+    const target = Math.min(Math.max(3, rangeDur), span * 1.7);
+    const z = Math.min(60, Math.max(1, rangeDur / target));
+    pendingScrollRef.current = (s + e) / 2;
+    setZoom(Math.round(z * 2) / 2);
+  }
+
+  useEffect(() => {
+    if (pendingScrollRef.current === null) return;
+    const t = pendingScrollRef.current;
+    pendingScrollRef.current = null;
+    scrollToTime(t);
+  }, [zoom, rangeStart, rangeEnd]);
+
+  useEffect(() => {
+    if (fitNonce <= 0) return;
+    const first = segments.find((s) => s.enabled);
+    if (first) fitRange(first.start_s, Math.min(first.end_s, first.start_s + 30));
+    // fitNonce 变化时才重新定位
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitNonce]);
+
+  useEffect(() => {
+    if (!followPlayhead) return;
+    const vp = viewportRef.current;
+    if (!vp || rangeDur <= 0) return;
+    const innerW = vp.clientWidth * zoom;
+    const x = ((currentTime - rangeStart) / rangeDur) * innerW;
+    if (x < vp.scrollLeft + 24 || x > vp.scrollLeft + vp.clientWidth - 24) {
+      scrollToTime(currentTime);
+    }
+  }, [currentTime, followPlayhead, zoom, rangeStart, rangeDur]);
 
   function handleUndo() {
     if (undoStack.length === 0) return;
@@ -708,6 +763,46 @@ export default function SpliceTimelineEditor({
         </div>
       </div>
 
+      {/* Row 1.5: 自然语言剪接指令（仅切片作用域） */}
+      {scope === "clip" && activeClip && (
+        <div className="splice-toolbar splice-toolbar-sub splice-instruct-row">
+          <span className="visual-edit-tag visual-edit-tag-blur">指令</span>
+          <input
+            type="text"
+            className="splice-instruct-input"
+            aria-label="剪接指令"
+            value={instructText}
+            disabled={instructBusy}
+            placeholder="一句话说清怎么改，如：删掉他讲公司历史那段 / 只留提问和最后的正面回答 / 把结尾那句挪到最前面"
+            onChange={(e) => setInstructText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && instructText.trim() && !instructBusy) {
+                e.preventDefault();
+                onInstruct(instructText);
+                setInstructText("");
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="sm primary"
+            disabled={instructBusy || !instructText.trim()}
+            title="按句解析指令并直接更新下方剪接段，仍可继续手工微调或撤销"
+            onClick={() => {
+              onInstruct(instructText);
+              setInstructText("");
+            }}
+          >
+            {instructBusy ? "解析中..." : "AI 调整"}
+          </button>
+          {instructMessage && (
+            <span className="splice-instruct-msg" title={instructMessage}>
+              {instructMessage}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Row 2: Editing Toolstrip */}
       <div className="splice-toolbar splice-toolbar-sub">
         <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
@@ -812,13 +907,42 @@ export default function SpliceTimelineEditor({
             <input
               type="range"
               min={1}
-              max={10}
+              max={60}
               step={0.5}
               value={zoom}
               onChange={(e) => setZoom(Number(e.target.value))}
               style={{ width: 56 }}
             />
             <span className="mono">{zoom}x</span>
+          </label>
+          {selectedSeg && (
+            <button
+              type="button"
+              className="sm"
+              onClick={() => fitRange(selectedSeg.start_s, selectedSeg.end_s)}
+              title="放大并定位到选中片段，句子级片段需要局部放大才好操作"
+            >
+              聚焦选中段
+            </button>
+          )}
+          <button
+            type="button"
+            className="sm"
+            onClick={() => scrollToTime(currentTime)}
+            title="保持当前缩放，把播放指针居中"
+          >
+            聚焦指针
+          </button>
+          <label
+            style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 11, color: "var(--text-2)", cursor: "pointer" }}
+            title="播放时时间轴自动滚动跟随指针"
+          >
+            <input
+              type="checkbox"
+              checked={followPlayhead}
+              onChange={(e) => setFollowPlayhead(e.target.checked)}
+            />
+            跟随指针
           </label>
           {selectedSeg && (
             <button
@@ -844,7 +968,7 @@ export default function SpliceTimelineEditor({
       </div>
 
       {/* Interactive Timeline */}
-      <div className="splice-timeline-viewport">
+      <div className="splice-timeline-viewport" ref={viewportRef}>
         <div
           ref={trackRef}
           className="splice-timeline-inner"
@@ -911,12 +1035,13 @@ export default function SpliceTimelineEditor({
                   }}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
-                    if (!seg.enabled) handleRestoreSegment(seg.seg_id);
+                    if (seg.enabled) fitRange(seg.start_s, seg.end_s);
+                    else handleRestoreSegment(seg.seg_id);
                   }}
                   title={
                     seg.enabled
-                      ? `#${orderNum} ${fmtSec(seg.start_s)}–${fmtSec(seg.end_s)} (${(seg.end_s - seg.start_s).toFixed(1)}s)`
-                      : `已删段 ${fmtSec(seg.start_s)}–${fmtSec(seg.end_s)}（双击恢复）`
+                      ? `#${orderNum} ${fmtSec(seg.start_s)}–${fmtSec(seg.end_s)} (${(seg.end_s - seg.start_s).toFixed(1)}s)${seg.label ? `｜${seg.label}` : ""}`
+                      : `已删段 ${fmtSec(seg.start_s)}–${fmtSec(seg.end_s)}${seg.label ? `｜${seg.label}` : ""}（双击恢复）`
                   }
                 >
                   {seg.enabled && (
@@ -933,9 +1058,10 @@ export default function SpliceTimelineEditor({
                         <span className="splice-seg-dur">
                           {(seg.end_s - seg.start_s).toFixed(1)}s
                         </span>
+                        {seg.label && <span className="splice-seg-label">{seg.label}</span>}
                       </>
                     ) : (
-                      <span className="splice-seg-dur">已删</span>
+                      <span className="splice-seg-dur">{seg.label ? `已删·${seg.label}` : "已删"}</span>
                     )}
                   </div>
                   {seg.enabled && (
@@ -993,6 +1119,7 @@ export default function SpliceTimelineEditor({
                 onClick={() => {
                   setSelectedSegId(seg.seg_id);
                   onSeek(seg.start_s, false);
+                  if (seg.end_s - seg.start_s <= 12) fitRange(seg.start_s, seg.end_s);
                 }}
                 className={`splice-order-chip ${isSelected ? "selected" : ""} ${
                   dragOverSegId === seg.seg_id ? "drag-over" : ""
@@ -1006,6 +1133,11 @@ export default function SpliceTimelineEditor({
                 <span className="mono" style={{ fontSize: 10, color: "var(--text-2)" }}>
                   {(seg.end_s - seg.start_s).toFixed(1)}s
                 </span>
+                {seg.label && (
+                  <span className="splice-seg-label" style={{ maxWidth: 130 }}>
+                    {seg.label}
+                  </span>
+                )}
                 <span
                   style={{ display: "inline-flex", gap: 2, marginLeft: 2 }}
                   onClick={(e) => e.stopPropagation()}
@@ -1047,6 +1179,7 @@ export default function SpliceTimelineEditor({
               {disabledSegs.map((ds) => (
                 <span key={ds.seg_id} className="splice-deleted-chip">
                   <span className="mono">{fmtShort(ds.start_s)}–{fmtShort(ds.end_s)}</span>
+                  {ds.label && <span className="splice-deleted-reason">{ds.label}</span>}
                   <button type="button" className="sm chip-btn" onClick={() => handleRestoreSegment(ds.seg_id)}>
                     恢复
                   </button>

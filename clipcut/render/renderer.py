@@ -82,6 +82,8 @@ from ..splice import (
     manifest_duration_s,
     resolve_clip_splice_spans,
     resolve_project_splice_spans,
+    resolve_seam_settings,
+    SEAM_CONTIGUOUS_GAP_S,
     splice_total_duration,
 )
 from .frame_selector import (
@@ -2016,6 +2018,105 @@ def _render_smart_hybrid_video(
         shutil.rmtree(work_sub, ignore_errors=True)
 
 
+def _probe_media_duration_s(path: Path) -> float:
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
+            text=True,
+        )
+        return float(json.loads(out)["format"]["duration"])
+    except Exception:
+        return 0.0
+
+
+def _probe_has_audio_stream(path: Path) -> bool:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "json",
+                str(path),
+            ],
+            text=True,
+        )
+        return bool(json.loads(out).get("streams"))
+    except Exception:
+        return False
+
+
+def _join_parts_with_crossfade(
+    part_files: list[Path],
+    part_durs: list[float],
+    out_path: Path,
+    fade_s: float,
+    fps: float,
+) -> tuple[bool, str]:
+    """Join rendered span parts with xfade (video) + acrossfade (audio), shrinking total by fade_s per seam."""
+    n = len(part_files)
+    if n < 2:
+        return False, "nothing to crossfade"
+    d = min(max(0.05, float(fade_s)), min(part_durs) * 0.4)
+    inputs: list[str] = []
+    for p in part_files:
+        inputs.extend(["-i", str(p)])
+    fc: list[str] = [f"[{i}:v]settb=AVTB,fps={fps:.3f},format=yuv420p[v{i}]" for i in range(n)]
+    off = 0.0
+    prev_v = "v0"
+    for i in range(1, n):
+        off += max(0.1, float(part_durs[i - 1])) - d
+        fc.append(f"[{prev_v}][v{i}]xfade=transition=fade:duration={d:.3f}:offset={off:.3f}[x{i}]")
+        prev_v = f"x{i}"
+    has_audio = _probe_has_audio_stream(part_files[0])
+    maps = ["-map", f"[{prev_v}]"]
+    if has_audio:
+        prev_a = "0:a"
+        for i in range(1, n):
+            fc.append(f"[{prev_a}][{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri[a{i}]")
+            prev_a = f"a{i}"
+        maps.extend(["-map", f"[{prev_a}]"])
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        *inputs,
+        "-filter_complex",
+        ";".join(fc),
+        *maps,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    res = run_cancellable_subprocess(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not out_path.exists():
+        out_path.unlink(missing_ok=True)
+        return False, (res.stderr or "crossfade join failed")[-300:]
+    return True, ""
+
+
 def _render_multi_span_video(
     source_video: Path,
     keep_spans: list[tuple[float, float]],
@@ -2046,6 +2147,22 @@ def _render_multi_span_video(
     if not keep_spans:
         return False, "skipped", "无有效保留视频区间"
 
+    seam_mode, seam_fade_s = resolve_seam_settings()
+    use_seam_fx = len(keep_spans) > 1 and seam_mode in ("fade", "dip")
+    # 压黑模式把渐入渐出烧进每段再硬拼，时长不变；交叉淡化在最后一步用 xfade 重叠拼接。
+    dip_s = seam_fade_s if use_seam_fx and seam_mode == "dip" else 0.0
+    # 源时间上连续的相邻段属于同一段讲话，接缝保持硬切；只有跳过内容的接缝才做过渡
+    n_spans = len(keep_spans)
+    block_start = [True] * n_spans
+    block_end = [True] * n_spans
+    for i in range(1, n_spans):
+        if float(keep_spans[i][0]) - float(keep_spans[i - 1][1]) <= SEAM_CONTIGUOUS_GAP_S:
+            block_start[i] = False
+            block_end[i - 1] = False
+    if use_seam_fx and log_fn:
+        label = "交叉淡化" if seam_mode == "fade" else "压黑渐入渐出"
+        log_fn(f"[render] 接缝过渡: {label} {seam_fade_s * 1000:.0f}ms（{len(keep_spans)} 段，改为重编码拼接）")
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     has_static_blur = any(r.enabled for r in (static_blur_regions or []))
     has_text_masked_part = bool(
@@ -2057,6 +2174,7 @@ def _render_multi_span_video(
     use_overlay = overlay_png is not None and overlay_png.is_file()
     if (
         precise_copy
+        and not use_seam_fx
         and not has_text_masked_part
         and not has_vis_masked_part
         and not crop_vf
@@ -2073,6 +2191,7 @@ def _render_multi_span_video(
 
     if (
         smart_render
+        and not use_seam_fx
         and (has_text_masked_part or has_vis_masked_part)
         and not crop_vf
         and not has_static_blur
@@ -2104,12 +2223,29 @@ def _render_multi_span_video(
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
     part_files: list[Path] = []
+    part_durs: list[float] = []
     encoder_used = "h264_videotoolbox" if use_vt else "libx264"
 
     for idx, (s, e) in enumerate(keep_spans):
         start_s = max(0.0, float(s))
         end_s = max(start_s + 0.2, float(e))
         seg_mp4 = tmp_dir / f"span_{uuid.uuid4().hex[:6]}_{idx:03d}.mp4"
+        dur = max(0.2, end_s - start_s)
+        dip_in = dip_s if block_start[idx] else 0.0
+        dip_out = dip_s if block_end[idx] else 0.0
+        edge_in_s = min(max(max(0.005, fade_ms / 1000.0), dip_in), dur * 0.4)
+        edge_out_s = min(max(max(0.005, fade_ms / 1000.0), dip_out), dur * 0.4)
+        fade_out_st = max(0.0, dur - edge_out_s)
+        span_vf_extra = vf_extra
+        if dip_in > 0 or dip_out > 0:
+            dip_fades = []
+            if dip_in > 0:
+                dip_fades.append(f"fade=t=in:st=0:d={edge_in_s:.3f}")
+            if dip_out > 0:
+                dip_fades.append(f"fade=t=out:st={fade_out_st:.3f}:d={edge_out_s:.3f}")
+            span_vf_extra = ",".join(p for p in (vf_extra.strip(", "), *dip_fades) if p)
+        af_edge_in = edge_in_s
+        af_edge_out = edge_out_s
         need_text = bool(
             clean_video is not None and masked_ass_path is not None and _span_needs_mask(start_s, end_s, mask_spans)
         )
@@ -2123,9 +2259,9 @@ def _render_multi_span_video(
                 masked_ass_path if use_clean else None,
                 audio_mask_spans if use_clean else None,
                 seg_mp4,
-                fade_ms=fade_ms,
+                fade_ms=int(round(max(edge_in_s, edge_out_s) * 1000)),
                 use_vt=use_vt,
-                vf_extra=vf_extra,
+                vf_extra=span_vf_extra,
                 apply_edge_fade=True,
                 visual_mask_regions=visual_mask_regions,
                 video_size=video_size,
@@ -2134,11 +2270,8 @@ def _render_multi_span_video(
                 static_blur_regions=static_blur_regions,
             )
         else:
-            dur = max(0.2, end_s - start_s)
-            fade_s = min(max(0.005, fade_ms / 1000.0), dur * 0.15)
-            fade_out_st = max(0.0, dur - fade_s)
-            af = f"afade=t=in:st=0:d={fade_s:.3f},afade=t=out:st={fade_out_st:.3f}:d={fade_s:.3f}"
-            vf_full = ",".join(p for p in (crop_vf.strip(", "), vf_extra.strip(", ")) if p)
+            af = f"afade=t=in:st=0:d={af_edge_in:.3f},afade=t=out:st={fade_out_st:.3f}:d={af_edge_out:.3f}"
+            vf_full = ",".join(p for p in (crop_vf.strip(", "), span_vf_extra.strip(", ")) if p)
             if use_overlay and overlay_png is not None:
                 fc = (
                     f"[0:v]{vf_full}[vbase];[vbase][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout]"
@@ -2169,10 +2302,60 @@ def _render_multi_span_video(
             return False, "failed", err
         encoder_used = enc
         part_files.append(seg_mp4)
+        part_durs.append(_probe_media_duration_s(seg_mp4) or dur)
 
     if len(part_files) == 1:
         part_files[0].replace(out_path)
         return True, encoder_used, ""
+
+    if use_seam_fx and seam_mode == "fade":
+        blocks: list[list[int]] = []
+        for i in range(len(part_files)):
+            if not blocks or block_start[i]:
+                blocks.append([i])
+            else:
+                blocks[-1].append(i)
+        if len(blocks) > 1:
+            src_params = _probe_video_encode_params(source_video)
+            fps = float((src_params or {}).get("fps") or 25.0)
+            block_files: list[Path] = []
+            block_durs: list[float] = []
+            join_ok = True
+            for bi, idxs in enumerate(blocks):
+                if len(idxs) == 1:
+                    block_files.append(part_files[idxs[0]])
+                    block_durs.append(part_durs[idxs[0]])
+                    continue
+                bf = tmp_dir / f"block_{uuid.uuid4().hex[:6]}_{bi:02d}.mp4"
+                blst = bf.with_suffix(".txt")
+                blst.write_text(
+                    "\n".join(_format_concat_file_entry(part_files[i], tmp_dir) for i in idxs) + "\n",
+                    encoding="utf-8",
+                )
+                r_blk = run_cancellable_subprocess(
+                    ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(blst), "-c", "copy", str(bf)],
+                    capture_output=True,
+                    text=True,
+                )
+                blst.unlink(missing_ok=True)
+                if r_blk.returncode != 0 or not bf.exists():
+                    join_ok = False
+                    if log_fn:
+                        log_fn(f"[render] 连续段块内拼接失败，回退逐段交叉淡化: {(r_blk.stderr or '')[:160]}")
+                    break
+                block_files.append(bf)
+                block_durs.append(sum(part_durs[i] for i in idxs))
+            if join_ok:
+                ok_join, err_join = _join_parts_with_crossfade(block_files, block_durs, out_path, seam_fade_s, fps)
+                for bf in block_files:
+                    if bf not in part_files:
+                        bf.unlink(missing_ok=True)
+                if ok_join:
+                    for p in part_files:
+                        p.unlink(missing_ok=True)
+                    return True, f"{encoder_used}+xfade", ""
+                if log_fn:
+                    log_fn(f"[render] 接缝交叉淡化失败，回退硬切拼接: {err_join[:160]}")
 
     concat_txt = tmp_dir / f"concat_{uuid.uuid4().hex[:6]}.txt"
     concat_txt.write_text("\n".join(_format_concat_file_entry(p, tmp_dir) for p in part_files) + "\n", encoding="utf-8")

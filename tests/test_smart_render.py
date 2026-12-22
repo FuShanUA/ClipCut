@@ -234,11 +234,16 @@ def test_smart_hybrid_mask_only_end_to_end(tmp_path: Path) -> None:
     assert abs(durs["audio"] - durs["video"]) < 0.35
 
 
-def test_smart_hybrid_with_cut_and_mask_end_to_end(tmp_path: Path) -> None:
+def test_smart_hybrid_with_cut_and_mask_end_to_end(tmp_path: Path, monkeypatch) -> None:
     src_mp4 = tmp_path / "hardsub.mp4"
     clean_mp4 = tmp_path / "clean.mp4"
     out_mp4 = tmp_path / "out_cut_mask.mp4"
     ass_path = tmp_path / "masked.ass"
+    # 智能混合拼接按设计只做硬切连接（无损复制段无法参与交叉淡化），
+    # 这里把接缝模式固定为 hard，避免默认淡化把它绕过去。
+    import clipcut.render.renderer as rnd
+
+    monkeypatch.setattr(rnd, "resolve_seam_settings", lambda cfg=None: ("hard", 0.2))
     _make_synthetic_video(src_mp4, 16.0, color_box="blue")
     _make_synthetic_video(clean_mp4, 16.0, color_box="green")
     _write_ass(ass_path, [("0:00:11.00", "0:00:12.20", "Masked **** Second")])

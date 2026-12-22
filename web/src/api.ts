@@ -185,6 +185,28 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  getSeamConfig: () => req<{ seam_mode: "hard" | "fade" | "dip"; seam_fade_ms: number }>("/api/config/seam"),
+
+  patchSeamConfig: (patch: { seam_mode?: "hard" | "fade" | "dip"; seam_fade_ms?: number }) =>
+    req<{ saved: boolean; seam_mode: "hard" | "fade" | "dip"; seam_fade_ms: number }>("/api/config/seam", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  instructClipSplice: (projectId: string, clipId: string, instruction: string, apply = true) =>
+    req<{
+      applied: boolean;
+      changes: string[];
+      unresolved: string;
+      model: string;
+      kept_seconds: number;
+      segments: SpliceSegment[];
+      manifest: ProjectManifest;
+    }>(`/api/projects/${projectId}/clips/${clipId}/splice/instruct`, {
+      method: "POST",
+      body: JSON.stringify({ instruction, apply }),
+    }),
+
   patchCrop: (projectId: string, patch: Partial<CropConfig>) =>
     req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/crop`, {
       method: "PATCH",
@@ -244,7 +266,7 @@ export const api = {
   patchClipPlan: (
     projectId: string,
     patch: {
-      mode?: "ai_auto" | "by_speaker" | "by_topic";
+      mode?: "ai_auto" | "by_speaker" | "by_topic" | "by_topic_remix";
       target_speakers?: string[];
       speaker_min_seconds?: number;
       merge_same_speaker_gap_s?: number;
@@ -252,6 +274,9 @@ export const api = {
       topic_query?: string;
       topic_min_seconds?: number;
       topic_include_context?: boolean;
+      topic_auto_splice?: boolean;
+      topic_splice_min_keep_s?: number;
+      topic_splice_max_segments?: number;
     }
   ) =>
     req<{ manifest: ProjectManifest }>(`/api/projects/${projectId}/clip-plan`, {
@@ -293,6 +318,10 @@ export const api = {
       topic_query: string;
       topic_min_seconds?: number;
       topic_include_context?: boolean;
+      topic_auto_splice?: boolean;
+      topic_splice_min_keep_s?: number;
+      topic_splice_max_segments?: number;
+      topic_remix?: boolean;
       text_model?: string | null;
     }
   ) =>

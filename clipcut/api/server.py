@@ -101,6 +101,7 @@ from ..pipeline.orchestrator import (
     resolve_task_stages,
     run_existing_project_stages,
 )
+from ..pipeline.splice_instruct import run_splice_instruct
 from ..pipeline.verify_and_plan import (
     GENERIC_COMPILATION_TITLES,
     _has_cjk,
@@ -151,6 +152,8 @@ from ..splice import (
     manifest_duration_s,
     resolve_clip_splice_spans,
     sanitize_splice_segments,
+    resolve_seam_settings,
+    splice_total_duration,
 )
 from ..subtitle_repair import apply_subtitle_repairs
 
@@ -538,6 +541,16 @@ class CreateClipFromSpliceRequest(BaseModel):
     source_clip_id: str | None = None
 
 
+class SpliceInstructRequest(BaseModel):
+    instruction: str
+    apply: bool = True
+
+
+class PatchSeamConfigRequest(BaseModel):
+    seam_mode: Literal["hard", "fade", "dip"] | None = None
+    seam_fade_ms: float | None = None
+
+
 class PatchCropRequest(BaseModel):
     enabled: bool | None = None
     x: float | None = None
@@ -667,7 +680,7 @@ class PatchCleanCutRequest(BaseModel):
 
 
 class PatchClipPlanRequest(BaseModel):
-    mode: Literal["ai_auto", "by_speaker", "by_topic"] | None = None
+    mode: Literal["ai_auto", "by_speaker", "by_topic", "by_topic_remix"] | None = None
     target_speakers: list[str] | None = None
     speaker_min_seconds: float | None = None
     merge_same_speaker_gap_s: float | None = None
@@ -675,6 +688,9 @@ class PatchClipPlanRequest(BaseModel):
     topic_query: str | None = None
     topic_min_seconds: float | None = None
     topic_include_context: bool | None = None
+    topic_auto_splice: bool | None = None
+    topic_splice_min_keep_s: float | None = None
+    topic_splice_max_segments: int | None = None
 
 
 class DetectSpeakersRequest(BaseModel):
@@ -695,6 +711,10 @@ class ApplyTopicPlanRequest(BaseModel):
     topic_query: str
     topic_min_seconds: float | None = None
     topic_include_context: bool | None = None
+    topic_auto_splice: bool | None = None
+    topic_splice_min_keep_s: float | None = None
+    topic_splice_max_segments: int | None = None
+    topic_remix: bool | None = None
     text_model: str | None = None
 
 
@@ -1470,7 +1490,7 @@ def patch_clip_plan(project_id: str, req: PatchClipPlanRequest):
     store.save_undo_snapshot(manifest, "修改切片策划模式与筛选条件")
 
     cp = manifest.clip_plan
-    if req.mode in ("ai_auto", "by_speaker", "by_topic"):
+    if req.mode in ("ai_auto", "by_speaker", "by_topic", "by_topic_remix"):
         cp.mode = req.mode
     if req.target_speakers is not None:
         cp.target_speakers = [str(s).strip() for s in req.target_speakers if str(s).strip()]
@@ -1486,6 +1506,12 @@ def patch_clip_plan(project_id: str, req: PatchClipPlanRequest):
         cp.topic_min_seconds = max(10.0, float(req.topic_min_seconds))
     if req.topic_include_context is not None:
         cp.topic_include_context = bool(req.topic_include_context)
+    if req.topic_auto_splice is not None:
+        cp.topic_auto_splice = bool(req.topic_auto_splice)
+    if req.topic_splice_min_keep_s is not None:
+        cp.topic_splice_min_keep_s = max(0.5, float(req.topic_splice_min_keep_s))
+    if req.topic_splice_max_segments is not None:
+        cp.topic_splice_max_segments = max(2, int(req.topic_splice_max_segments))
 
     store.save(manifest)
     store.append_receipt(
@@ -1608,12 +1634,18 @@ def apply_topic_plan_endpoint(project_id: str, req: ApplyTopicPlanRequest):
 
     store.save_undo_snapshot(manifest, "按主题语义切片")
     cp = manifest.clip_plan
-    cp.mode = "by_topic"
+    cp.mode = "by_topic_remix" if req.topic_remix else "by_topic"
     cp.topic_query = topic_q
     if req.topic_min_seconds is not None:
         cp.topic_min_seconds = max(10.0, float(req.topic_min_seconds))
     if req.topic_include_context is not None:
         cp.topic_include_context = bool(req.topic_include_context)
+    if req.topic_auto_splice is not None:
+        cp.topic_auto_splice = bool(req.topic_auto_splice)
+    if req.topic_splice_min_keep_s is not None:
+        cp.topic_splice_min_keep_s = max(0.5, float(req.topic_splice_min_keep_s))
+    if req.topic_splice_max_segments is not None:
+        cp.topic_splice_max_segments = max(2, int(req.topic_splice_max_segments))
     manifest.tasks.clip = True
     store.save(manifest)
 
@@ -1948,6 +1980,83 @@ def patch_clip(project_id: str, clip_id: str, req: PatchClipRequest):
     )
     return {"manifest": manifest.model_dump()}
 
+
+
+@app.post("/api/projects/{project_id}/clips/{clip_id}/splice/instruct")
+def instruct_clip_splice(project_id: str, clip_id: str, req: SpliceInstructRequest):
+    """把一句自然语言剪接指令翻译成剪接段，默认直接落到该切片上。"""
+    store = _get_store(project_id)
+    manifest = store.load()
+    cfg = load_editorial_config()
+    target = next((c for c in manifest.clips if c.clip_id == clip_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail=f"未找到切片: {clip_id}")
+    instruction = str(req.instruction or "").strip()
+    if not instruction:
+        raise HTTPException(status_code=400, detail="请输入剪接指令")
+
+    try:
+        result = run_splice_instruct(
+            manifest,
+            store,
+            cfg,
+            clip_id,
+            instruction,
+            run_id=f"splice_{uuid.uuid4().hex[:6]}",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    total_dur = manifest_duration_s(manifest)
+    sanitized = sanitize_splice_segments(result["segments"], 0.0, total_dur)
+    enabled_segs = [s for s in sanitized if s.enabled]
+    if not enabled_segs:
+        raise HTTPException(status_code=400, detail="指令解析后没有任何保留片段，已放弃修改")
+    kept_s = splice_total_duration([(s.start_s, s.end_s) for s in enabled_segs])
+    payload: dict[str, Any] = {
+        "changes": result["changes"],
+        "unresolved": result["unresolved"],
+        "model": result["model"],
+        "kept_seconds": round(kept_s, 2),
+        "segments": [s.model_dump() for s in sanitized],
+    }
+    if not req.apply:
+        return {**payload, "applied": False, "manifest": manifest.model_dump()}
+
+    store.save_undo_snapshot(manifest, f"指令剪接 {clip_id}")
+    before_splice = target.splice_edit.model_dump() if target.splice_edit else None
+    if is_identity_splice(sanitized, target.start_s, target.end_s):
+        target.splice_edit = None
+    else:
+        target.splice_edit = SpliceConfig(enabled=True, segments=sanitized)
+    target.render_hash = compute_clip_render_hash(
+        target,
+        manifest.source.render_video,
+        get_clip_delete_spans(target, manifest, cfg),
+        manifest.source.subtitle_sha256,
+        mask_payload=get_clip_mask_payload(target, manifest, cfg),
+        crop_rect=resolve_effective_crop(manifest, target),
+        blur_regions=resolve_effective_blur_regions(manifest, target),
+        manifest=manifest,
+        cfg=cfg,
+    )
+    _sync_derived_hashes_after_clip_change(manifest, mark_remix_stale=True)
+    store.save(manifest)
+    store.log(f"[splice_instruct] {clip_id} 已应用：保留 {len(enabled_segs)} 段共 {kept_s:.1f}s")
+    store.append_receipt(
+        run_id=f"human_{uuid.uuid4().hex[:6]}",
+        stage="human_edit",
+        actor="human",
+        action="apply_splice_instruct",
+        summary=f"{clip_id} 应用指令剪接：{instruction[:60]}（保留 {len(enabled_segs)} 段 {kept_s:.1f}s）",
+        diff={
+            "clip_id": clip_id,
+            "instruction": instruction,
+            "before": before_splice,
+            "after": target.splice_edit.model_dump() if target.splice_edit else None,
+        },
+    )
+    return {**payload, "applied": True, "manifest": manifest.model_dump()}
 
 
 @app.post("/api/projects/{project_id}/clips/{clip_id}/suggest-title")
@@ -3788,6 +3897,26 @@ def reset_content_filter_config(req: ResetContentFilterConfigRequest):
         "reset": True,
         **get_content_filter_config(),
     }
+
+
+@app.get("/api/config/seam")
+def get_seam_config():
+    mode, secs = resolve_seam_settings(load_editorial_config())
+    return {"seam_mode": mode, "seam_fade_ms": int(round(secs * 1000))}
+
+
+@app.patch("/api/config/seam")
+def patch_seam_config(req: PatchSeamConfigRequest):
+    """多段拼接接缝的过渡方式，全局生效（切片剪接、全片净版共用同一条渲染链路）。"""
+    cfg = load_editorial_config()
+    b = cfg.setdefault("boundary", {})
+    if req.seam_mode is not None:
+        b["seam_mode"] = req.seam_mode
+    if req.seam_fade_ms is not None:
+        b["seam_fade_ms"] = min(1500.0, max(50.0, float(req.seam_fade_ms)))
+    save_editorial_config(cfg)
+    mode, secs = resolve_seam_settings(cfg)
+    return {"saved": True, "seam_mode": mode, "seam_fade_ms": int(round(secs * 1000))}
 
 
 @app.get("/api/config/navigation")

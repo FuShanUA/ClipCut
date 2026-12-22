@@ -1082,6 +1082,8 @@ function renderPubBadges(records?: PublishRecord[]) {
 }
 
 function hasRemixCardFor(m: ProjectManifest | null): boolean {
+  // 按主题混剪的产物只有那支拼接片，Remix 卡片与精选集卡片都不该出现
+  if (m?.clip_plan?.mode === "by_topic_remix") return false;
   return Boolean(
     m &&
       (m.remix.items.length > 0 ||
@@ -1104,7 +1106,14 @@ function formatTaskLabel(t: TaskSelection): string {
 }
 
 function hasCompilationCardFor(m: ProjectManifest | null): boolean {
+  if (m?.clip_plan?.mode === "by_topic_remix") return false;
   return Boolean(m && (m.clips.length > 0 || Boolean(m.compilation?.output_file)));
+}
+
+function clipEffectiveDurationS(c: ClipItem): number {
+  const segs = c.splice_edit?.enabled ? c.splice_edit.segments.filter((s) => s.enabled) : [];
+  if (segs.length > 0) return segs.reduce((a, s) => a + Math.max(0, s.end_s - s.start_s), 0);
+  return Math.max(0, c.end_s - c.start_s);
 }
 
 function hasCleanCutCardFor(m: ProjectManifest | null): boolean {
@@ -1217,6 +1226,10 @@ export default function App() {
   const [spliceDraftSegments, setSpliceDraftSegments] = useState<SpliceSegment[]>([]);
   const [spliceDraftDirty, setSpliceDraftDirty] = useState(false);
   const [spliceSaving, setSpliceSaving] = useState(false);
+  const [spliceInstructBusy, setSpliceInstructBusy] = useState(false);
+  const [spliceInstructMsg, setSpliceInstructMsg] = useState("");
+  const [spliceFitNonce, setSpliceFitNonce] = useState(0);
+  const pendingTopicRemixRef = useRef(false);
   const [previewSpliceOrder, setPreviewSpliceOrder] = useState(true);
   const [focusWideCanvas, setFocusWideCanvas] = useState(false);
   const activeSpliceSegIdxRef = useRef<number>(0);
@@ -1267,6 +1280,7 @@ export default function App() {
   const [topicQueryInput, setTopicQueryInput] = useState("");
   const [topicMinSec, setTopicMinSec] = useState(30);
   const [topicIncludeContext, setTopicIncludeContext] = useState(true);
+  const [topicAutoSplice, setTopicAutoSplice] = useState(true);
   const [topicApplying, setTopicApplying] = useState(false);
   const [replanForceSignals, setReplanForceSignals] = useState(false);
   const [replanSubmitting, setReplanSubmitting] = useState(false);
@@ -1362,7 +1376,10 @@ export default function App() {
   const [defaultPubPlatforms, setDefaultPubPlatformsState] = useState<Record<string, boolean> | null>(() =>
     loadDefaultPubPlatforms()
   );
-  const [settingsTab, setSettingsTab] = useState<"desensitize" | "publish" | "nav" | "models">("desensitize");
+  const [settingsTab, setSettingsTab] = useState<"desensitize" | "publish" | "nav" | "models" | "render">("desensitize");
+  const [seamMode, setSeamMode] = useState<"hard" | "fade" | "dip">("fade");
+  const [seamFadeMs, setSeamFadeMs] = useState(200);
+  const [seamSaving, setSeamSaving] = useState(false);
   const [llmProviders, setLlmProviders] = useState<LLMProviders | null>(null);
   const [llmProviderDraft, setLlmProviderDraft] = useState<Record<string, Record<string, string>>>({});
   const [llmSecretVisible, setLlmSecretVisible] = useState<Record<string, boolean>>({});
@@ -1521,6 +1538,7 @@ export default function App() {
       setTopicQueryInput(data.manifest.clip_plan?.topic_query || "");
       setTopicMinSec(data.manifest.clip_plan?.topic_min_seconds ?? 30);
       setTopicIncludeContext(data.manifest.clip_plan?.topic_include_context ?? true);
+      setTopicAutoSplice(data.manifest.clip_plan?.topic_auto_splice ?? true);
       const running = Boolean(data.job?.running);
       setJobRunning(running);
       setJobCancelling(running && Boolean(data.job?.cancelling));
@@ -1529,6 +1547,7 @@ export default function App() {
       setBatchCollection("");
       if (data.job?.error) setErrorMsg(data.job.error);
       setSelectedId((prev) => reconcileSelectedId(prev, data.manifest));
+      maybeAutoOpenRemixEditor(data.manifest);
       if (showLogs) {
         refreshReceipts(projectId, stageFilter);
       }
@@ -1572,6 +1591,13 @@ export default function App() {
           setCoverNonce((n) => n + 1);
           setSelectedId((prev) => reconcileSelectedId(prev, data.manifest));
           api.listProjects().then((r) => setProjects(r.projects)).catch(() => {});
+          if (pendingTopicRemixRef.current) {
+            pendingTopicRemixRef.current = false;
+            const rc = (data.manifest.clips || [])[0];
+            if (data.manifest.clip_plan?.mode === "by_topic_remix" && rc && !data.job?.error) {
+              openClipSpliceFocused(rc.clip_id, data.manifest);
+            }
+          }
         }
       } catch {
         // ignore transient errors
@@ -2399,11 +2425,85 @@ export default function App() {
     return Boolean(manifest.splice_edit?.enabled && manifest.splice_edit.segments.length > 0);
   }, [manifest, spliceScope, activeClip]);
 
+  useEffect(() => {
+    setSpliceInstructMsg("");
+  }, [activeClip?.clip_id]);
+
+  async function loadSeamConfig() {
+    try {
+      const res = await api.getSeamConfig();
+      setSeamMode(res.seam_mode);
+      setSeamFadeMs(res.seam_fade_ms);
+    } catch {
+      /* 读取失败时保留界面当前值 */
+    }
+  }
+
+  function openSettingsDialog() {
+    void loadSeamConfig();
+    settingsDialogRef.current?.showModal();
+  }
+
+  async function handleSaveSeamConfig() {
+    setSeamSaving(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.patchSeamConfig({ seam_mode: seamMode, seam_fade_ms: seamFadeMs });
+      setSeamMode(res.seam_mode);
+      setSeamFadeMs(res.seam_fade_ms);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setSeamSaving(false);
+    }
+  }
+
+  function openClipSpliceFocused(clipId: string, m?: ProjectManifest | null) {
+    const src = m || manifest;
+    if (!src) return;
+    const clip = src.clips.find((c) => c.clip_id === clipId);
+    if (!clip) return;
+    setSelectedId(clipId);
+    setVisualEditing(false);
+    setEditPreviewCropped(false);
+    setPlayMode("source");
+    setSpliceInstructMsg("");
+    const segs =
+      clip.splice_edit?.enabled && clip.splice_edit.segments.length > 0
+        ? clip.splice_edit.segments.map((s) => ({ ...s }))
+        : [
+            {
+              seg_id: "s_01",
+              start_s: Math.max(0, clip.start_s),
+              end_s: Math.max(clip.start_s + 0.4, clip.end_s),
+              enabled: true,
+              label: "整段连续",
+            },
+          ];
+    setSpliceScope("clip");
+    setSpliceDraftSegments(segs);
+    setSpliceDraftDirty(false);
+    setSpliceEditing(true);
+    setFocusWideCanvas(false);
+    setSpliceFitNonce((n) => n + 1);
+    activeSpliceSegIdxRef.current = 0;
+  }
+
+  function maybeAutoOpenRemixEditor(m: ProjectManifest | null) {
+    // 混剪模式打开工程时直接落到选择时间轴上（尚未渲染过才自动开，避免打扰渲染后的查看）
+    if (!m || m.clip_plan?.mode !== "by_topic_remix") return;
+    const clips = m.clips || [];
+    const clip = clips[0];
+    if (clips.length !== 1 || !clip?.splice_edit?.enabled || clip.output_file) return;
+    window.setTimeout(() => openClipSpliceFocused(clip.clip_id, m), 0);
+  }
+
   function openSpliceEditor(scopeOverride?: "project" | "clip") {
     if (!manifest) return;
     setVisualEditing(false);
     setEditPreviewCropped(false);
     setPlayMode("source");
+    setSpliceInstructMsg("");
     if (spliceEditing && !scopeOverride) {
       setSpliceEditing(false);
       setSpliceDraftDirty(false);
@@ -2415,6 +2515,7 @@ export default function App() {
     setSpliceScope(targetScope);
     setSpliceDraftSegments(initSegs);
     setSpliceDraftDirty(false);
+    setSpliceInstructMsg("");
     setSpliceEditing(true);
     activeSpliceSegIdxRef.current = 0;
     if (videoRef.current) {
@@ -2431,6 +2532,7 @@ export default function App() {
     setSpliceScope(nextScope);
     setSpliceDraftSegments(initSegs);
     setSpliceDraftDirty(false);
+    setSpliceInstructMsg("");
     activeSpliceSegIdxRef.current = 0;
     const first = initSegs.find((s) => s.enabled);
     if (first && videoRef.current) {
@@ -2567,6 +2669,48 @@ export default function App() {
       setErrorMsg((err as Error).message);
     } finally {
       setSpliceSaving(false);
+    }
+  }
+
+  async function handleSpliceInstruct(instruction: string) {
+    const text = instruction.trim();
+    if (!manifest || !activeClip || !text || spliceInstructBusy) return;
+    setSpliceInstructBusy(true);
+    setSpliceInstructMsg("");
+    setErrorMsg(null);
+    try {
+      const res = await api.instructClipSplice(manifest.project_id, activeClip.clip_id, text);
+      setManifest(res.manifest);
+      const updated = res.manifest.clips.find((c) => c.clip_id === activeClip.clip_id);
+      if (updated) {
+        const segs = updated.splice_edit?.enabled ? updated.splice_edit.segments : null;
+        setSpliceDraftSegments(
+          segs && segs.length > 0
+            ? segs.map((s) => ({ ...s }))
+            : [
+                {
+                  seg_id: "s_01",
+                  start_s: Math.max(0, updated.start_s),
+                  end_s: Math.max(updated.start_s + 0.4, updated.end_s),
+                  enabled: true,
+                  label: "整段连续",
+                },
+              ]
+        );
+      }
+      setSpliceDraftDirty(false);
+      activeSpliceSegIdxRef.current = 0;
+      const kept = Number(res.kept_seconds || 0);
+      const parts = res.changes.length > 0 ? res.changes : ["已按指令重排剪接段"];
+      setSpliceInstructMsg(
+        `成片 ${kept.toFixed(1)}s｜${parts.join("；")}${res.unresolved ? `｜${res.unresolved}` : ""}`
+      );
+    } catch (err) {
+      const msg = (err as Error).message;
+      setSpliceInstructMsg(`指令未生效：${msg}`);
+      setErrorMsg(msg);
+    } finally {
+      setSpliceInstructBusy(false);
     }
   }
 
@@ -3313,7 +3457,7 @@ export default function App() {
   }
 
   async function handlePatchClipPlan(patch: {
-    mode?: "ai_auto" | "by_speaker" | "by_topic";
+    mode?: "ai_auto" | "by_speaker" | "by_topic" | "by_topic_remix";
     target_speakers?: string[];
     speaker_min_seconds?: number;
     merge_same_speaker_gap_s?: number;
@@ -3321,6 +3465,7 @@ export default function App() {
     topic_query?: string;
     topic_min_seconds?: number;
     topic_include_context?: boolean;
+    topic_auto_splice?: boolean;
   }) {
     if (!manifest) return;
     setErrorMsg(null);
@@ -3333,6 +3478,7 @@ export default function App() {
         setTopicQueryInput(res.manifest.clip_plan.topic_query || "");
         setTopicMinSec(res.manifest.clip_plan.topic_min_seconds ?? 30);
         setTopicIncludeContext(res.manifest.clip_plan.topic_include_context ?? true);
+        setTopicAutoSplice(res.manifest.clip_plan.topic_auto_splice ?? true);
       }
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -3348,11 +3494,15 @@ export default function App() {
     }
     setErrorMsg(null);
     setTopicApplying(true);
+    const remixMode = manifest.clip_plan?.mode === "by_topic_remix";
+    if (remixMode) pendingTopicRemixRef.current = true;
     try {
       const res = await api.applyTopicPlan(manifest.project_id, {
         topic_query: q,
         topic_min_seconds: Math.max(10, Number(topicMinSec) || 30),
         topic_include_context: topicIncludeContext,
+        topic_auto_splice: topicAutoSplice,
+        topic_remix: remixMode,
         text_model: textModelSpec,
       });
       setManifest(res.manifest);
@@ -5575,7 +5725,7 @@ export default function App() {
           >
             全自动跑完
           </button>
-          <button type="button" onClick={() => settingsDialogRef.current?.showModal()}>
+          <button type="button" onClick={() => openSettingsDialog()}>
             设置
           </button>
           <button
@@ -5764,13 +5914,18 @@ export default function App() {
                 aria-label="切片方式"
                 disabled={!manifest || jobRunning || !tasks.clip}
                 value={manifest?.clip_plan?.mode || "ai_auto"}
-                onChange={(e) => handlePatchClipPlan({ mode: e.target.value as "ai_auto" | "by_speaker" | "by_topic" })}
+                onChange={(e) =>
+                  handlePatchClipPlan({
+                    mode: e.target.value as "ai_auto" | "by_speaker" | "by_topic" | "by_topic_remix",
+                  })
+                }
                 title="选择切片方式：AI 自动按话题切分、按发言人轮次切分或围绕指定主题语义切分"
                 style={{ padding: "2px 6px", fontSize: 11, opacity: manifest && tasks.clip ? 1 : 0.55 }}
               >
                 <option value="ai_auto">切片:AI自动切</option>
                 <option value="by_speaker">切片:按发言人切</option>
                 <option value="by_topic">切片:按主题切</option>
+                <option value="by_topic_remix">混剪:按主题挑句拼一支</option>
               </select>
               <select
                 aria-label="顶部政审标准"
@@ -5789,7 +5944,7 @@ export default function App() {
               <button
                 type="button"
                 className="sm"
-                onClick={() => settingsDialogRef.current?.showModal()}
+                onClick={() => openSettingsDialog()}
                 title="当前脱敏策略（点击前往右上角「设置」调整脱敏策略、词级替代规则与政审规则）"
                 style={tasks.desensitize || cleanCutStats.hasPol || cleanCutStats.globalReplaceActive ? undefined : { opacity: 0.55 }}
               >
@@ -6122,7 +6277,7 @@ export default function App() {
                   />
                 </div>
               )}
-              {manifest.clip_plan?.mode === "by_topic" && (
+              {(manifest.clip_plan?.mode === "by_topic" || manifest.clip_plan?.mode === "by_topic_remix") && (
                 <div
                   style={{
                     marginTop: 4,
@@ -6137,7 +6292,9 @@ export default function App() {
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <span style={{ fontWeight: 600, color: "var(--text-0)" }}>按主题语义切片</span>
+                    <span style={{ fontWeight: 600, color: "var(--text-0)" }}>
+                      {manifest.clip_plan?.mode === "by_topic_remix" ? "按主题混剪（单支成品）" : "按主题语义切片"}
+                    </span>
                     <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                       <label style={{ display: "inline-flex", alignItems: "center", gap: 3, color: "var(--text-2)" }}>
                         最短
@@ -6165,13 +6322,38 @@ export default function App() {
                         />
                         含提问/收尾上下文
                       </label>
+                      <label
+                        style={{ display: "inline-flex", alignItems: "center", gap: 3, color: "var(--text-2)", cursor: "pointer" }}
+                        title="只保留问答主线上承重的句段，跑题与重复段落自动挖除后无缝拼接；成片仍可在剪接时间轴逐段恢复"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={topicAutoSplice}
+                          disabled={jobRunning || topicApplying}
+                          onChange={(e) => setTopicAutoSplice(e.target.checked)}
+                        />
+                        自动拼接
+                      </label>
+                      {manifest.clip_plan?.mode === "by_topic_remix" && (
+                        <span
+                          className="tag"
+                          style={{ background: "rgba(34, 211, 238, 0.14)", color: "#67e8f9" }}
+                          title="混剪模式固定开启自动拼接：产物就是一支按句拼起来的成品"
+                        >
+                          单支混剪 · 无集锦
+                        </span>
+                      )}
                       <button
                         type="button"
                         className="sm primary"
                         disabled={jobRunning || topicApplying || !hasSubtitles || !topicQueryInput.trim()}
                         onClick={handleApplyTopicPlan}
                       >
-                        {topicApplying ? "提交中..." : "按主题切片"}
+                        {topicApplying
+                          ? "提交中..."
+                          : manifest.clip_plan?.mode === "by_topic_remix"
+                            ? "按主题混剪"
+                            : "按主题切片"}
                       </button>
                     </div>
                   </div>
@@ -6191,7 +6373,9 @@ export default function App() {
                     style={{ width: "100%", padding: "4px 6px", fontSize: 11 }}
                   />
                   <div style={{ color: "var(--text-2)", lineHeight: 1.4 }}>
-                    语义匹配隐含关联（如本体→Palantir、结构化数据→数据治理），自动排除仅顺带提及的片段，支持联合与限定条件。
+                    {manifest.clip_plan?.mode === "by_topic_remix"
+                      ? "整片只围绕这一个话题挑句，拼成一支混剪成品：不产独立切片、不产集锦与 Remix 卡片。完成后自动打开剪接时间轴，可局部放大逐句增删。"
+                      : "语义匹配隐含关联（如本体→Palantir、结构化数据→数据治理），自动排除仅顺带提及的片段，支持联合与限定条件。开启自动拼接后，提问与正面回答之间的跑题、重复段落会被挖除并无缝接起来，剪接时间轴里可逐段恢复。"}
                   </div>
                 </div>
               )}
@@ -6443,6 +6627,8 @@ export default function App() {
                       <div className="clip-meta">
                         <span className="mono">
                           {fmtTime(c.start_s)}–{fmtTime(c.end_s)}
+                          {" · "}
+                          {fmtTime(clipEffectiveDurationS(c))}
                         </span>
                         {renderComplianceTags(clipComp, clipIsScanned)}
                         {cleanCutStats.fullVideoDesensitized &&
@@ -6762,6 +6948,10 @@ export default function App() {
                   saving={spliceSaving}
                   previewSpliceOrder={previewSpliceOrder}
                   onPreviewSpliceOrderChange={setPreviewSpliceOrder}
+                  instructBusy={spliceInstructBusy}
+                  instructMessage={spliceInstructMsg}
+                  onInstruct={handleSpliceInstruct}
+                  fitNonce={spliceFitNonce}
                   onSegmentsChange={handleSpliceDraftChange}
                   onSeek={seekTo}
                   onPlayFromStart={handlePlaySpliceFromStart}
@@ -8828,7 +9018,7 @@ export default function App() {
                       <button
                         type="button"
                         className="sm"
-                        onClick={() => settingsDialogRef.current?.showModal()}
+                        onClick={() => openSettingsDialog()}
                         title="点击在设置中切换常驻导航式 / 段前卡片式及色系"
                       >
                         顶部导航条：常驻高亮
@@ -9681,6 +9871,7 @@ export default function App() {
               ["publish", "发布"],
               ["nav", "画面与导航"],
               ["models", "模型"],
+              ["render", "渲染"],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -10562,6 +10753,63 @@ export default function App() {
               />
               <button type="button" className="primary" onClick={() => handleScanAndOpen()}>
                 载入
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: "1px solid var(--border)",
+              background: "var(--bg-2)",
+              display: settingsTab === "render" ? "flex" : "none",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <span style={{ fontWeight: 600 }}>多段拼接的接缝过渡</span>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 140px", gap: 10 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                  接缝方式（切片剪接与全片净版共用同一条渲染链路）
+                </span>
+                <select
+                  aria-label="接缝方式"
+                  value={seamMode}
+                  disabled={seamSaving}
+                  onChange={(e) => setSeamMode(e.target.value as "hard" | "fade" | "dip")}
+                >
+                  <option value="fade">交叉淡化（相邻段重叠渐变）</option>
+                  <option value="dip">压黑渐入渐出（成片时长不变）</option>
+                  <option value="hard">硬切</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span style={{ fontSize: 12, color: "var(--text-2)" }}>过渡时长（毫秒）</span>
+                <input
+                  type="number"
+                  aria-label="接缝过渡毫秒"
+                  min={50}
+                  max={1500}
+                  step={10}
+                  value={seamFadeMs}
+                  disabled={seamSaving}
+                  onChange={(e) => setSeamFadeMs(Math.max(50, Math.min(1500, Number(e.target.value) || 200)))}
+                />
+              </label>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                保存后已渲染成片会标记为过期，下次渲染按新接缝重出。
+              </span>
+              <button
+                type="button"
+                className="sm primary"
+                disabled={seamSaving}
+                onClick={() => void handleSaveSeamConfig()}
+              >
+                {seamSaving ? "保存中..." : "保存接缝设置"}
               </button>
             </div>
           </div>

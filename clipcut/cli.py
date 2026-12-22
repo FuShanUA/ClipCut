@@ -165,9 +165,11 @@ def plan(
     desensitize: Optional[bool] = typer.Option(None, "--desensitize/--no-desensitize", help="启用/关闭脱敏"),
     remove_ads: Optional[bool] = typer.Option(None, "--remove-ads/--no-remove-ads", help="启用/关闭去广告"),
     clip: Optional[bool] = typer.Option(None, "--clip/--no-clip", help="启用/关闭切片"),
-    clip_mode: Optional[str] = typer.Option(None, "--clip-mode", help="切片模式：ai_auto | by_speaker | by_topic"),
+    clip_mode: Optional[str] = typer.Option(None, "--clip-mode", help="切片模式：ai_auto | by_speaker | by_topic | by_topic_remix"),
     speakers: Optional[str] = typer.Option(None, "--speakers", help="按发言人切片时指定目标发言人（逗号分隔）"),
     topic: Optional[str] = typer.Option(None, "--topic", help="按主题语义切片时指定主题条件（如 'Palantir股票相关'、'Palantir或数据治理技术相关'）"),
+    topic_splice: Optional[bool] = typer.Option(None, "--topic-splice/--no-topic-splice", help="按主题切片时是否自动拼接（默认开启：只保留问答主线，挖除跑题与重复段落后无缝接起来）"),
+    topic_remix: Optional[bool] = typer.Option(None, "--topic-remix/--no-topic-remix", help="按主题混剪：整片只围绕一个话题挑句拼成一支混剪，不产独立切片与集锦"),
     political_action: Optional[str] = typer.Option(None, "--political-action", help="脱敏方式：auto | delete | mask | precise_mask | substitute"),
     desensitize_scope: Optional[str] = typer.Option(None, "--desensitize-scope", help="脱敏模式：full_video (全片脱敏) | clips (按切片脱敏)"),
     desensitize_clips: Optional[str] = typer.Option(None, "--desensitize-clips", help="按切片脱敏时指定切片ID/序号（逗号分隔，或 all 扫描全部已规划切片）"),
@@ -194,15 +196,20 @@ def plan(
     eff_clip_mode = (
         clip_mode.strip().lower()
         if clip_mode
-        else ("by_topic" if topic_q else ("by_speaker" if target_speaker_list else None))
+        else (
+            "by_topic_remix"
+            if (topic_q and topic_remix)
+            else "by_topic" if topic_q else ("by_speaker" if target_speaker_list else None)
+        )
     )
     clip_plan_cfg = (
         ClipPlanConfig(
             mode=eff_clip_mode,  # type: ignore[arg-type]
             target_speakers=target_speaker_list or [],
             topic_query=topic_q or "",
+            topic_auto_splice=True if topic_splice is None else bool(topic_splice),
         )
-        if eff_clip_mode in ("ai_auto", "by_speaker", "by_topic")
+        if eff_clip_mode in ("ai_auto", "by_speaker", "by_topic", "by_topic_remix")
         else None
     )
 
@@ -280,9 +287,11 @@ def run(
     desensitize: Optional[bool] = typer.Option(None, "--desensitize/--no-desensitize", help="启用/关闭脱敏"),
     remove_ads: Optional[bool] = typer.Option(None, "--remove-ads/--no-remove-ads", help="启用/关闭去广告"),
     clip: Optional[bool] = typer.Option(None, "--clip/--no-clip", help="启用/关闭切片"),
-    clip_mode: Optional[str] = typer.Option(None, "--clip-mode", help="切片模式：ai_auto | by_speaker | by_topic"),
+    clip_mode: Optional[str] = typer.Option(None, "--clip-mode", help="切片模式：ai_auto | by_speaker | by_topic | by_topic_remix"),
     speakers: Optional[str] = typer.Option(None, "--speakers", help="按发言人切片时指定目标发言人（逗号分隔）"),
     topic: Optional[str] = typer.Option(None, "--topic", help="按主题语义切片时指定主题条件（如 'Palantir股票相关'、'Palantir或数据治理技术相关'）"),
+    topic_splice: Optional[bool] = typer.Option(None, "--topic-splice/--no-topic-splice", help="按主题切片时是否自动拼接（默认开启：只保留问答主线，挖除跑题与重复段落后无缝接起来）"),
+    topic_remix: Optional[bool] = typer.Option(None, "--topic-remix/--no-topic-remix", help="按主题混剪：整片只围绕一个话题挑句拼成一支混剪，不产独立切片与集锦"),
     political_action: Optional[str] = typer.Option(None, "--political-action", help="脱敏方式：auto | delete | mask | precise_mask | substitute"),
     desensitize_scope: Optional[str] = typer.Option(None, "--desensitize-scope", help="脱敏模式：full_video (全片脱敏) | clips (按切片脱敏)"),
     desensitize_clips: Optional[str] = typer.Option(None, "--desensitize-clips", help="按切片脱敏时指定切片ID/序号（逗号分隔，或 all 扫描全部已规划切片）"),
@@ -318,15 +327,20 @@ def run(
     eff_clip_mode = (
         clip_mode.strip().lower()
         if clip_mode
-        else ("by_topic" if topic_q else ("by_speaker" if target_speaker_list else None))
+        else (
+            "by_topic_remix"
+            if (topic_q and topic_remix)
+            else "by_topic" if topic_q else ("by_speaker" if target_speaker_list else None)
+        )
     )
     clip_plan_cfg = (
         ClipPlanConfig(
             mode=eff_clip_mode,  # type: ignore[arg-type]
             target_speakers=target_speaker_list or [],
             topic_query=topic_q or "",
+            topic_auto_splice=True if topic_splice is None else bool(topic_splice),
         )
-        if eff_clip_mode in ("ai_auto", "by_speaker", "by_topic")
+        if eff_clip_mode in ("ai_auto", "by_speaker", "by_topic", "by_topic_remix")
         else None
     )
 

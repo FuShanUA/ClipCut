@@ -31,6 +31,7 @@ from ..splice import (
     has_active_project_splice,
     resolve_clip_splice_spans,
     resolve_project_splice_spans,
+    resolve_seam_settings,
     splice_hash_payload,
 )
 from .visual_ocr import detect_visual_ocr_redline_segments, match_hard_redline_text
@@ -1926,6 +1927,9 @@ def compute_clean_cut_render_hash(
         payload["blur_regions"] = bp
     if (sp := splice_hash_payload(proj_splice)) is not None:
         payload["splice_spans"] = sp
+    if payload.get("cut_spans") or sp is not None:
+        seam_mode, seam_s = resolve_seam_settings(cfg)
+        payload["seam"] = [seam_mode, round(seam_s, 3)]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 

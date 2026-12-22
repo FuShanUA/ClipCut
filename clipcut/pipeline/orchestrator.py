@@ -336,6 +336,9 @@ def run_pipeline(
             has_subtitles=bool(manifest.utterances),
             desensitize_scope=eff_scope,
         )
+    if task_render_targets and getattr(manifest.clip_plan, "mode", "ai_auto") == "by_topic_remix":
+        # 混剪模式的产物只有那一支拼接片，不渲染 Remix 与集锦
+        task_render_targets = [t for t in task_render_targets if t in ("clips", "clean_cut")]
     _mark_stage(
         manifest,
         store,

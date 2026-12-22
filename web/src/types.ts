@@ -411,7 +411,7 @@ export interface SpeakerTurn {
 }
 
 export interface ClipPlanConfig {
-  mode: "ai_auto" | "by_speaker" | "by_topic";
+  mode: "ai_auto" | "by_speaker" | "by_topic" | "by_topic_remix";
   target_speakers: string[];
   speaker_min_seconds: number;
   merge_same_speaker_gap_s: number;
@@ -419,6 +419,9 @@ export interface ClipPlanConfig {
   topic_query?: string;
   topic_min_seconds?: number;
   topic_include_context?: boolean;
+  topic_auto_splice?: boolean;
+  topic_splice_min_keep_s?: number;
+  topic_splice_max_segments?: number;
 }
 
 export interface VisualMaskBox {

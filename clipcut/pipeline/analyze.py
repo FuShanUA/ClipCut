@@ -669,7 +669,7 @@ def run_analyze_stage(
         )
         return manifest
 
-    if getattr(manifest.clip_plan, "mode", "ai_auto") == "by_topic":
+    if getattr(manifest.clip_plan, "mode", "ai_auto") in ("by_topic", "by_topic_remix"):
         from .topic_clip import run_topic_analyze
 
         return run_topic_analyze(manifest, store, cfg, run_id)

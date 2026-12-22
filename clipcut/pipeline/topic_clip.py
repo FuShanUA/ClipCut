@@ -9,6 +9,7 @@ from ..cancel import check_cancelled
 from ..llm import ClipCutLLM, DEFAULT_TEXT_FALLBACK_MODELS
 from ..models import (
     Candidate,
+    KeepRange,
     ProjectManifest,
     TopicMapItem,
     Utterance,
@@ -27,7 +28,14 @@ TOPIC_CLIP_SYSTEM = """你是顶级专业视频总编与深度语义内容分析
 3. 【完整对话上下文铁律】：
    - 切片开头必须包含引出该议题的主持人提问、前提铺垫或话题转折（哪怕提问句本身未出现主题词）；
    - 切片结尾必须完整落在该论题的结论、回答收尾或包袱之后，不得在论证半截截断。
-4. 只输出严格合法的 JSON，不附加 Markdown 围栏或多余文字。"""
+4. 【问答主线抽取，允许非连续拼接】：
+   - 开启自动拼接（auto_splice = true）时，一个议题常见结构是「提问 → 长时间跑题或自我发挥 → 最后才正面回答」。此时不要整段保留，而要在 `keep_ranges` 里只列出对回答该问题真正承重的句段：引出议题的提问、正面回答本身、以及听懂该回答所必需的论证或案例。
+   - 跑题、重复表述、与主题无关的自述与宣传、口头填充，写入 `dropped_ranges` 并写明理由。
+   - 取舍标准是「删掉之后回答是否仍然成立、仍然听得懂」。承重的铺垫要留，可留可不留的一律删。
+   - `keep_ranges` 按时间先后排列，且全部落在该 segment 的 start_utt ~ end_utt 之内。
+5. 只输出严格合法的 JSON，不附加 Markdown 围栏或多余文字。"""
+
+KEEP_RANGE_ROLES = ("question", "answer", "support", "context", "other")
 
 
 def _fmt_ts(sec: float) -> str:
@@ -80,6 +88,10 @@ def _build_topic_clip_prompt(
     topic_query: str,
     min_seconds: float,
     include_context: bool,
+    auto_splice: bool = True,
+    min_keep_s: float = 2.0,
+    max_segments: int = 12,
+    remix_mode: bool = False,
     parsed_query_hint: dict[str, Any] | None = None,
     chunk_idx: int = 0,
     total_chunks: int = 1,
@@ -104,6 +116,45 @@ def _build_topic_clip_prompt(
         if include_context
         else "4. **边界紧凑要求（include_context = false）**：紧贴主题实质论述起止句切分，保证句意完整即可，不必拉入长段前序寒暄或铺垫。"
     )
+    splice_rule = (
+        "5. **自动拼接要求（auto_splice = true）**：`start_utt` ~ `end_utt` 只是该议题的外层包络，最终成片由 `keep_ranges` 按顺序拼接而成，因此必须为每个保留段落额外输出 `keep_ranges` 与 `dropped_ranges`：\n"
+        "   - `keep_ranges` 按时间先后列出真正承重的句段，`role` 取 `question`（引出该议题的提问）/ `answer`（正面回答本身）/ `support`（支撑该回答的论证、数据或案例）/ `context`（听懂回答所必需的背景）/ `other`；\n"
+        "   - 每段至少含一个 `question` 或 `answer` 句段；若该议题没有明确提问，就把核心论点句标为 `answer`；\n"
+        "   - 嘉宾中途跑题、重复已说过的内容、与主题无关的自我宣传、口头填充，一律放进 `dropped_ranges`，`note` 要具体到「跑题去讲了 X」「重复前面的 Y」「与问题无关的公司宣传」这一级，不要写「无关内容」这种空话；\n"
+        f"   - 单个 `keep_range` 建议 >= {min_keep_s:g} 秒，`keep_ranges` 总数不超过 {int(max_segments)} 段；相邻句段如果只隔一口气，就合并成一段；\n"
+        "   - 取舍标准是「删掉之后回答是否仍然成立、仍然听得懂」，宁可少删也不要删到让回答断裂；被删区间不得与任何 `keep_range` 重叠。"
+        if auto_splice
+        else "5. **不启用自动拼接（auto_splice = false）**：整段连续保留，不要输出 `keep_ranges` 与 `dropped_ranges`。"
+    )
+    remix_rule = (
+        "6. **单支混剪口径（topic_remix = true）**：本次只围绕这一个话题产出一支混剪，不产出多支独立切片。"
+        "`keep_ranges` 以句群为单位、宁紧勿松：只保留直接承载该话题的句子，以及听懂它必需的最短铺垫；"
+        "展开举例、重复强调、现场互动、过渡寒暄、自我宣传一律进 `dropped_ranges`。"
+        "若同一话题在片中出现多次，全部并入同一条时间线，不要为每次出现单列段落。"
+        if remix_mode
+        else ""
+    )
+    ans_u = min(hi, lo + 12)
+    if not auto_splice:
+        splice_schema = ""
+    else:
+        # 示例区间必须自洽：被删段不得与保留段重叠，否则模型会照抄这个矛盾样例
+        if hi - lo >= 3:
+            dropped_example = (
+                '      "dropped_ranges": [\n'
+                f'        {{"start_utt": {lo + 1}, "end_utt": {min(ans_u - 1, hi - 1)}, "role": "other", '
+                '"note": "中途跑题去讲了……，与该问题无承重关系"}}\n'
+                "      ],\n"
+            )
+        else:
+            dropped_example = '      "dropped_ranges": [],\n'
+        splice_schema = (
+            '      "keep_ranges": [\n'
+            f'        {{"start_utt": {lo}, "end_utt": {lo}, "role": "question", "note": "引出该议题的提问原句"}},\n'
+            f'        {{"start_utt": {ans_u}, "end_utt": {ans_u}, "role": "answer", "note": "正面回答的核心句"}}\n'
+            "      ],\n"
+            + dropped_example
+        )
 
     return f"""请围绕用户指定主题对以下视频字幕进行深度语义分析与切片规划。
 
@@ -130,6 +181,8 @@ def _build_topic_clip_prompt(
    - 对仅顺带点名一两句、或仅满足限定条件一半的段落，不要放入 `segments`，请记录到 `excluded_mentions` 并写明排除理由。
    - 每个保留段落的 `title` 必须写明该段独特的观点、案例或切面，严禁多个切片使用相同或高度雷同的标题，确保同一专辑内可一眼区分。
 {context_rule}
+{splice_rule}
+{remix_rule}
 
 【输出 JSON Schema】
 {{
@@ -148,7 +201,7 @@ def _build_topic_clip_prompt(
       "end_utt": {min(hi, lo + 12)},
       "matched_topics": ["命中的子主题分支名称"],
       "semantic_link": "具体说明本段如何满足语义关联/隐含概念/限定条件（即使未出现字面关键词）",
-      "context_start_note": "开头上下文说明（如：包含主持人关于……的提问）",
+{splice_schema}      "context_start_note": "开头上下文说明（如：包含主持人关于……的提问）",
       "context_end_note": "结尾收尾说明（如：到嘉宾给出……结论后切走）",
       "hook": "start_utt 附近抓人开场原话",
       "summary": "50~80字中文简介",
@@ -181,6 +234,37 @@ def _parse_utt_int(val: Any, fallback: int) -> int:
     return fallback
 
 
+def _parse_keep_ranges(val: Any, lo: int, hi: int) -> list[KeepRange]:
+    """Normalize model keep/drop ranges into clamped, ordered KeepRange objects."""
+    out: list[KeepRange] = []
+    if not isinstance(val, list):
+        return out
+    for item in val:
+        if not isinstance(item, dict):
+            continue
+        su = _parse_utt_int(item.get("start_utt"), -1)
+        eu = _parse_utt_int(item.get("end_utt"), su)
+        if su < 0:
+            continue
+        if eu < su:
+            su, eu = eu, su
+        su = max(lo, min(su, hi))
+        eu = max(su, min(eu, hi))
+        role = str(item.get("role") or "other").strip().lower()
+        if role not in KEEP_RANGE_ROLES:
+            role = "other"
+        out.append(
+            KeepRange(
+                start_utt=su,
+                end_utt=eu,
+                role=role,  # type: ignore[arg-type]
+                note=str(item.get("note") or "").strip()[:200],
+            )
+        )
+    out.sort(key=lambda r: (r.start_utt, r.end_utt))
+    return out
+
+
 def run_topic_analyze(
     manifest: ProjectManifest,
     store: ProjectStore | None,
@@ -204,6 +288,13 @@ def run_topic_analyze(
 
     min_seconds = max(10.0, float(getattr(manifest.clip_plan, "topic_min_seconds", 30.0) or 30.0))
     include_context = bool(getattr(manifest.clip_plan, "topic_include_context", True))
+    auto_splice = bool(getattr(manifest.clip_plan, "topic_auto_splice", True))
+    is_remix = getattr(manifest.clip_plan, "mode", "ai_auto") == "by_topic_remix"
+    if is_remix:
+        # 混剪模式的产物就是一支拼接片，自动拼接不可关
+        auto_splice = True
+    splice_min_keep_s = max(0.5, float(getattr(manifest.clip_plan, "topic_splice_min_keep_s", 2.0) or 2.0))
+    splice_max_segments = max(2, int(getattr(manifest.clip_plan, "topic_splice_max_segments", 12) or 12))
 
     n_utts = len(utts)
     if n_utts <= 1200:
@@ -240,6 +331,10 @@ def run_topic_analyze(
             topic_query=topic_query,
             min_seconds=min_seconds,
             include_context=include_context,
+            auto_splice=auto_splice,
+            min_keep_s=splice_min_keep_s,
+            max_segments=splice_max_segments,
+            remix_mode=is_remix,
             parsed_query_hint=parsed_query or None,
             chunk_idx=idx,
             total_chunks=len(chunks),
@@ -279,6 +374,8 @@ def run_topic_analyze(
                     **seg,
                     "start_utt": su,
                     "end_utt": eu,
+                    "keep_ranges": _parse_keep_ranges(seg.get("keep_ranges"), su, eu) if auto_splice else [],
+                    "dropped_ranges": _parse_keep_ranges(seg.get("dropped_ranges"), su, eu) if auto_splice else [],
                 }
             )
 
@@ -321,6 +418,13 @@ def run_topic_analyze(
                 prev["semantic_link"] = f"{prev_link}；{new_link}".strip("；")
             if seg.get("context_end_note"):
                 prev["context_end_note"] = seg["context_end_note"]
+            for key in ("keep_ranges", "dropped_ranges"):
+                extra = list(seg.get(key) or [])
+                if extra:
+                    prev[key] = sorted(
+                        list(prev.get(key) or []) + extra,
+                        key=lambda r: (r.start_utt, r.end_utt),
+                    )
             try:
                 prev["score"] = max(float(prev.get("score") or 7.5), float(seg.get("score") or 7.5))
             except (TypeError, ValueError):
@@ -335,20 +439,45 @@ def run_topic_analyze(
                 }
             )
 
+    if is_remix and merged_segments:
+        # 混剪模式：全片只围绕一个话题，把所有命中段落的保留句段并成一条时间线
+        all_keep: list[Any] = []
+        all_drop: list[Any] = []
+        for seg in merged_segments:
+            all_keep.extend(seg.get("keep_ranges") or [])
+            all_drop.extend(seg.get("dropped_ranges") or [])
+        all_keep.sort(key=lambda r: (r.start_utt, r.end_utt))
+        all_drop.sort(key=lambda r: (r.start_utt, r.end_utt))
+        base = dict(merged_segments[0])
+        base["start_utt"] = min(int(s["start_utt"]) for s in merged_segments)
+        base["end_utt"] = max(int(s["end_utt"]) for s in merged_segments)
+        base["keep_ranges"] = all_keep
+        base["dropped_ranges"] = all_drop
+        base["title"] = str(base.get("title") or topic_query).strip()
+        merged_segments = [base]
+
+    def _eff_dur(seg: dict[str, Any]) -> float:
+        """成片时长：启用拼接时按保留句段累计，否则按包络区间计。"""
+        envelope = utts[seg["end_utt"]].end_s - utts[seg["start_utt"]].start_s
+        if not auto_splice:
+            return envelope
+        total = 0.0
+        last_end = -1.0
+        for r in seg.get("keep_ranges") or []:
+            s = float(utts[r.start_utt].start_s)
+            e = float(utts[r.end_utt].end_s)
+            if e <= max(s, last_end):
+                continue
+            total += e - max(s, last_end)
+            last_end = max(last_end, e)
+        return total if total > 0 else envelope
+
     # Filter by min_seconds with fallback if all matched segments are slightly shorter (>= 10s)
-    qualifying = [
-        seg
-        for seg in merged_segments
-        if (utts[seg["end_utt"]].end_s - utts[seg["start_utt"]].start_s) >= min_seconds
-    ]
+    qualifying = [seg for seg in merged_segments if _eff_dur(seg) >= min_seconds]
     if not qualifying and merged_segments:
-        qualifying = [
-            seg
-            for seg in merged_segments
-            if (utts[seg["end_utt"]].end_s - utts[seg["start_utt"]].start_s) >= 10.0
-        ]
+        qualifying = [seg for seg in merged_segments if _eff_dur(seg) >= 10.0]
         if not qualifying:
-            qualifying = [max(merged_segments, key=lambda s: utts[s["end_utt"]].end_s - utts[s["start_utt"]].start_s)]
+            qualifying = [max(merged_segments, key=_eff_dur)]
 
     candidates: list[Candidate] = []
     topic_map: list[TopicMapItem] = []
@@ -376,6 +505,16 @@ def run_topic_analyze(
         except (TypeError, ValueError):
             score_val = 8.2
 
+        keep_ranges = list(seg.get("keep_ranges") or []) if auto_splice else []
+        dropped_ranges = list(seg.get("dropped_ranges") or []) if auto_splice else []
+        if keep_ranges:
+            kept_s = _eff_dur(seg)
+            env_s = utts[eu].end_s - utts[su].start_s
+            reason = (
+                f"{reason} | 自动拼接：包络 {env_s:.0f}s 中保留 {len(keep_ranges)} 段共 {kept_s:.0f}s，"
+                f"挖除跑题/重复 {max(0.0, env_s - kept_s):.0f}s"
+            )
+
         candidates.append(
             Candidate(
                 candidate_id=f"T{idx:02d}",
@@ -396,6 +535,8 @@ def run_topic_analyze(
                 score=score_val,
                 needs_multimodal_verify=False,
                 disposition="pending",
+                keep_ranges=keep_ranges,
+                dropped_ranges=dropped_ranges,
             )
         )
         topic_map.append(
@@ -451,9 +592,11 @@ def run_topic_analyze(
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     if store is not None:
         store.save(manifest)
+        spliced_count = sum(1 for c in candidates if c.keep_ranges)
         summary = (
             f"按主题「{topic_query}」语义切片分析完成：命中 {len(candidates)} 支候选"
-            f"（排除顺带提及/不符条件 {len(raw_excluded)} 处）"
+            + (f"，其中 {spliced_count} 支已自动拼接" if spliced_count else "")
+            + f"（排除顺带提及/不符条件 {len(raw_excluded)} 处）"
         )
         store.log(f"[topic_clip] {summary}")
         store.append_receipt(
@@ -471,6 +614,10 @@ def run_topic_analyze(
                 "topic_query": topic_query,
                 "topic_min_seconds": min_seconds,
                 "topic_include_context": include_context,
+                "topic_auto_splice": auto_splice,
+                "topic_splice_min_keep_s": splice_min_keep_s,
+                "topic_splice_max_segments": splice_max_segments,
+                "auto_spliced_candidates": spliced_count,
                 "parsed_query": parsed_query,
                 "matched_count": len(candidates),
                 "excluded_count": len(raw_excluded),

@@ -20,15 +20,24 @@ from ..models import (
     Chapter,
     ClipItem,
     CropRect,
+    KeepRange,
     MultimodalVerdict,
     ProjectManifest,
     RemixItem,
+    SpliceConfig,
     TopicMapItem,
     Utterance,
     utc_now_iso,
 )
 from ..receipts import ProjectStore
-from ..splice import resolve_clip_splice_spans, splice_hash_payload
+from ..splice import (
+    apply_cuts_to_ordered_spans,
+    build_auto_splice_config,
+    resolve_clip_splice_spans,
+    resolve_seam_settings,
+    splice_hash_payload,
+    splice_total_duration,
+)
 from .content_filter import (
     clip_overlapping_cut_spans,
     compute_clean_cut_render_hash,
@@ -219,6 +228,10 @@ def compute_clip_render_hash(
         payload["crop"] = cp
     if (bp := blur_hash_payload(blur_regions)) is not None:
         payload["blur_regions"] = bp
+    # 接缝过渡方式只影响多段拼接的成片，单段切片不参与，避免无谓的渲染失效
+    if (sp_payload and len(sp_payload) > 1) or ov:
+        seam_mode, seam_s = resolve_seam_settings(cfg)
+        payload["seam"] = [seam_mode, round(seam_s, 3)]
     if manifest is not None and include_layout:
         nav_fields = _resolve_nav_hash_fields("remix", cfg)
         if nav_fields["screen_layout"] == "portrait":
@@ -1785,6 +1798,12 @@ def _merge_overlapping_candidates(
                 for tid in c.topic_ids:
                     if tid not in k.topic_ids:
                         k.topic_ids.append(tid)
+                for key in ("keep_ranges", "dropped_ranges"):
+                    extra = list(getattr(c, key, None) or [])
+                    if extra:
+                        combined = list(getattr(k, key, None) or []) + extra
+                        combined.sort(key=lambda r: (r.start_utt, r.end_utt))
+                        setattr(k, key, combined)
                 c.disposition = "merged"
                 c.disposition_reason = f"与更强候选 {k.candidate_id} 重叠度 {iou:.2f} >= {iou_thresh}，已合并标签"
                 merged = True
@@ -3099,7 +3118,9 @@ def run_verify_and_plan_stage(
     utts = manifest.utterances
     rms, hop_s = _load_audio_envelope(store)
     is_speaker_mode = getattr(manifest.clip_plan, "mode", "ai_auto") == "by_speaker"
-    is_topic_mode = getattr(manifest.clip_plan, "mode", "ai_auto") == "by_topic"
+    plan_mode = getattr(manifest.clip_plan, "mode", "ai_auto")
+    is_topic_mode = plan_mode in ("by_topic", "by_topic_remix")
+    is_topic_remix = plan_mode == "by_topic_remix"
 
     # 1. Targeted multimodal verification for exciting_dialogue candidates
     if not is_speaker_mode and not is_topic_mode:
@@ -3168,6 +3189,11 @@ def run_verify_and_plan_stage(
         short_floor_s = max(10.0, float(getattr(manifest.clip_plan, "topic_min_seconds", 30.0) or 30.0))
     else:
         short_floor_s = min(short_max_s, 55.0) if (0 < video_dur_s < 1200) else short_max_s
+    topic_auto_splice = True if is_topic_remix else (
+        bool(getattr(manifest.clip_plan, "topic_auto_splice", True)) if is_topic_mode else False
+    )
+    topic_splice_min_keep_s = max(0.5, float(getattr(manifest.clip_plan, "topic_splice_min_keep_s", 2.0) or 2.0))
+    topic_splice_max_segments = max(2, int(getattr(manifest.clip_plan, "topic_splice_max_segments", 12) or 12))
 
     for cand in merged_cands:
         cand_speaker = str(getattr(cand, "speaker", "") or "").strip()
@@ -3188,27 +3214,86 @@ def run_verify_and_plan_stage(
         )
         dur = e_t - s_t
 
+        # 主题模式：把模型标出的承重句段拼成成片，挖除区间以 disabled 段留痕，工作台可逐段恢复
+        splice_cfg: SpliceConfig | None = None
+        eff_dur = dur
+        keep_ranges = list(getattr(cand, "keep_ranges", None) or [])
+        if topic_auto_splice and keep_ranges:
+            # 完整性守卫外扩出的句首/句尾是系统补的上下文，必须一并保留，
+            # 否则成片会以「所以我们先从这开始吧」这类承接词开场。
+            if su < cand.start_utt:
+                keep_ranges.insert(
+                    0,
+                    KeepRange(
+                        start_utt=su,
+                        end_utt=max(su, cand.start_utt - 1),
+                        role="context",
+                        note="句首完整性守卫补入的上下文",
+                    ),
+                )
+            if eu > cand.end_utt:
+                keep_ranges.append(
+                    KeepRange(
+                        start_utt=min(eu, cand.end_utt + 1),
+                        end_utt=eu,
+                        role="context",
+                        note="句尾完整性守卫补入的收尾",
+                    ),
+                )
+            splice_cfg = build_auto_splice_config(
+                utts,
+                keep_ranges,
+                envelope_start_s=s_t,
+                envelope_end_s=e_t,
+                min_keep_s=topic_splice_min_keep_s,
+                max_segments=topic_splice_max_segments,
+                dropped_ranges=list(getattr(cand, "dropped_ranges", None) or []),
+            )
+            if splice_cfg is not None:
+                eff_dur = splice_total_duration(
+                    [(s.start_s, s.end_s) for s in splice_cfg.segments if s.enabled]
+                )
+
         if active_cuts:
-            kept_spans = subtract_cut_intervals(s_t, e_t, active_cuts, min_keep_s=0.4)
+            base_spans = (
+                [(s.start_s, s.end_s) for s in splice_cfg.segments if s.enabled]
+                if splice_cfg is not None
+                else [(s_t, e_t)]
+            )
+            kept_spans = apply_cuts_to_ordered_spans(base_spans, active_cuts, min_keep_s=0.4)
             kept_dur = sum(ke - ks for ks, ke in kept_spans)
-            if kept_dur < min(15.0, dur * 0.25):
+            if kept_dur < min(15.0, eff_dur * 0.25):
                 cand.disposition = "dropped"
                 cand.disposition_reason = "候选区间主要由已识别广告/政治敏感内容构成，已自动过滤"
                 continue
 
         # Route short punchlines/fragments to remix_only_pool rather than cluttering standalone clips
-        if dur < short_floor_s and not (
-            (is_speaker_mode and manifest.clip_plan.target_speakers and dur >= 5.0)
-            or (is_topic_mode and dur >= 10.0)
+        if eff_dur < short_floor_s and not (
+            (is_speaker_mode and manifest.clip_plan.target_speakers and eff_dur >= 5.0)
+            or (is_topic_mode and eff_dur >= 10.0)
         ):
             cand.disposition = "remix_only"
             cand.disposition_reason = (
-                f"时长 {dur:.1f}s 短于独立切片下限 ({int(short_floor_s)}s)，转入 Remix 精选池（避免碎片化）"
+                f"成片时长 {eff_dur:.1f}s 短于独立切片下限 ({int(short_floor_s)}s)，转入 Remix 精选池（避免碎片化）"
             )
             remix_only_pool.append(cand)
             continue
 
         notes = comp_notes + guard_notes
+        if splice_cfg is not None:
+            kept_n = sum(1 for s in splice_cfg.segments if s.enabled)
+            removed = [s for s in splice_cfg.segments if not s.enabled]
+            notes.append(
+                f"AI 自动拼接：保留 {kept_n} 段共 {eff_dur:.0f}s，"
+                f"挖除 {len(removed)} 段共 {max(0.0, dur - eff_dur):.0f}s（剪接时间轴可逐段恢复）"
+            )
+            drop_notes = [
+                str(s.label).strip()
+                for s in removed
+                if str(s.label or "").strip() and str(s.label).strip() != "已挖除"
+            ]
+            if drop_notes:
+                notes.append("挖除理由：" + "；".join(drop_notes[:3]))
         if cand.multimodal.status == "pass":
             notes.append(f"多模态已看画面确认：{cand.multimodal.evidence[:70]}")
         elif cand.multimodal.status == "downgrade":
@@ -3246,6 +3331,7 @@ def run_verify_and_plan_stage(
             snap_delta_end_ms=d_end,
             multimodal_status=cand.multimodal.status,
             score=float(cand.score),
+            splice_edit=splice_cfg,
         )
         clip_masks = get_overlapping_mask_payload(clip.start_s, clip.end_s, manifest, cfg) if manifest.clean_cut.apply_to_clips else []
         clip.render_hash = compute_clip_render_hash(
@@ -3261,7 +3347,11 @@ def run_verify_and_plan_stage(
         )
         clips.append(clip)
         cand.disposition = "selected"
-        cand.disposition_reason = f"定稿为 {clip_id} ({dur:.1f}s)"
+        cand.disposition_reason = (
+            f"定稿为 {clip_id} ({eff_dur:.1f}s"
+            + (f"，自动拼接自 {dur:.1f}s 包络" if splice_cfg is not None else "")
+            + ")"
+        )
 
         # Link back to topic_map
         for t in manifest.topic_map:
@@ -3302,10 +3392,25 @@ def run_verify_and_plan_stage(
             clip.enabled = True
             clip.curation_tag = ""
 
-    manifest.compilation.clip_ids = [c.clip_id for c in clips if c.enabled]
-    manifest.compilation.publish_desc = ""
-    if is_speaker_mode or is_topic_mode or (manifest.compilation.title or "").strip() in GENERIC_COMPILATION_TITLES:
-        manifest.compilation.title = build_default_compilation_title(manifest)
+    if is_topic_remix:
+        # 混剪模式只保留一支拼接片：不产集锦、不产 Remix 卡片，产物就是这支混剪本身
+        clips = clips[:1]
+        for clip in clips:
+            clip.categories = ["topic_remix"]
+            clip.enabled = True
+            clip.curation_tag = ""
+        manifest.clips = clips
+        manifest.compilation.clip_ids = []
+        manifest.compilation.title = ""
+        manifest.compilation.publish_desc = ""
+        manifest.remix.items = []
+        manifest.remix.editorial_thesis = ""
+        manifest.remix.render_hash = compute_remix_render_hash(manifest)
+    else:
+        manifest.compilation.clip_ids = [c.clip_id for c in clips if c.enabled]
+        manifest.compilation.publish_desc = ""
+        if is_speaker_mode or is_topic_mode or (manifest.compilation.title or "").strip() in GENERIC_COMPILATION_TITLES:
+            manifest.compilation.title = build_default_compilation_title(manifest)
     manifest.compilation.render_hash = compute_compilation_render_hash(manifest)
 
     check_cancelled()
@@ -3326,7 +3431,7 @@ def run_verify_and_plan_stage(
         manifest.remix.render_hash = compute_remix_render_hash(manifest)
         store.save(manifest)
         return manifest
-    if not skip_remix:
+    if not skip_remix and not is_topic_remix:
         check_cancelled()
         manifest = plan_remix_from_clips(manifest, store, cfg, run_id)
     return manifest

@@ -14,6 +14,7 @@ from clipcut.models import (
     ClipCropOverride,
     ClipItem,
     CutSegment,
+    KeepRange,
     MediaSource,
     ProjectManifest,
     SpliceConfig,
@@ -33,6 +34,7 @@ from clipcut.receipts import ProjectStore
 from clipcut.render.renderer import _render_clean_cut, _render_single_clip
 from clipcut.splice import (
     apply_cuts_to_ordered_spans,
+    build_auto_splice_config,
     has_active_project_splice,
     is_identity_splice,
     resolve_clip_splice_spans,
@@ -318,6 +320,157 @@ def test_splice_ffmpeg_render_clip_and_clean_cut(tmp_path: Path):
     dur_cc = _probe_duration_s(out_cc)
     assert abs(dur_cc - 3.5) <= 0.4, f"unexpected spliced clean_cut duration {dur_cc}"
     assert "直接剪接" in m.clean_cut.rendered_filter_tag
+
+
+def test_auto_splice_from_keep_ranges_renders_stitched_clip(tmp_path: Path):
+    """主题切片自动生成的剪接配置可直接被渲染器拼接，成片时长等于保留段之和。"""
+    video = tmp_path / "source.mp4"
+    _synth_mp4(video, duration=6.0)
+    m = _make_manifest(tmp_path, video, duration_s=6.0)
+    utts = [
+        Utterance(id=0, start_s=0.5, end_s=1.5, zh="你面试时到底在看什么？"),
+        Utterance(id=1, start_s=1.5, end_s=4.0, zh="2004 年我们在地下室起步……"),
+        Utterance(id=2, start_s=4.0, end_s=5.5, zh="我们考的是找问题的能力。"),
+    ]
+    splice_cfg = build_auto_splice_config(
+        utts,
+        [
+            KeepRange(start_utt=0, end_utt=0, role="question"),
+            KeepRange(start_utt=2, end_utt=2, role="answer"),
+        ],
+        envelope_start_s=0.5,
+        envelope_end_s=5.5,
+        min_keep_s=1.0,
+        dropped_ranges=[KeepRange(start_utt=1, end_utt=1, role="other", note="跑题去讲了公司早期历史")],
+    )
+    assert splice_cfg is not None and splice_cfg.enabled
+    enabled = [s for s in splice_cfg.segments if s.enabled]
+    assert [(s.start_s, s.end_s) for s in enabled] == [(0.5, 1.5), (4.0, 5.5)]
+    assert [s.label for s in enabled] == ["提问", "正面回答"]
+    disabled = [s for s in splice_cfg.segments if not s.enabled]
+    assert len(disabled) == 1 and "公司早期历史" in disabled[0].label
+
+    # 挖除量不足阈值时不生成剪接记录，整段连续的切片不会被误标为已剪接
+    tiny = build_auto_splice_config(
+        utts,
+        [KeepRange(start_utt=0, end_utt=1, role="support")],
+        envelope_start_s=0.5,
+        envelope_end_s=4.1,
+        min_keep_s=1.0,
+    )
+    assert tiny is None
+
+    clip = m.clips[0]
+    clip.start_utt, clip.end_utt, clip.start_s, clip.end_s = 0, 2, 0.5, 5.5
+    clip.splice_edit = splice_cfg
+    out = tmp_path / "out" / "auto_spliced.mp4"
+    ok, _, err = _render_single_clip(
+        video,
+        clip,
+        out,
+        fade_ms=25,
+        use_vt=False,
+        tmp_dir=tmp_path / "tmp_auto",
+    )
+    assert ok, err
+    assert out.exists()
+    dur = _probe_duration_s(out)
+    assert abs(dur - 2.5) <= 0.4, f"unexpected auto-spliced duration {dur}"
+
+
+def test_seam_modes_hard_dip_fade(tmp_path: Path, monkeypatch):
+    """接缝开关三种模式：硬切/压黑时长不变，交叉淡化每个接缝重叠掉一个淡化时长。"""
+    import clipcut.render.renderer as rnd
+
+    video = tmp_path / "source.mp4"
+    _synth_mp4(video, duration=6.0)
+    spans = [(0.5, 1.5), (4.0, 5.5)]
+    expected = {"hard": 2.5, "dip": 2.5, "fade": 2.3}
+    encoders: dict[str, str] = {}
+    outs: dict[str, Path] = {}
+    for mode in ("hard", "dip", "fade"):
+        monkeypatch.setattr(rnd, "resolve_seam_settings", lambda cfg=None, _m=mode: (_m, 0.2))
+        out = tmp_path / f"seam_{mode}.mp4"
+        ok, enc, err = rnd._render_multi_span_video(
+            video,
+            spans,
+            out,
+            fade_ms=25,
+            use_vt=False,
+            precise_copy=True,
+            tmp_dir=tmp_path / f"tmp_{mode}",
+        )
+        assert ok, f"{mode}: {err}"
+        encoders[mode] = enc
+        outs[mode] = out
+        dur = _probe_duration_s(out)
+        assert abs(dur - expected[mode]) <= 0.35, f"{mode} duration {dur} != {expected[mode]}"
+    assert "xfade" in encoders["fade"]
+    assert "xfade" not in encoders["hard"] and "xfade" not in encoders["dip"]
+
+    # 输出时间轴上第一段占 0.0-1.0s，压黑在 0.8-1.0s 渐出；取 0.9s 处对比亮度
+    def _mean_luma_at(path: Path, t: float) -> float:
+        png = path.with_suffix(f".{int(t * 1000)}.png")
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(path), "-frames:v", "1", str(png)],
+            check=True,
+        )
+        from PIL import Image
+
+        img = Image.open(png).convert("L")
+        px = list(img.getdata())
+        return sum(px) / len(px)
+
+    hard_luma = _mean_luma_at(outs["hard"], 0.90)
+    dip_luma = _mean_luma_at(outs["dip"], 0.90)
+    assert dip_luma < hard_luma * 0.75, f"dip {dip_luma} not darker than hard {hard_luma}"
+
+
+def test_contiguous_spans_skip_seam_transition(tmp_path: Path, monkeypatch):
+    """源时间连续的相邻段只是编辑单元，接缝保持硬切，不叠加交叉淡化或压黑。"""
+    import clipcut.render.renderer as rnd
+
+    video = tmp_path / "source.mp4"
+    _synth_mp4(video, duration=6.0)
+    spans = [(0.5, 1.5), (1.8, 3.0)]
+    for mode in ("fade", "dip"):
+        monkeypatch.setattr(rnd, "resolve_seam_settings", lambda cfg=None, _m=mode: (_m, 0.2))
+        out = tmp_path / f"contig_{mode}.mp4"
+        ok, enc, err = rnd._render_multi_span_video(
+            video,
+            spans,
+            out,
+            fade_ms=25,
+            use_vt=False,
+            precise_copy=True,
+            tmp_dir=tmp_path / f"tc_{mode}",
+        )
+        assert ok, f"{mode}: {err}"
+        assert "xfade" not in enc, (mode, enc)
+        dur = _probe_duration_s(out)
+        assert abs(dur - 2.2) <= 0.35, (mode, dur)
+
+
+def test_seam_config_endpoint_defaults_and_clamps(tmp_path: Path, monkeypatch):
+    import clipcut.config as cfgmod
+
+    tmp_cfg = tmp_path / "editorial.yaml"
+    tmp_cfg.write_text("boundary:\n  audio_fade_ms: 25\n", encoding="utf-8")
+    monkeypatch.setattr(cfgmod, "DEFAULT_CONFIG_PATH", tmp_cfg)
+
+    r = client.get("/api/config/seam")
+    assert r.status_code == 200
+    assert r.json() == {"seam_mode": "fade", "seam_fade_ms": 200}
+
+    r2 = client.patch("/api/config/seam", json={"seam_mode": "dip", "seam_fade_ms": 350})
+    assert r2.status_code == 200
+    assert r2.json() == {"saved": True, "seam_mode": "dip", "seam_fade_ms": 350}
+
+    r3 = client.patch("/api/config/seam", json={"seam_fade_ms": 99999})
+    assert r3.json()["seam_fade_ms"] == 1500
+
+    r4 = client.patch("/api/config/seam", json={"seam_mode": "bogus"})
+    assert r4.status_code == 422
 
 
 def test_splice_api_endpoints(tmp_path: Path, monkeypatch):

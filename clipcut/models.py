@@ -134,6 +134,22 @@ class MultimodalVerdict(BaseModel):
     error: str | None = None
 
 
+KeepRangeRole = Literal["question", "answer", "support", "context", "other"]
+
+
+class KeepRange(BaseModel):
+    """One retained sub-range inside a candidate, used to auto-splice topic clips.
+
+    主题切片里一个候选往往是「提问 -> 跑题数分钟 -> 正面回答」的完整区间，
+    keep_ranges 记录其中真正承重的若干句段，渲染时按顺序拼成一支紧凑切片。
+    """
+
+    start_utt: int
+    end_utt: int
+    role: KeepRangeRole = "support"
+    note: str = ""
+
+
 class Candidate(BaseModel):
     candidate_id: str
     topic_ids: list[str] = Field(default_factory=list)
@@ -156,6 +172,8 @@ class Candidate(BaseModel):
     multimodal: MultimodalVerdict = Field(default_factory=MultimodalVerdict)
     disposition: Literal["pending", "selected", "merged", "remix_only", "dropped"] = "pending"
     disposition_reason: str = ""
+    keep_ranges: list[KeepRange] = Field(default_factory=list)
+    dropped_ranges: list[KeepRange] = Field(default_factory=list)
 
 
 class PublishRecord(BaseModel):
@@ -430,7 +448,7 @@ class SpeakerTurn(BaseModel):
 
 
 class ClipPlanConfig(BaseModel):
-    mode: Literal["ai_auto", "by_speaker", "by_topic"] = "ai_auto"
+    mode: Literal["ai_auto", "by_speaker", "by_topic", "by_topic_remix"] = "ai_auto"
     target_speakers: list[str] = Field(default_factory=list)
     speaker_min_seconds: float = 20.0
     merge_same_speaker_gap_s: float = 8.0
@@ -438,6 +456,10 @@ class ClipPlanConfig(BaseModel):
     topic_query: str = ""
     topic_min_seconds: float = 30.0
     topic_include_context: bool = True
+    # 主题模式默认自动拼接：只保留问答主线上承重的句段，跑题/重复段落挖除后无缝接起来。
+    topic_auto_splice: bool = True
+    topic_splice_min_keep_s: float = 2.0
+    topic_splice_max_segments: int = 12
 
 
 class VisualMaskBox(BaseModel):

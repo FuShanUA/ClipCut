@@ -1770,6 +1770,48 @@ details.fold > summary:hover {
   border-top: 1px solid rgba(51, 65, 85, 0.45);
 }
 
+.splice-instruct-input {
+  flex: 1 1 280px;
+  min-width: 180px;
+  padding: 3px 8px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-0);
+  color: var(--text-0);
+}
+
+.splice-instruct-input:focus {
+  border-color: var(--border-strong);
+  outline: none;
+}
+
+.splice-instruct-msg {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.splice-seg-label {
+  font-size: 10px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.splice-deleted-reason {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
 .splice-panel-compact .splice-track {
   height: 36px;
 }
